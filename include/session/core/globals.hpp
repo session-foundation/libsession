@@ -185,7 +185,7 @@ class Globals final : detail::CoreComponent {
     ///
     /// This is also the first half of linking a new device to an existing account: a link request
     /// is encrypted to the account root key, so the seed must be adopted before
-    /// devices.build_link_request() can be called.
+    /// devices.request_link() can be called.
     ///
     /// If `seed.hidden` is set, the seed is stored hidden on this device in the same transaction,
     /// so seed_mnemonic() throws seed_hidden_error from the moment the account exists.  Calling

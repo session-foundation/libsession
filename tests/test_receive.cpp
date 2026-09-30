@@ -116,7 +116,7 @@ TEST_CASE(
         std::ranges::copy(std::as_bytes(seed_acc.seed()), seed_bytes.begin());
     }
     TempCore linker{core::predefined_seed{std::span<const std::byte, 32>{seed_bytes}}};
-    auto outer_msg = linker->devices.build_link_request(await).message;
+    auto outer_msg = TestHelper::build_link_request(*linker).message;
 
     sent.callback(
             true, false, 200, {}, make_response(*sent.request.body, 21, outer_msg, "hash1").dump());
@@ -259,7 +259,7 @@ TEST_CASE("Receive: the sync cursor advances only after the batch is handled", "
         std::ranges::copy(std::as_bytes(seed_acc.seed()), seed_bytes.begin());
     }
     TempCore linker{core::predefined_seed{std::span<const std::byte, 32>{seed_bytes}}};
-    auto outer_msg = linker->devices.build_link_request(await).message;
+    auto outer_msg = TestHelper::build_link_request(*linker).message;
 
     TestHelper::start_receiving(*core);
     REQUIRE(mock_net->sent_requests.size() == 1);
@@ -313,7 +313,7 @@ TEST_CASE(
         std::ranges::copy(std::as_bytes(seed_acc.seed()), seed_bytes.begin());
     }
     TempCore linker{core::predefined_seed{std::span<const std::byte, 32>{seed_bytes}}};
-    auto outer_msg = linker->devices.build_link_request(await).message;
+    auto outer_msg = TestHelper::build_link_request(*linker).message;
 
     TestHelper::start_receiving(*core);
     REQUIRE(mock_net->sent_requests.size() == 1);
