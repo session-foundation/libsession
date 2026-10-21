@@ -1,5 +1,8 @@
 #include "session/core/configs.hpp"
 
+#include <SQLiteCpp/Transaction.h>
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cassert>
 #include <nlohmann/json.hpp>
@@ -67,6 +70,7 @@ void Configs::_load() {
     _user_groups = std::make_unique<config::UserGroups>(key, stored("UserGroups"));
     _local = std::make_unique<config::Local>(key, stored("Local"));
 
+    _known_dumps = dumps;
     _loaded = true;
 
     // The names above are literals because a dump has to be handed to the constructor, so there is
@@ -141,23 +145,131 @@ config::ConfigBase* Configs::for_namespace(config::Namespace ns) {
     }
 }
 
+template <typename F>
+void Configs::_slot(std::string_view type, F&& f) {
+    if (type == "UserProfile")
+        f(_user_profile);
+    else if (type == "Contacts")
+        f(_contacts);
+    else if (type == "ConvoInfoVolatile")
+        f(_convo_info_volatile);
+    else if (type == "UserGroups")
+        f(_user_groups);
+    else if (type == "Local")
+        f(_local);
+}
+
+// A stand-in storage hash for a state another process holds but has not pushed.  The config merge
+// only accepts messages, and each message needs a hash, so this placeholder fills that role.  It
+// must never be sent to a storage server, nor be mistaken for the hash of a stored message.
+static constexpr std::string_view UNPUBLISHED = "unpublished-dump:";
+
+static bool unpublished(std::string_view hash) {
+    return hash.starts_with(UNPUBLISHED);
+}
+
 void Configs::_store(config::ConfigBase& conf) {
     if (!conf.needs_dump())
         return;
 
-    conn().prepared_exec(
+    auto c = conn();
+    std::string type{conf.encryption_domain()};
+    std::optional<std::vector<std::byte>> now;
+    for (auto data : c.prepared_results<sqlite::blob>(
+                 "SELECT data FROM config_dumps WHERE pubkey = ? AND type = ?",
+                 core.globals.session_id(),
+                 type))
+        now.emplace(data.begin(), data.end());
+    auto known = _known_dumps.find(type);
+    auto* out = &conf;
+    if (now && (known == _known_dumps.end() || known->second != *now)) {
+        // Turn their dump into the messages it would push.  If they pushed it and the push was
+        // confirmed, those messages have their real hashes.  Otherwise the state exists only in the
+        // dump, and placeholder hashes stand in for them.
+        auto seed = core.globals.account_seed();
+        std::span<const std::byte> stored{*now};
+        std::unique_ptr<config::ConfigBase> theirs;
+        try {
+            _slot(type, [&]<typename T>(std::unique_ptr<T>&) {
+                theirs = std::make_unique<T>(seed.ed25519_secret(), stored);
+            });
+        } catch (const std::exception& e) {
+            log::warning(
+                    cat, "Overwriting unreadable {} dump from another process: {}", type, e.what());
+        }
+        auto hashes = theirs ? theirs->curr_hashes() : std::unordered_set<std::string>{};
+        bool published = theirs && theirs->is_clean();
+        std::vector<std::pair<std::string, std::vector<std::byte>>> incoming;
+        if (theirs) {
+            auto [seqno, msgs, obsolete] = theirs->push();
+            published = published && hashes.size() == msgs.size();
+            auto h = hashes.begin();
+            for (auto& msg : msgs)
+                incoming.emplace_back(
+                        published ? *h++ : "{}{}"_format(UNPUBLISHED, incoming.size()),
+                        std::move(msg));
+        }
+
+        auto before = conf.seqno();
+        if (!incoming.empty()) {
+            conf.merge(incoming);
+            log::info(cat, "Merged {} written by another process before writing ours", type);
+        } else if (theirs) {
+            log::warning(cat, "Overwriting {} written by another process: it cannot merge", type);
+        }
+
+        // If their state already contained everything in ours, the merge adopts it as if it were
+        // stored on the swarm, which an unpushed state is not.  Their dump records what it really
+        // is, so load that instead.
+        bool rebuilt = std::ranges::any_of(conf.curr_hashes(), unpublished);
+        if (rebuilt)  // destroys `conf`
+            _slot(type, [&]<typename T>(std::unique_ptr<T>& slot) {
+                slot = std::make_unique<T>(seed.ed25519_secret(), stored);
+                out = slot.get();
+            });
+        if ((rebuilt || out->seqno() != before) &&
+            std::ranges::find(_changed, out->storage_namespace()) == _changed.end())
+            _changed.push_back(out->storage_namespace());
+    }
+
+    // Once a dirty state is in the stored dump, the other process can see it and may build on it.
+    // Changing it further would give it a new hash at the same seqno, and the other process's copy
+    // of the old version would then replay its stale values over ours.  Turning it into a message
+    // now prevents that: the next change starts a new seqno.  The call to push() also returns the
+    // hashes this message replaces, which the real push then deletes.
+    if (out->is_dirty()) {
+        auto [seqno, msgs, obsolete] = out->push();
+        auto& held = _obsolete[type];
+        held.insert(held.end(), obsolete.begin(), obsolete.end());
+    }
+    auto dump = out->dump();
+    c.prepared_exec(
             R"(
 INSERT INTO config_dumps (pubkey, type, data) VALUES (?, ?, ?)
 ON CONFLICT (pubkey, type) DO UPDATE SET data = excluded.data
 )",
             core.globals.session_id(),
-            conf.encryption_domain(),
-            conf.dump());
+            type,
+            dump);
+    _known_dumps[type] = std::move(dump);
 }
 
 void Configs::store_dumps() {
-    for (auto* conf : all())
+    auto confs = all();
+    if (std::ranges::none_of(confs, [](auto* conf) { return conf->needs_dump(); }))
+        return;
+
+    // One write transaction covers every comparison and write in _store: a comparison is worthless
+    // if another process can write between it and our write.  If the caller already has a
+    // transaction open, this joins it.
+    auto c = conn();
+    std::optional<SQLite::Transaction> tx;
+    if (sqlite3_get_autocommit(c.sql.getHandle()))
+        tx.emplace(c.sql, SQLite::TransactionBehavior::IMMEDIATE);
+    for (auto* conf : confs)
         _store(*conf);
+    if (tx)
+        tx->commit();
 }
 
 Configs::Batch::Batch(Configs& configs) : _configs{configs} {
@@ -414,7 +526,14 @@ void Configs::_send_push() {
             requests.push_back({{"method", "store"}, {"params", std::move(params)}});
         }
 
-        obsolete.insert(obsolete.end(), superseded.begin(), superseded.end());
+        // Add the hashes `_store` made obsolete when it turned this config into a message, leaving
+        // out the placeholder hashes: the states they stand for were never stored anywhere.
+        auto& held = _obsolete[std::string{conf->encryption_domain()}];
+        superseded.insert(superseded.end(), held.begin(), held.end());
+        held.clear();
+        for (auto& hash : superseded)
+            if (!unpublished(hash))
+                obsolete.push_back(std::move(hash));
     }
 
     if (pending.empty())

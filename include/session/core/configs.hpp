@@ -7,6 +7,7 @@
 #include <session/types.hpp>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "component.hpp"
@@ -62,6 +63,16 @@ class Configs : public detail::CoreComponent {
     std::unique_ptr<config::Local> _local;
 
     bool _loaded = false;
+
+    // Each config's dump as this process last loaded or wrote it, keyed by type.  An app and its
+    // notification extension can share one database, and each keeps its own copy of the configs in
+    // memory.  If the stored dump no longer matches the one here, the other process wrote it.
+    std::unordered_map<std::string, std::vector<std::byte>> _known_dumps;
+
+    // Message hashes that `_store` made obsolete when it turned a dirty config into a message,
+    // keyed by type.  That config's next push asks the swarm to delete them.  Held in memory only:
+    // if this process exits first, those messages stay on the swarm until they expire.
+    std::unordered_map<std::string, std::vector<std::string>> _obsolete;
 
     // Depth of nested Batch guards.
     int _batch_depth = 0;
@@ -120,8 +131,14 @@ class Configs : public detail::CoreComponent {
     // account; throws globals::no_account if there is not one yet.
     void _load();
 
-    // Writes `conf`'s dump if it has changed since the last one was written.
+    // Writes `conf`'s dump if it has changed since the last write.  If another process wrote that
+    // dump in the meantime, its changes are merged in first, so writing ours does not erase them.
+    // Must run inside the write transaction that `store_dumps` holds.
     void _store(config::ConfigBase& conf);
+
+    // Calls `f` with the member holding the config whose dump is stored as `type`, if any.
+    template <typename F>
+    void _slot(std::string_view type, F&& f);
 
     // The configs that have somewhere to be pushed to, which is every one except Local.
     //
@@ -193,6 +210,13 @@ class Configs : public detail::CoreComponent {
 
     /// Writes the dump of every config that has changed since it was last written.  Immediate: a
     /// held Batch does not defer this, since asking for it explicitly is the point.
+    ///
+    /// Another process using the same database may have written a dump since this one loaded or
+    /// wrote it.  So each stored dump is compared with the last one this process saw, and if it
+    /// changed, it is merged into ours before ours is written.  All of this happens in one
+    /// IMMEDIATE transaction, so no other write can land between the comparison and ours.  A
+    /// process that never writes a config keeps its own copy of it until it next writes that
+    /// config, or is opened again.
     void store_dumps();
 
     /// Whether any config holds changes that have not reached the swarm.
