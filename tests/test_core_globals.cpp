@@ -1,5 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <session/config/user_profile.hpp>
 #include <session/core.hpp>
 
 #include "test_helper.hpp"
@@ -173,6 +174,10 @@ TEST_CASE("Globals: defer_account leaves the account unresolved", "[core][global
         // New rather than restored, whatever its size: a restored account is never given a group,
         // so a new one treated as restored would have no device that could ever admit it to one.
         CHECK(core.devices.device_info(await).second);
+
+        // And its only device is a current one, so it reads PFS/PQ messages from the start.
+        CHECK(core.call_get(
+                      [&] { return core.configs.user_profile().get_min_message_version(); }) == 2);
     }
 
     SECTION("restore_account adopts a given seed") {
@@ -182,6 +187,12 @@ TEST_CASE("Globals: defer_account leaves the account unresolved", "[core][global
             core.globals.restore_account(predefined_seed{seed}, await);
             CHECK(core.globals.have_account());
             restored = core.globals.session_id_hex();
+
+            // Nothing written: what the account says is about to arrive from the swarm, and older
+            // devices of it may not read PFS/PQ messages.
+            CHECK(core.call_get([&] {
+                return core.configs.user_profile().get_min_message_version();
+            }) == 1);
         }
 
         // The same seed via the constructor must reach the same identity.
