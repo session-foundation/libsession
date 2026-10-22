@@ -377,6 +377,58 @@ inline size_t answer_requests(
             max);
 }
 
+/// Answers the oldest captured retrieve batch: each namespace with what `held` has for it (message
+/// and hash), the rest with nothing.  Or fails it, as an unreachable member would.  Returns whether
+/// there was one.
+inline bool answer_batch(
+        MockNetwork& net,
+        const std::map<int, std::vector<std::pair<std::vector<std::byte>, std::string>>>& held = {},
+        bool reached = true) {
+    return answer_requests(
+                   net,
+                   "batch",
+                   [&](MockNetwork::SentRequest& r) {
+                       if (!reached)
+                           return r.callback(false, true, 0, {}, std::nullopt);
+                       auto results = nlohmann::json::array();
+                       // Bound first: ranging over a temporary's element would read it after it
+                       // has gone.
+                       auto batch = parse_json(*r.request.body);
+                       for (const auto& req : batch["requests"]) {
+                           auto body = retrieved_body();
+                           if (auto it = held.find(req["params"]["namespace"].get<int>());
+                               it != held.end())
+                               for (const auto& [data, hash] : it->second)
+                                   body["messages"].push_back(retrieved_message(data, hash));
+                           results.push_back({{"code", 200}, {"body", std::move(body)}});
+                       }
+                       r.callback(
+                               true,
+                               false,
+                               200,
+                               {},
+                               nlohmann::json{{"results", std::move(results)}}.dump());
+                   },
+                   1) == 1;
+}
+
+/// Answers the retrieves pending (a caller starts receiving first) until drained, and accepts the
+/// subscription that follows, as a storage server does: from here no timer retrieves.  Leaves the
+/// retrieve Core sends on subscribing -- the one that closes the gap between draining and the
+/// subscription taking effect -- unanswered, for the caller.  Returns whether there was a
+/// subscription to accept.
+inline bool subscribe(MockNetwork& net) {
+    while (answer_batch(net)) {
+    }
+    return answer_requests(
+                   net,
+                   "monitor",
+                   [](MockNetwork::SentRequest& r) {
+                       r.callback(true, false, 200, {}, "d7:successi1ee");
+                   },
+                   1) == 1;
+}
+
 /// Answers every captured store, and returns how many there were -- which is itself worth asserting
 /// on, since an outgoing message is two stores and a note to self is one.
 inline size_t answer_stores(MockNetwork& net, bool accepted) {
@@ -512,6 +564,23 @@ class TestHelper {
     /// Stops attaching a network from starting to receive at once, for a test that drives every
     /// retrieve itself.
     static void no_receive_on_attach(core::Core& core) { core._receive_on_attach = false; }
+
+    // When Core's own retry of a failed retrieve fires (unset with none scheduled), firing it now,
+    // and whether the retrieve timer is running -- which it is not while subscribed.
+    static std::optional<sys_ms> retrieve_retry_due(core::Core& core) {
+        return core.call_get([&core] { return core._retrieve_retry_due; });
+    }
+    static void fire_retrieve_retry(core::Core& core) {
+        core.call_get([&core] {
+            if (core._retrieve_retry_timer)
+                core._jq.wake(core._retrieve_retry_timer);
+        });
+        // A wake runs the timer on a later turn of the loop; wait for it.
+        drain(core);
+    }
+    static bool retrieve_timer_running(core::Core& core) {
+        return core.call_get([&core] { return static_cast<bool>(core._retrieve_timer); });
+    }
 
     /// Runs `f` on Core's loop and hands back what it returned.
     ///
@@ -954,6 +1023,14 @@ inline MockNetwork* attach_mock_network(core::Core& core, network::config::Confi
     TestHelper::no_receive_on_attach(core);
     core.set_network(std::move(net));
     return raw;
+}
+
+/// A MockNetwork whose routing can carry the storage servers' pushes, so that a drained retrieve
+/// goes on to subscribe -- as the default, onion requests, never does.
+inline MockNetwork* attach_push_network(core::Core& core) {
+    network::config::Config config;
+    config.router = network::opt::router::Type::direct;
+    return attach_mock_network(core, std::move(config));
 }
 
 }  // namespace session

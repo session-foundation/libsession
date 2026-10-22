@@ -585,3 +585,42 @@ TEST_CASE("Receive: nothing is retrieved while a subscription is held", "[core][
     TestHelper::start_receiving(*core);
     CHECK(mock_net->sent_requests.size() == sent);
 }
+
+TEST_CASE(
+        "Receive: a retrieve that fails while subscribed is retried by Core itself",
+        "[core][retrieve]") {
+    TempCore core;
+    auto* net = attach_push_network(*core);
+    TestHelper::start_receiving(*core);
+    REQUIRE(subscribe(*net));
+    REQUIRE_FALSE(TestHelper::retrieve_timer_running(*core));
+    auto retry_in = [&]() -> std::chrono::milliseconds {
+        auto due = TestHelper::retrieve_retry_due(*core);
+        return due ? std::chrono::ceil<std::chrono::seconds>(*due - clock_now_ms()) : 0ms;
+    };
+
+    // The retrieve sent on subscribing fails, and nothing would retrieve again: the retry is
+    // Core's.
+    REQUIRE(answer_batch(*net, {}, false));
+    CHECK(retry_in() == core::Core::RETRIEVE_RETRY_FIRST);
+
+    // A full retrieve, whatever failed; failing again, the next waits twice as long.
+    TestHelper::fire_retrieve_retry(*core);
+    REQUIRE(retrieves(*net).size() == 1);
+    CHECK(namespaces_in(*retrieves(*net)[0]->request.body).size() > 1);
+    REQUIRE(answer_batch(*net, {}, false));
+    CHECK(retry_in() == 2 * core::Core::RETRIEVE_RETRY_FIRST);
+
+    // Answered: nothing more to retry, and a fetch failing after that waits only the first again.
+    TestHelper::fire_retrieve_retry(*core);
+    REQUIRE(answer_batch(*net));
+    CHECK_FALSE(TestHelper::retrieve_retry_due(*core));
+    TestHelper::fetch(*core, {config::Namespace::Devices}, nullptr);
+    REQUIRE(answer_batch(*net, {}, false));
+    CHECK(retry_in() == core::Core::RETRIEVE_RETRY_FIRST);
+
+    // The subscription lost, the retrieve timer takes over, and retries for itself.
+    net->on_connection_lost(net->current_node.remote_pubkey);
+    CHECK(TestHelper::retrieve_timer_running(*core));
+    CHECK_FALSE(TestHelper::retrieve_retry_due(*core));
+}
