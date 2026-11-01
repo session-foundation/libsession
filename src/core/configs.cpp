@@ -1,6 +1,5 @@
 #include "session/core/configs.hpp"
 
-#include <SQLiteCpp/Transaction.h>
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -261,15 +260,18 @@ void Configs::store_dumps() {
 
     // One write transaction covers every comparison and write in _store: a comparison is worthless
     // if another process can write between it and our write.  If the caller already has a
-    // transaction open, this joins it.
+    // transaction open, this joins it, because begin_immediate() cannot open a second one on the
+    // same thread.
     auto c = conn();
-    std::optional<SQLite::Transaction> tx;
-    if (sqlite3_get_autocommit(c.sql.getHandle()))
-        tx.emplace(c.sql, SQLite::TransactionBehavior::IMMEDIATE);
-    for (auto* conf : confs)
-        _store(*conf);
-    if (tx)
-        tx->commit();
+    auto store = [&] {
+        for (auto* conf : confs)
+            _store(*conf);
+    };
+    if (!sqlite3_get_autocommit(c.sql.getHandle()))
+        return store();
+    auto tx = c.begin_immediate();
+    store();
+    tx.commit();
 }
 
 Configs::Batch::Batch(Configs& configs) : _configs{configs} {
