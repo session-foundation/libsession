@@ -94,8 +94,11 @@ def test_commands(runner = ""):
         for t in ["testLogging", "testAll"]
     ]
 
-def tests(runner = ""):
-    return {"name": "tests", "commands": test_commands(runner)}
+def tests(runner = "", environment = None):
+    check = {"name": "tests", "commands": test_commands(runner)}
+    if environment:
+        check["environment"] = environment
+    return check
 
 # Checks that a database made by every earlier schema in the history upgrades to the current one.
 # Those schemas exist only in git, so this needs the whole history and the tags, which the default
@@ -105,22 +108,17 @@ schema_history = {
     "pkgs": test_deps + ["git"],
     "commands": ["tests/schema_history_check.sh build/tests/schema-upgrade-check"],
 }
-full_clone = [{
-    "name": "clone",
-    "image": "woodpeckerci/plugin-git:2",
-    "settings": {"depth": 0, "partial": False, "tags": True},
-}]
 
-def workflow(name, platform, steps, when = None, clone = None):
+def workflow(name, platform, steps, when = None, clone_settings = None, labels = {}):
     wf = {
         "name": name,
-        "labels": {"platform": platform, "backend": "local" if platform.startswith("darwin/") else "docker"},
+        "labels": {"platform": platform, "backend": "local" if platform.startswith("darwin/") else "docker"} | labels,
         # The debian/* and ubuntu/* branches build packages, with CI configs of their own.
         "when": when or [{"event": events, "branch": {"exclude": ["debian/*", "ubuntu/*"]}}],
         "steps": steps,
     }
-    if clone:
-        wf["clone"] = clone
+    if clone_settings:
+        wf["clone_settings"] = clone_settings
     return wf
 
 # nasm is for libjpeg-turbo's and dav1d's x86 assembly, without which session-deps refuses to build
@@ -165,8 +163,18 @@ def apt_install(image, pkgs, session_repo = True, foreign_arch = None, apt_sourc
         "eatmydata " + apt_get + " install --no-install-recommends -y " + " ".join(pkgs),
     ]
 
-def build_step(image, commands):
-    step = {"name": "build", "image": image, "commands": ['echo "Building on $${CI_MACHINE}"'] + commands}
+def build_step(image, commands, ccache_stats = True):
+    if ccache_stats:
+        commands = [
+            # The cache directory's own counters cover every build that has used it, so they say
+            # nothing about this job; a log of its own does.
+            'export CCACHE_STATSLOG="$(mktemp "$${TMPDIR:-/tmp}/ccache-stats.XXXXXX")"',
+        ] + commands + ["ccache --show-log-stats -v"]
+    step = {
+        "name": "build",
+        "image": image,
+        "commands": ['echo "Building on $${CI_MACHINE}"'] + commands,
+    }
     if image != "sh":
         step["pull"] = True
     return step
@@ -185,7 +193,8 @@ def upload_step(image, command):
     return step
 
 # A build of the library, followed by `checks` against it: by default the test suite.  Each check
-# runs in a fresh container holding what running it needs, its `pkgs`, by default `test_deps`.
+# runs in a fresh container holding what running it needs, its `pkgs`, by default `test_deps`, with
+# its `environment` if it has one.
 def linux(
         name,
         image,
@@ -199,7 +208,7 @@ def linux(
         jobs = 6,
         test_runner = "",
         checks = None,
-        clone = None,
+        clone_settings = None,
         meson = None):
     if cmake.get("BUILD_STATIC_DEPS"):
         system = []
@@ -214,13 +223,16 @@ def linux(
         build_commands(cmake, jobs),
     )]
     for check in checks:
-        steps.append({
+        step = {
             "name": check["name"],
             "image": image,
             "pull": True,
             "commands": apt_install(image, check.get("pkgs", test_deps), session_repo, foreign_arch) + check["commands"],
-        })
-    return workflow(name, "linux/" + arch, steps, clone = clone)
+        }
+        if "environment" in check:
+            step["environment"] = check["environment"]
+        steps.append(step)
+    return workflow(name, "linux/" + arch, steps, clone_settings = clone_settings)
 
 def clang(version, distro = "Debian sid", image = "debian-sid-clang"):
     return linux(
@@ -230,39 +242,82 @@ def clang(version, distro = "Debian sid", image = "debian-sid-clang"):
         cmake = {"CMAKE_C_COMPILER": "clang-%d" % version, "CMAKE_CXX_COMPILER": "clang++-%d" % version},
     )
 
-def full_llvm(version, cxx = None, distro = "Debian sid", image = "debian-sid-clang"):
+# AddressSanitizer and UndefinedBehaviorSanitizer, with a UB report as fatal as an ASan one rather
+# than a line in the log of a passing run.
+sanitizer_flags = "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+
+# With `sanitize`, a Debug build instrumented with `sanitizer_flags`.  The instrumentation covers what
+# is compiled in-tree: libsession and the C++ dependencies this build takes from submodules.  The
+# distro's C libraries, and the static dependencies session-deps builds with flags of its own, are
+# linked uninstrumented.
+def full_llvm(version, cxx = None, distro = "Debian sid", image = "debian-sid-clang", sanitize = False):
+    cxx_flags = "-stdlib=libc++ -fcolor-diagnostics"
+    link_flags = "-fuse-ld=lld-%d" % version
+    if sanitize:
+        cxx_flags += " " + sanitizer_flags
+        link_flags += " " + sanitizer_flags
     cmake = {
         "CMAKE_C_COMPILER": "clang-%d" % version,
         "CMAKE_CXX_COMPILER": "clang++-%d" % version,
-        "CMAKE_CXX_FLAGS": "-stdlib=libc++ -fcolor-diagnostics",
+        "CMAKE_CXX_FLAGS": cxx_flags,
         "BUILD_SHARED_LIBS": False,
         "OXEN_LOGGING_FORCE_SUBMODULES": True,
         "DEPS_FORCE_protobuf-lite_SUBMODULE": True,
         "DEPS_FORCE_liboxenquic_SUBMODULE": True,
     }
     for kind in ["EXE", "MODULE", "SHARED"]:
-        cmake["CMAKE_%s_LINKER_FLAGS" % kind] = "-fuse-ld=lld-%d" % version
+        cmake["CMAKE_%s_LINKER_FLAGS" % kind] = link_flags
     if cxx:
         cmake["CMAKE_CXX_STANDARD"] = cxx
+    name = "%s: llvm-%d" % (distro, version) + ("" if cxx == None else ": C++%d" % cxx)
+    deps = [
+        "clang-%d" % version,
+        "lld-%d" % version,
+        "libc++-%d-dev" % version,
+        "libc++abi-%d-dev" % version,
+    ] + lib_deps
+    # The checks run in a container of their own, which needs libc++'s runtime to load the test
+    # binaries.  The runtime package's name differs between LLVM versions (libc++1-19, but plain
+    # libc++1 from 21), so it comes in as a dependency of the -dev package.
+    check_deps = test_deps + ["libc++-%d-dev" % version]
+    checks = None
+    if sanitize:
+        name += ": ASan+UBSan"
+        cmake["CMAKE_BUILD_TYPE"] = "Debug"
+        cmake["CMAKE_C_FLAGS"] = sanitizer_flags
+        # The sanitizer runtimes, which clang only recommends.
+        deps.append("libclang-rt-%d-dev" % version)
+        # For llvm-symbolizer, without which reports give addresses instead of source lines.
+        check_deps.append("llvm-%d" % version)
+        checks = [tests(environment = {
+            # llvm-N puts it on the PATH only as llvm-symbolizer-N, which the runtime does not look for.
+            "ASAN_SYMBOLIZER_PATH": "/usr/lib/llvm-%d/bin/llvm-symbolizer" % version,
+            # The C API tests never free the objects they create, and some of a Client's download and
+            # save state is never freed, so LeakSanitizer would fail every run.
+            "ASAN_OPTIONS": "detect_leaks=0",
+            "UBSAN_OPTIONS": "print_stacktrace=1",
+        })]
     return linux(
-        "%s: llvm-%d" % (distro, version) + ("" if cxx == None else ": C++%d" % cxx),
+        name,
         image,
-        deps = [
-            "clang-%d" % version,
-            "lld-%d" % version,
-            "libc++-%d-dev" % version,
-            "libc++abi-%d-dev" % version,
-        ] + lib_deps,
+        deps = deps,
         system = libcxx_system_deps,
-        # The checks run in a container of their own, which needs libc++'s runtime to load the
-        # test binaries.  The runtime package's name differs between LLVM versions (libc++1-19,
-        # but plain libc++1 from 21), so it comes in as a dependency of the -dev package.
-        test_deps = test_deps + ["libc++-%d-dev" % version],
+        test_deps = check_deps,
         cmake = cmake,
+        checks = checks,
     )
 
 # Release archives: built by `commands` and uploaded from `directory`, where they leave the archive.
-def package(name, image, commands, directory, arch = "amd64", deps = gcc_deps, session_repo = False, meson = None):
+def package(
+        name,
+        image,
+        commands,
+        directory,
+        arch = "amd64",
+        deps = gcc_deps,
+        session_repo = False,
+        meson = None,
+        labels = {}):
     image = registry + image
     m = meson_tools(meson)
     return workflow(name, "linux/" + arch, [
@@ -273,9 +328,9 @@ def package(name, image, commands, directory, arch = "amd64", deps = gcc_deps, s
             ["export JOBS=6"] + commands,
         ),
         upload_step(image, "cd %s && ../utils/ci/static-upload.sh" % directory),
-    ])
+    ], labels = labels)
 
-def static_linux(name, image, archive, arch = "amd64", deps = gcc_deps, cmake = {}):
+def static_linux(name, image, archive, arch = "amd64", deps = gcc_deps, cmake = {}, labels = {}):
     opts = {"STATIC_LIBSTD": True}
     opts.update(cmake)
     opts["LOCAL_MIRROR"] = default_cmake["LOCAL_MIRROR"]
@@ -286,12 +341,23 @@ def static_linux(name, image, archive, arch = "amd64", deps = gcc_deps, cmake = 
         "build",
         arch = arch,
         deps = deps,
+        labels = labels,
     )
+
+# The label the Raspberry Pi 5 agents carry, which the Pi 4s do not.
+pi5 = {"mem8": "yes"}
 
 mac_setup = [
     # If you don't do this then the C compiler doesn't have an include path containing basic system
     # headers.  WTF apple:
     'export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"',
+    # The workspace is a new temporary directory for every job, so absolute paths in the compile
+    # commands would miss the cache on every run.  This runs at the top of the workspace, whose
+    # path compilers see in its /private/var form.  With -g, ccache also hashes the working
+    # directory, since it ends up in the debug info; not hashing it lets a hit carry an earlier
+    # job's directory there, which CI builds don't care about.
+    'export CCACHE_BASEDIR="$(pwd -P)"',
+    "export CCACHE_NOHASHDIR=1",
 ]
 
 def macos(name, arch, cmake = {}):
@@ -374,7 +440,7 @@ def main(ctx):
                 "git --no-pager diff --exit-code --color || " +
                 "(printf '\\n\\n\\033[31;1mLint check failed; please run ./utils/format.sh\\033[0m\\n\\n'; exit 1)",
             ],
-        }]),
+        }], clone_settings = {"recursive": False}),
 
         workflow("API Documentation", "linux/amd64", [
             build_step(registry + "debian-stable", [
@@ -385,9 +451,9 @@ def main(ctx):
                 ". .venv/bin/activate",
                 "pip install -r requirements.txt",
                 "make build-all",
-            ]),
+            ], ccache_stats = False),
             upload_step(registry + "debian-stable", "cd docs/api && ../../utils/ci/docs-upload.sh"),
-        ], when = [{"event": "push", "branch": "dev"}]),
+        ], when = [{"event": "push", "branch": "dev"}], clone_settings = {"recursive": False}),
 
         linux("Debian sid", "debian-sid"),
 
@@ -421,8 +487,13 @@ def main(ctx):
         linux("Debian sid: C++23", "debian-sid", cmake = {"CMAKE_CXX_STANDARD": 23}),
         full_llvm(23, cxx = 23),
 
+        # libc++ rather than libstdc++ because libc++ annotates std::vector for AddressSanitizer by
+        # default, so a read of a vector's spare capacity is caught as well as one past its
+        # allocation.
+        full_llvm(23, sanitize = True),
+
         linux("Debian stable (i386)", "debian-stable/i386"),
-        linux("Debian 13", "debian-trixie", checks = [tests(), schema_history], clone = full_clone),
+        linux("Debian 13", "debian-trixie", checks = [tests(), schema_history], clone_settings = {"shallow": False}),
         clang(19, "Debian 13", "debian-trixie"),
         full_llvm(19, distro = "Debian 13", image = "debian-trixie"),
         linux("Debian 12", "debian-bookworm", meson = "bookworm-backports"),
@@ -431,8 +502,14 @@ def main(ctx):
 
         # The one build that compiles every dependency itself rather than taking the distro's, on
         # the oldest distro we support: what the release artifacts do, and the only thing that
-        # notices when a dependency we vendor stops building.
-        linux("Ubuntu 22.04 (static deps)", "ubuntu-jammy", cmake = {"BUILD_STATIC_DEPS": True}, meson = "pip"),
+        # notices when a dependency we vendor stops building.  Static libraries as well, because
+        # shared ones cannot take static dependencies (see the top-level CMakeLists.txt).
+        linux(
+            "Ubuntu 22.04 (static deps)",
+            "ubuntu-jammy",
+            cmake = {"BUILD_STATIC_DEPS": True, "BUILD_SHARED_LIBS": False},
+            meson = "pip",
+        ),
 
         # ARM builds; armhf builds in a 32-bit image on the arm64 agents.
         linux("Debian sid (ARM64)", "debian-sid", arch = "arm64", jobs = 4),
@@ -458,12 +535,21 @@ def main(ctx):
 
         static_linux("Static Linux: amd64", "debian-stable", "libsession-util-linux-amd64-TAG.tar.xz"),
         static_linux("Static Linux: i386", "debian-stable/i386", "libsession-util-linux-i386-TAG.tar.xz"),
-        static_linux("Static Linux: arm64", "debian-stable", "libsession-util-linux-arm64-TAG.tar.xz", arch = "arm64"),
+        # The slowest jobs in the pipeline, which a Pi 5 builds about three times faster than a
+        # Pi 4: waiting for a Pi 5 to come free finishes sooner than starting at once on a Pi 4.
+        static_linux(
+            "Static Linux: arm64",
+            "debian-stable",
+            "libsession-util-linux-arm64-TAG.tar.xz",
+            arch = "arm64",
+            labels = pi5,
+        ),
         static_linux(
             "Static Linux: armhf",
             "debian-stable/arm32v7",
             "libsession-util-linux-armhf-TAG.tar.xz",
             arch = "arm64",
+            labels = pi5,
         ),
         static_linux(
             "Static Windows x64",
