@@ -7,8 +7,8 @@
 namespace session::push::detail {
 
 /// Core's private swarm machinery, lent to push.  Push fetches from the swarm exactly the way a
-/// poll does -- the same re-aimed swarm request, the same per-node retrieve, the same cursor -- and
-/// going through Core for that keeps one implementation of each.  A friend of Core rather than
+/// retrieve does -- the same re-aimed swarm request, the same per-node retrieve, the same cursor --
+/// and going through Core for that keeps one implementation of each.  A friend of Core rather than
 /// public API, because nothing outside libsession should be building retrieves by hand.
 class CoreAccess {
   public:
@@ -31,7 +31,7 @@ class CoreAccess {
     /// One retrieve of `ns` from `node`, resuming from that node's cursor.
     static std::vector<std::byte> retrieve_body(
             core::Core& core, const network::service_node& node, config::Namespace ns) {
-        return core._build_poll_body(node, {ns});
+        return core._build_retrieve_body(node, {ns});
     }
 
     static void record_cursor(

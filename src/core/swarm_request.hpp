@@ -4,7 +4,7 @@
 /// signed, what the signed value looks like, and how long one is allowed to take.
 ///
 /// Internal to libsession: core and push include it.  It exists because more than one part talks to
-/// a swarm -- polling, sending a message, pushing a config, fetching a message a push could not
+/// a swarm -- retrieving, sending a message, pushing a config, fetching a message a push could not
 /// carry -- and each of them needs the same answers.  Transcribing them separately is how one copy
 /// ends up disagreeing with the storage server.
 
@@ -105,7 +105,9 @@ inline network::Request swarm_request(
             std::move(body),
             network::RequestCategory::standard_small,
             SWARM_REQUEST_TIMEOUT};
-    req.swarm_pubkey = swarm_pubkey;
+    // A single entry: every Core request is about one account, including its batches, whose
+    // sub-requests all address the same swarm
+    req.swarm_pubkeys = {swarm_pubkey};
     req.overall_timeout = SWARM_OVERALL_TIMEOUT;
     return req;
 }
@@ -130,15 +132,15 @@ inline std::string delete_signature_value(std::span<const std::string> hashes) {
     return to_sign;
 }
 
-// The namespaces an account's swarm is polled for.  Push subscriptions are derived from this too,
-// so that a namespace added to the poll cannot be left out of them unnoticed.
+// The namespaces an account's swarm is asked for.  Push subscriptions are derived from this too,
+// so that a namespace added to what we receive cannot be left out of them unnoticed.
 //
 // Order matters: the batch's results are handled in this order, so a namespace whose contents
 // another one's depend on has to come first.  The configs lead because a message arriving in the
-// same poll may be from a contact those configs are what tells us about; among themselves,
+// same retrieve may be from a contact those configs are what tells us about; among themselves,
 // ConvoInfoVolatile comes last because it refers to conversations that Contacts and UserGroups
 // are what establish.
-inline constexpr std::array POLL_NAMESPACES = {
+inline constexpr std::array RECEIVE_NAMESPACES = {
         config::Namespace::UserProfile,
         config::Namespace::Contacts,
         config::Namespace::UserGroups,
@@ -150,7 +152,7 @@ inline constexpr std::array POLL_NAMESPACES = {
 // Ceiling on continuation rounds when retrieving from one node.  A well-behaved node exhausts a
 // namespace in far fewer; this exists so that a node whose `more` never goes false cannot be asked
 // indefinitely.
-constexpr int POLL_MAX_ROUNDS = 20;
+constexpr int RETRIEVE_MAX_ROUNDS = 20;
 
 /// One namespace's slice of a batch retrieve response, decoded but not yet handled.
 ///

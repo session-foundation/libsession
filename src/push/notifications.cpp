@@ -191,7 +191,7 @@ namespace {
         // Not yet, but this member says it holds more past what it returned, so the message may
         // still be among it.  The continuation goes back to the same member, whose cursor it
         // resumes from.
-        if (got->more && round + 1 < core::POLL_MAX_ROUNDS)
+        if (got->more && round + 1 < core::RETRIEVE_MAX_ROUNDS)
             return ask(op, res.node, round + 1);
 
         member_done(op);

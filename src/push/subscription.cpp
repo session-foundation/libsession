@@ -304,7 +304,7 @@ b32 Notifications::encryption_key() {
 
 std::vector<config::Namespace> Notifications::account_namespaces() {
     std::vector<config::Namespace> out;
-    for (auto ns : core::POLL_NAMESPACES) {
+    for (auto ns : core::RECEIVE_NAMESPACES) {
         // Our own published PFS keys.  Core polls them only to learn that its own publish landed;
         // a rotation also writes the device group (21), which is subscribed and carries the
         // private keys a device actually needs.
