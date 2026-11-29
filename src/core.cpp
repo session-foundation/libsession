@@ -154,7 +154,7 @@ Core::~Core() {
                 if (globals.have_account())
                     configs.store_dumps();
             } catch (const std::exception& e) {
-                log::warning(cat, "Could not store the config dumps at shutdown: {}", e.what());
+                log::error(cat, "Could not store the config dumps at shutdown: {}", e.what());
             }
             _jq.stop();
         });
