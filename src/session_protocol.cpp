@@ -1056,10 +1056,12 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
     if (result.success)
         result.error_len_incl_null_terminator = 0;
 
-    std::memcpy(
-            result.sender_ed25519_pubkey.data,
-            result_cpp.sender_ed25519_pubkey.data(),
-            sizeof(result.sender_ed25519_pubkey.data));
+    // Left zero for a group message, which has no Ed25519 key to give.
+    if (result_cpp.sender_ed25519_pubkey)
+        std::memcpy(
+                result.sender_ed25519_pubkey.data,
+                result_cpp.sender_ed25519_pubkey->data(),
+                sizeof(result.sender_ed25519_pubkey.data));
     std::memcpy(
             result.sender_x25519_pubkey.data,
             result_cpp.sender_x25519_pubkey.data(),

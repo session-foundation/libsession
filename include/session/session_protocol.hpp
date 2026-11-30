@@ -329,13 +329,13 @@ struct DecodedEnvelope {
     // The protobuf-encoded `Content` of the message, decrypted and with its padding removed.
     std::vector<std::byte> content_plaintext;
 
-    // Sender public key extracted from the encrypted content payload. This is not set if the
-    // envelope was a groups v2 envelope where the envelope was encrypted and only the x25519 pubkey
-    // was available.
-    b32 sender_ed25519_pubkey;
+    // The sender's Ed25519 pubkey, for a one-to-one message: its encrypted content carries the key
+    // it was signed with.  Always nullopt for a groups v2 message, which carries only the sender's
+    // Session ID, and an X25519 key cannot be turned back into the Ed25519 key it came from.
+    std::optional<b32> sender_ed25519_pubkey;
 
-    // The x25519 pubkey, always populated on successful parse. Either it's present from decrypting
-    // a Groups v2 envelope or it's re-derived from the Ed25519 pubkey.
+    // The sender's X25519 pubkey, for every message: derived from the Ed25519 pubkey for a
+    // one-to-one message, and taken from the Session ID inside a groups v2 message.
     b32 sender_x25519_pubkey;
 
     // The sender's Session Pro signature, set when the message carries Pro data for it to be
@@ -537,7 +537,8 @@ std::vector<std::byte> encode_for_group(
 /// - `sent_timestamp` -- When the sender says it sent the message.
 /// - `content_plaintext` -- Decrypted contents of the envelope structure. This is the protobuf
 ///   encoded stream that can be parsed into a protobuf `Content` structure.
-/// - `sender_ed25519_pubkey` -- The sender's ed25519 public key embedded in the encrypted payload.
+/// - `sender_ed25519_pubkey` -- The sender's ed25519 public key embedded in the encrypted payload
+///   (always set by this function).
 /// - `sender_x25519_pubkey` -- The sender's x25519 public key, derived from the sender's ed25519
 ///   key.
 /// - `pro_sig` -- The sender's Session Pro signature, if the message carries Pro data.

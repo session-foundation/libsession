@@ -1089,6 +1089,8 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
 
         auto decoded = decode_dm_envelope(recip_sk, encoded, pro_backend::PUBKEY);
         CHECK(decoded.sent_timestamp == ts);
+        CHECK(decoded.sender_ed25519_pubkey == sender_pk);
+        CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
         CHECK_FALSE(decoded.pro_sig);
         CHECK_FALSE(decoded.pro);
 
@@ -1107,6 +1109,52 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
         scope_exit c_free{[&]() { session_protocol_decode_envelope_free(&c); }};
         REQUIRE(c.success);
         CHECK_FALSE(c.envelope.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG);
+        check_c_envelope(decoded.sent_timestamp, decoded.pro_sig, c.envelope);
+        CHECK(std::ranges::equal(
+                std::as_bytes(std::span{c.sender_ed25519_pubkey.data}), sender_pk));
+    }
+
+    SECTION("Group message, which has no sender Ed25519 key") {
+        auto sender_seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+        auto group_seed = "0123456789abcdef0123456789abcdef22222222222222222222222222222222"_hex_b;
+        auto [sender_pk, sender_sk] = ed25519::keypair(sender_seed);
+        auto [group_pk, group_sk] = ed25519::keypair(group_seed);
+        b33 group_id;
+        group_id[0] = std::byte{0x03};
+        std::ranges::copy(group_pk, group_id.begin() + 1);
+        b32 group_key;
+        group_key.fill(std::byte{0x11});
+
+        content.set_sigtimestamp(epoch_ms(ts));
+        auto plaintext = content.SerializeAsString();
+        auto encoded = encode_for_group(
+                to_span(plaintext), sender_sk, ts, group_id, group_key, std::nullopt);
+
+        std::array<std::span<const std::byte, 32>, 1> keys{group_key};
+        auto decoded = decode_group_envelope(keys, group_pk, encoded, pro_backend::PUBKEY);
+        CHECK(decoded.sent_timestamp == ts);
+        CHECK_FALSE(decoded.sender_ed25519_pubkey);
+        CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
+
+        span_u8 c_key{to_unsigned(group_key.data()), group_key.size()};
+        session_protocol_decode_envelope_keys c_keys{};
+        c_keys.group_ed25519_pubkey = {to_unsigned(group_pk.data()), group_pk.size()};
+        c_keys.decrypt_keys = &c_key;
+        c_keys.decrypt_keys_len = 1;
+        auto c = session_protocol_decode_envelope(
+                &c_keys,
+                encoded.data(),
+                encoded.size(),
+                pro_backend::PUBKEY.data(),
+                pro_backend::PUBKEY.size(),
+                nullptr,
+                0);
+        scope_exit c_free{[&]() { session_protocol_decode_envelope_free(&c); }};
+        REQUIRE(c.success);
+        CHECK(std::ranges::equal(c.sender_ed25519_pubkey.data, std::array<unsigned char, 32>{}));
+        CHECK(std::ranges::equal(
+                std::as_bytes(std::span{c.sender_x25519_pubkey.data}),
+                ed25519::pk_to_x25519(sender_pk)));
         check_c_envelope(decoded.sent_timestamp, decoded.pro_sig, c.envelope);
     }
 }
