@@ -4,8 +4,9 @@
 /// signed, what the signed value looks like, and how long one is allowed to take.
 ///
 /// Internal to the core library.  It exists because more than one part of Core talks to a swarm --
-/// polling, sending a message, pushing a config -- and each of them needs the same three answers.
-/// Transcribing them separately is how one copy ends up disagreeing with the storage server.
+/// retrieving, sending a message, pushing a config -- and each of them needs the same three
+/// answers.  Transcribing them separately is how one copy ends up disagreeing with the storage
+/// server.
 
 #include <chrono>
 #include <cstdint>
@@ -99,7 +100,9 @@ inline network::Request swarm_request(
             std::move(body),
             network::RequestCategory::standard_small,
             SWARM_REQUEST_TIMEOUT};
-    req.swarm_pubkey = swarm_pubkey;
+    // A single entry: every Core request is about one account, including its batches, whose
+    // sub-requests all address the same swarm
+    req.swarm_pubkeys = {swarm_pubkey};
     req.overall_timeout = SWARM_OVERALL_TIMEOUT;
     return req;
 }

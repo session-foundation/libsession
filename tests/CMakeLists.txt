@@ -45,7 +45,11 @@ set(LIB_SESSION_UTESTS_SOURCES
     test_group_info.cpp
     test_group_members.cpp
     test_hash.cpp
+    test_image_jpeg.cpp
+    test_image_platform.cpp
+    test_image_probe.cpp
     test_image_thumbhash.cpp
+    test_image_vips.cpp
     #test_logging.cpp  # Handled separately, see below
     test_multi_encrypt.cpp
     test_mnemonics.cpp
@@ -68,12 +72,14 @@ list(APPEND LIB_SESSION_UTESTS_SOURCES
     test_backed_session_open_group_server.cpp
     test_ip_country.cpp
     test_network_clock.cpp
+    test_network_config.cpp
     test_network_swarm.cpp
     test_onionreq.cpp
     test_onion_request_router.cpp
+    test_quic_transport.cpp
     test_snode_pool.cpp
     test_core_network.cpp
-    test_poll.cpp
+    test_receive.cpp
     test_profile_fetch.cpp
     test_pfs_key_cache.cpp
     test_sqlite_bind.cpp)
@@ -88,11 +94,26 @@ target_link_libraries(test_libs INTERFACE
     sessiondep::nettle
     session::SQLite
     sessiondep::libsodium
-    mlkem_native::mlkem768
     nlohmann_json::nlohmann_json
-    oxen::logging)
+    oxen::logging
+    # test_session_encrypt uses session::mlkem768 directly.
+    session-router::core)
 
-target_link_libraries(test_libs INTERFACE libsession::network)
+target_link_libraries(test_libs INTERFACE
+    libsession::network
+    libsession::image
+    # The image tests inspect libvips and libheif directly to confirm what libsession::image did.
+    sessiondep::vips
+    sessiondep::libheif)
+if(APPLE)
+    # The platform tests encode their own HEIC fixtures with ImageIO.  libsession::image links these
+    # privately, which reaches us only when it is a static library.
+    target_link_libraries(test_libs INTERFACE
+        "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
+endif()
+if(SESSION_ENABLE_JPEGLI)
+    target_compile_definitions(test_libs INTERFACE SESSION_ENABLE_JPEGLI)
+endif()
 
 add_executable(testAll main.cpp ${LIB_SESSION_UTESTS_SOURCES})
 target_include_directories(testAll PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -154,10 +175,3 @@ endif()
 
 add_executable(swarm-auth-test EXCLUDE_FROM_ALL swarm-auth-test.cpp)
 target_link_libraries(swarm-auth-test PRIVATE config)
-
-if(STATIC_BUNDLE)
-    add_executable(static-bundle-test static_bundle.cpp)
-    target_include_directories(static-bundle-test PUBLIC ../include)
-    target_link_libraries(static-bundle-test PRIVATE "${PROJECT_BINARY_DIR}/libsession-util.a" oxenc::oxenc oxen::quic)
-    add_dependencies(static-bundle-test session-util)
-endif()

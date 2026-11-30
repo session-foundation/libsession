@@ -24,7 +24,7 @@
 
 /// `session::client::Client` is the conversation-level data model of a Session client: the
 /// conversation list, message history, unread state and drafts, built on top of a `core::Core`
-/// which owns the synced account state (keys, configs, polling, decryption).
+/// which owns the synced account state (keys, configs, receiving, decryption).
 ///
 /// Client owns a Core rather than being part of one.  The consequence that matters is the one the
 /// compiler enforces: Core has no dependency on Client, and builds, tests and runs with none of
@@ -297,7 +297,7 @@ class Client {
     /// swarm still holds the message, and the swarm hash on that row is the only thing that
     /// recognises it if it is delivered again -- which a storage server makes likely rather than
     /// hypothetical, since it stops honouring a `last_hash` once that has expired and answers the
-    /// next poll with the whole retention window.  Delete the row and the message comes back
+    /// next retrieve with the whole retention window.  Delete the row and the message comes back
     /// looking new.
     ///
     /// Files are not touched.  An attachment's path names a file the user chose -- one they picked
@@ -1186,10 +1186,16 @@ class Client {
             const OutgoingMessage& msg,
             Conversation::upload_progress on_upload);
 
+    // A send's upload handler as the chain below carries it: made once where the send or retry
+    // begins, then shared by every lambda that reports, so a report copies a pointer rather than
+    // the callable, and the whole message talks to the one callable it was given -- state in it is
+    // never split across copies by role or by attachment.  Null for a send with no handler.
+    using upload_handler = std::shared_ptr<const Conversation::upload_progress>;
+
     // Uploads the message's first attachment that has no url yet and, when there are none left,
     // finishes the send.  Each upload's completion calls this again, so the chain runs one file at
     // a time and resumes wherever it was left -- which is also what a retry does.
-    void _upload_next(int64_t client_id, Conversation::upload_progress on_upload);
+    void _upload_next(int64_t client_id, upload_handler on_upload);
 
     // The rest of `_upload_next`, once the disk loop has looked at the file: uploads attachment
     // `index` from `path`, or fails the message for good if `file_size` says the file is gone.
@@ -1198,7 +1204,7 @@ class Client {
             size_t index,
             std::string path,
             std::optional<int64_t> file_size,
-            Conversation::upload_progress on_upload);
+            upload_handler on_upload);
 
     // Rebuilds the message's content with its now-uploaded attachments named in it, replaces what
     // was stored, and dispatches it.  Rebuilt from the database rather than from what send_message
@@ -1220,6 +1226,12 @@ class Client {
     // binds that in first and hands the result here; what is shared is the hop and the emptiness,
     // not what the numbers are about.
     transfer_progress _dispatch_progress(transfer_progress cb);
+
+    // The same for a send's or a retry's upload handler, wrapped once where the send begins so that
+    // every report -- started, progress, failed, done -- leaves through the dispatcher as a
+    // download's do.  Called only on Core's loop, which is where `_dispatch_out` reads the
+    // dispatcher.  Null when given an empty handler.
+    upload_handler _dispatch_upload(Conversation::upload_progress cb);
 
     // The same for a caller following one attachment, with its identity filled in before the hop:
     // the download reports only numbers, and which attachment they are about is this layer's to
@@ -1677,9 +1689,9 @@ class Client {
     void _emit_messages(bool added, std::vector<int64_t> ids);
 
     // Conversations whose settled state still has to be reported.  A conversation is marked here
-    // rather than reported immediately so that a poll delivering fifty messages to one conversation
-    // reports it once; `_flush_pending` is scheduled on the loop and runs when the work that
-    // dirtied them is finished.
+    // rather than reported immediately so that a retrieve delivering fifty messages to one
+    // conversation reports it once; `_flush_pending` is scheduled on the loop and runs when the
+    // work that dirtied them is finished.
     std::vector<ConversationId> _dirty;
     // Of those, the ones that did not exist before: reported as added rather than updated.
     std::unordered_set<ConversationId> _added;
@@ -1716,13 +1728,13 @@ class Client {
     void _report_lists(bool convos_changed, bool requests_changed);
 
   public:
-    /// The account state this Client is built on: keys, device group, configs, polling.  A
+    /// The account state this Client is built on: keys, device group, configs, receiving.  A
     /// Client-based application uses this for everything below the conversation layer.
     ///
     /// Declared last, which is load-bearing rather than stylistic: members are destroyed in reverse
     /// declaration order, so this is destroyed *first*.  Core's callbacks and loop jobs capture
     /// `this` and reach the members above -- the signal registry, the send-id map, the pending
-    /// flush -- and Core's polling thread can be part-way through delivering one when a Client is
+    /// flush -- and Core's loop thread can be part-way through delivering one when a Client is
     /// destroyed.  `quic::Loop::~Loop()` joins that thread, so once this member is gone no callback
     /// can fire, and everything destroyed after it is unreachable by definition.
     ///

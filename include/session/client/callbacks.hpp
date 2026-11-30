@@ -104,8 +104,8 @@ struct callbacks {
 
     /// A conversation's contents changed: a new or edited message, a name, an unread count, its
     /// last activity.  Fired once with the conversation's settled state rather than once per
-    /// underlying change, so a poll that delivers fifty messages to one conversation fires this
-    /// once.
+    /// underlying change, so a retrieve that delivers fifty messages to one conversation fires
+    /// this once.
     ///
     /// The second argument says where the row was and where it belongs now, which is enough to
     /// apply without consulting anything: remove it from `from`, insert it into `to`.
@@ -115,10 +115,10 @@ struct callbacks {
     /// detect it.  A subscriber that has not read the list once with `conversations()` has nothing
     /// to place rows into.
     ///
-    /// Several changed at once -- one poll, one config merge pinning and hiding several rows -- are
-    /// reported in the order of the lists they end up in, top to bottom, so each one's anchor has
-    /// already been placed or never moved.  A pin, unpin, hide or unhide is reported here like any
-    /// other change: a hidden row's `to` is `none`.
+    /// Several changed at once -- one retrieve, one config merge pinning and hiding several rows
+    /// -- are reported in the order of the lists they end up in, top to bottom, so each one's
+    /// anchor has already been placed or never moved.  A pin, unpin, hide or unhide is reported
+    /// here like any other change: a hidden row's `to` is `none`.
     std::function<void(AnyConversation&&, ListPlacement&&)> conversation_updated;
 
     /// A conversation is gone and should be dropped from the list it is in, which is the second
