@@ -122,14 +122,23 @@ if [ "$CONFIGURATION" == "Debug" ] || [ "$CONFIGURATION" == "Debug_Compile_LibSe
 fi
 
 if [ "${SHOULD_BUILD_STATIC_LIBS}" == "SHOULD_BUILD_STATIC_LIBS" ]; then
+    # The builds run with a cleared environment, to keep them hermetic: only these variables, and
+    # ccache's settings, survive.
+    build_env=(PATH="$PATH" SDKROOT="$(xcrun --sdk macosx --show-sdk-path)")
+    for var in $(compgen -e); do
+        if [[ $var == CCACHE_* ]]; then
+            build_env+=("$var=${!var}")
+        fi
+    done
+
     for i in "${!TARGET_ARCHS[@]}"; do
         build="${BUILD_DIR}/${TARGET_ARCHS[$i]}"
         platform="${TARGET_PLATFORMS[$i]}"
         echo "Building ${TARGET_ARCHS[$i]} for $platform in $build"
 
-        env -i PATH="$PATH" SDKROOT="$(xcrun --sdk macosx --show-sdk-path)" \
+        env -i "${build_env[@]}" \
             ./utils/static-bundle.sh "$build" "" \
-            -DCMAKE_TOOLCHAIN_FILE="${projdir}/external/ios-cmake/ios.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="${projdir}/cmake/session-deps/external/ios-cmake/ios.toolchain.cmake" \
             -DPLATFORM=$platform \
             -DDEPLOYMENT_TARGET=$IPHONEOS_DEPLOYMENT_TARGET \
             -DENABLE_BITCODE=$ENABLE_BITCODE \
@@ -215,6 +224,10 @@ if [ "${SHOULD_CREATE_FRAMEWORK}" == "SHOULD_CREATE_FRAMEWORK" ]; then
     # The 'module.modulemap' is needed for XCode to be able to find the headers
     modmap="${OUTPUT_DIR}/module.modulemap"
     echo "module SessionUtil {" >"$modmap"
+    # libunistring (via gnutls -> libidn2) calls iconv, which session-deps takes from the system on
+    # Apple rather than bundling.  An SPM binary target can't declare linker flags, so autolink it
+    # from the module instead.
+    echo "  link \"iconv\"" >>"$modmap"
     echo "  module capi {" >>"$modmap"
     for x in $(cd include && find session -name '*.h'); do
         echo "    header \"$x\"" >>"$modmap"

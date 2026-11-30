@@ -178,7 +178,7 @@ CREATE TABLE messages (
     -- A row rather than a DELETE because `swarm_hash` is what a redelivery dedupes against, and a
     -- message deleted only here is still on the swarm to be delivered again.  Removing the row
     -- would let it come back looking new -- which is not hypothetical: a storage server stops
-    -- honouring a `last_hash` once it has expired, and the poll that follows returns the whole
+    -- honouring a `last_hash` once it has expired, and the retrieve that follows returns the whole
     -- retention window.
     --
     -- Which of the two it is has to survive, not just that it happened: deleting for everyone is
@@ -247,6 +247,14 @@ CREATE INDEX messages_wire_key ON messages(conversation, sender, timestamp);
 -- is precisely the lookup this serves.
 CREATE INDEX messages_reply_target ON messages(conversation, reply_author, reply_timestamp)
     WHERE reply_timestamp IS NOT NULL;
+
+-- Every start resets the sends the last run left in flight (Client::_init), filtering on these two
+-- columns; without an index each of those statements reads the whole table, so starting up slows
+-- with history.  Partial because both are NULL on every incoming message -- usually most of them --
+-- and nothing asks for those, which leaves the index the size of the outgoing messages alone.
+CREATE INDEX messages_send_state ON messages(send_state) WHERE send_state IS NOT NULL;
+CREATE INDEX messages_sync_send_state ON messages(sync_send_state)
+    WHERE sync_send_state IS NOT NULL;
 
 -- `count` is a structural fact about the messages table, so triggers can own it outright: there is
 -- no judgement involved in how many rows a conversation has.
@@ -391,7 +399,9 @@ CREATE TABLE message_attachments (
     -- A claim by the sender, believed by nothing: it is checked against what actually arrives, and
     -- decryption throws if it exceeds that.
     --
-    -- Set together when an upload succeeds, or read together out of an arriving pointer.
+    -- Set together when an upload succeeds, or read together out of an arriving pointer.  An
+    -- outgoing attachment's size is also set as it is sent, from the file, so its total is known
+    -- before the upload starts.
     url TEXT,
     key BLOB,
     size INTEGER,

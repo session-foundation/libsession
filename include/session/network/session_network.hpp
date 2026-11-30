@@ -3,7 +3,8 @@
 #include <filesystem>
 #include <limits>
 #include <optional>
-#include <oxen/quic.hpp>
+#include <oxen/quic/loop.hpp>
+#include <span>
 
 #include "session/clock.hpp"
 #include "session/network/backends/session_file_server.hpp"
@@ -22,7 +23,15 @@ namespace session::network {
 
 namespace detail {
     class RequestQueue;
-}
+
+    /// The offset a clock resync applies, given what each of its requests measured (nullopt for
+    /// one that failed): the median of the measurements, or zero when that is smaller than
+    /// `min_offset` in either direction.  nullopt when every request failed, which leaves the
+    /// current offset in place.
+    std::optional<std::chrono::milliseconds> resync_offset(
+            std::span<const std::optional<std::chrono::milliseconds>> measured,
+            std::chrono::milliseconds min_offset);
+}  // namespace detail
 
 namespace fs = std::filesystem;  // NOLINT(misc-unused-alias-decls)
 
@@ -100,7 +109,7 @@ class Network {
     virtual ~Network();
 
     bool has_retrieved_time_offset() const {
-        return (_last_successful_clock_resync == std::chrono::steady_clock::time_point{});
+        return (_last_successful_clock_resync != std::chrono::steady_clock::time_point{});
     };
     std::chrono::milliseconds network_time_offset() const {
         return std::chrono::duration_cast<std::chrono::milliseconds>(AdjustedClock::get_offset());
@@ -115,7 +124,8 @@ class Network {
     /// False for onion requests, and not as a matter of it being unimplemented: the storage server
     /// keys a subscription to the connection the request arrived on, which for an onion request is
     /// the last relay's rather than ours, so subscribing over one would register a relay as the
-    /// subscriber.  Anything relying on pushed messages has to keep polling in that mode.
+    /// subscriber.  Anything relying on pushed messages has to keep retrieving periodically in that
+    /// mode.
     bool supports_server_push() const { return config.router != opt::router::Type::onion_requests; }
 
     /// How requests reach their destination on this network.
@@ -177,10 +187,21 @@ class Network {
     void _close_connections();
     void _recalculate_status();
     void _update_status(ConnectionStatus new_status);
-    void _update_network_state(const std::string& body);
-    // Writes the swarm a 421 reported into the cache.  Does not retry: choosing another member is
-    // the caller's, since only the caller can know which node it ended up talking to.
-    void _adopt_swarm_from_421(const x25519_pubkey& swarm_pubkey, std::string_view body);
+    void _update_network_state(const nlohmann::json& json);
+
+    // An account's redirect is left empty where there was none to take.
+    response::swarm_rejections _take_swarm_redirects(
+            const Request& request, const nlohmann::json* json, int16_t status_code);
+    void _refresh_if_unredirected(const response::swarm_rejections& rejections);
+
+    // Corrects the swarm a 421 disproved, then reports the 421.  Does not retry: choosing another
+    // member is the caller's, since only the caller can know which node it ended up talking to.
+    void _handle_421(
+            Request original_request,
+            response::swarm_rejections rejections,
+            std::vector<std::pair<std::string, std::string>> headers,
+            std::optional<std::string> body,
+            network_response_callback_t final_callback);
 
     void _resync_clock(
             std::optional<Request> original_request, network_response_callback_t request_callback);
@@ -189,7 +210,7 @@ class Network {
             const uint8_t index,
             const service_node& node,
             const uint8_t total_requests);
-    void _on_clock_resync_complete(const uint8_t total_requests);
+    void _on_clock_resync_complete();
 
     Request _preprocess_request(Request request);
 };
