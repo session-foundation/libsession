@@ -343,7 +343,7 @@ std::vector<std::byte> encode_dm_v1(
 std::vector<std::byte> encode_for_group(
         std::span<const std::byte> plaintext,
         const ed25519::PrivKeySpan& ed25519_privkey,
-        std::chrono::milliseconds sent_timestamp,
+        sys_ms sent_timestamp,
         std::span<const std::byte, 33> group_ed25519_pubkey,
         std::span<const std::byte, 32> group_enc_key,
         const ed25519::OptionalPrivKeySpan& pro_rotating_ed25519_privkey) {
@@ -360,7 +360,7 @@ std::vector<std::byte> encode_for_group(
     SessionProtos::Envelope envelope;
     envelope.set_type(SessionProtos::Envelope_Type_CLOSED_GROUP_MESSAGE);
     envelope.set_sourcedevice(1);
-    envelope.set_timestamp(sent_timestamp.count());
+    envelope.set_timestamp(epoch_ms(sent_timestamp));
     envelope.set_content(plaintext.data(), plaintext.size());
     attach_pro_sig_to_envelope(envelope, plaintext, pro_rotating_ed25519_privkey);
 
@@ -994,7 +994,7 @@ session_protocol_encoded_for_destination session_protocol_encode_for_group(
                 std::span{static_cast<const std::byte*>(plaintext), plaintext_len},
                 ed25519::PrivKeySpan{
                         static_cast<const unsigned char*>(ed25519_privkey), ed25519_privkey_len},
-                std::chrono::milliseconds(sent_timestamp_ms),
+                from_epoch_ms(sent_timestamp_ms),
                 to_byte_span(group_ed25519_pubkey->data),
                 to_byte_span(group_enc_key->data),
                 ed25519::OptionalPrivKeySpan{

@@ -501,7 +501,7 @@ std::vector<std::byte> encode_for_community(
 ///   not be already encrypted and must not be padded.
 /// - ed25519_privkey -- The sender's Ed25519 private key; accepts a 32-byte seed or 64-byte
 ///   libsodium key. Used to encrypt the plaintext.
-/// - sent_timestamp -- The timestamp to assign to the message envelope, in milliseconds.
+/// - sent_timestamp -- The timestamp to assign to the message envelope.
 /// - group_ed25519_pubkey -- The group's public key (33 bytes) for encryption with a 0x03 prefix
 /// - group_enc_key -- The group's encryption key (32 bytes) for groups v2 messages, typically the
 ///   latest key for the group (e.g., Keys::group_enc_key).
@@ -516,7 +516,7 @@ std::vector<std::byte> encode_for_community(
 std::vector<std::byte> encode_for_group(
         std::span<const std::byte> plaintext,
         const ed25519::PrivKeySpan& ed25519_privkey,
-        std::chrono::milliseconds sent_timestamp,
+        sys_ms sent_timestamp,
         std::span<const std::byte, 33> group_ed25519_pubkey,
         std::span<const std::byte, 32> group_enc_key,
         const ed25519::OptionalPrivKeySpan& pro_rotating_ed25519_privkey);
