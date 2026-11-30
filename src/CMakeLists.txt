@@ -44,8 +44,6 @@ macro(add_libsession_util_library name)
         OUTPUT_NAME session-${name}
         SOVERSION ${LIBSESSION_LIBVERSION})
 
-    libsession_static_bundle(${name})
-
     list(APPEND export_targets ${name})
 endmacro()
 
@@ -61,9 +59,9 @@ add_libsession_util_library(crypto
     attachments.cpp
     blinding.cpp
     crypto/ed25519.cpp
-    crypto/mlkem768.cpp
     crypto/x25519.cpp
     curve25519.cpp
+    encrypt.cpp
     hash.cpp
     multi_encrypt.cpp
     random.cpp
@@ -113,12 +111,14 @@ target_link_libraries(crypto
     session::secure_buffer
     PRIVATE
     sessiondep::libsodium
+    sessiondep::libzstd
     # AES-CBC for legacy attachment decryption, which libsodium has no equivalent of: it exposes
     # AES only as GCM, and only where the hardware supports it.
     sessiondep::nettle
     sessiondep::simdutf
     sessiondep::libutf8proc
-    mlkem_native::mlkem768
+    # session::mlkem768
+    session-router::core
     nlohmann_json::nlohmann_json
     libsession::protos
 )
@@ -168,8 +168,9 @@ target_link_libraries(
     libsession::protos
     sessiondep::libsodium
     nlohmann_json::nlohmann_json
-    mlkem_native::mlkem768
     oxen::quic
+    # session::mlkem768
+    session-router::core
 )
 
 target_link_libraries(config
@@ -203,16 +204,16 @@ add_libsession_util_library(network
     network/transport/quic_transport.cpp
     network/routing/direct_router.cpp
     network/routing/onion_request_router.cpp
+    network/routing/session_router_router.cpp
 )
 
 target_link_libraries(network
     PUBLIC
     crypto
     oxen::quic
-    # service_node.hpp declares `service_node::from_json(nlohmann::json)`, so anything including it
-    # -- which core.hpp does, and so anything using core -- needs the json headers.
     nlohmann_json::nlohmann_json
     PRIVATE
+    session-router::core
     sessiondep::libsodium
     sessiondep::nettle
     date::date
@@ -233,14 +234,6 @@ if(WITH_IP_GEOLOCATION)
     target_sources(network PRIVATE network/ip_country/data.cpp)
 else()
     target_sources(network PRIVATE network/ip_country/no_data.cpp)
-endif()
-
-if(ENABLE_NETWORKING_SROUTER)
-    target_sources(network
-        PRIVATE
-        network/routing/session_router_router.cpp)
-    target_link_libraries(network PUBLIC session-router::core)
-    target_compile_definitions(network PUBLIC ENABLE_NETWORKING_SROUTER)
 endif()
 
 if (BUILD_STATIC_DEPS)
@@ -323,7 +316,6 @@ else()
     endif()
 endif()
 add_library(version STATIC version.c)
-libsession_static_bundle(version)
 target_include_directories(version PRIVATE ../include)
 target_link_libraries(common INTERFACE version)
 

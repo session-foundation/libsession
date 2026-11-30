@@ -8,7 +8,9 @@
 #include <fstream>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
+#include <oxen/quic/result.hpp>
 #include <ranges>
+#include <unordered_set>
 
 #include "session/file.hpp"
 #include "session/hash.hpp"
@@ -368,7 +370,12 @@ void OnionRequestRouter::_start_setup() {
 
         if (snode_pool->size() == 0)
             // The pool outlives us, so this one keeps a weak guard rather than a bare `this`.
-            snode_pool->refresh_if_needed({}, [weak_self = weak_from_this(), this] {
+            snode_pool->refresh_if_needed({}, [weak_self = weak_from_this(), this](bool refreshed) {
+                // Setup finishes either way: not finishing leaves the router permanently unusable,
+                // where finishing with an empty pool just means the first request refreshes again
+                if (!refreshed)
+                    log::warning(cat, "Finishing router setup without a refreshed snode pool.");
+
                 if (auto self = weak_self.lock())
                     _jq.call([this] { _finish_setup(); });
             });
@@ -722,9 +729,37 @@ void OnionRequestRouter::_finish_setup() {
     }
 }
 
+// A cached edge node is handed to `_build_path` as a forced first hop, so it is the one node in a
+// path that never passes the strike filter `get_unused_nodes` applies to the rest, and the only
+// thing that dropped it was `edge_node_cache_duration` (10 days).
+//
+// Being struck out costs it the cached-edge-node role, not its place in the pool: it stays a node
+// like any other and `get_unused_nodes` can pick it again once its strikes expire.  Keeping the
+// entry and merely skipping it would hand the role back at that expiry, by which point we have been
+// running on a different edge node for two days - that is a second change of first hop, not a
+// return to a stable one.
+void OnionRequestRouter::_drop_struck_cached_edge_nodes() {
+    auto snode_pool = _snode_pool.lock();
+
+    if (!snode_pool)
+        return;
+
+    std::erase_if(_cached_edge_nodes, [&snode_pool](const auto& cached) {
+        if (!snode_pool->node_struck_out(cached.node))
+            return false;
+
+        log::debug(
+                cat,
+                "Dropping cached edge node {}, it has been struck out.",
+                cached.node.to_string());
+        return true;
+    });
+}
+
 void OnionRequestRouter::_pre_build_paths_if_needed() {
     if (!_config.disable_pre_build_paths) {
         log::info(cat, "Pre-building initial paths.");
+        _drop_struck_cached_edge_nodes();
         std::vector<cached_edge_node> edge_nodes = _cached_edge_nodes;
 
         if (_config.single_path_mode) {
@@ -1278,14 +1313,60 @@ void OnionRequestRouter::_build_path(
 
         snode_pool->refresh_if_needed(
                 nodes_to_exclude,
-                [weak_self = weak_from_this(),
-                 this,
-                 category,
-                 initiating_req_id,
-                 nodes_to_exclude]() {
+                [weak_self = weak_from_this(), this, category, initiating_req_id, nodes_to_exclude](
+                        bool refreshed) {
                     auto self = weak_self.lock();
                     if (!self)
                         return;
+
+                    // Rebuilding lands back in this same branch unless the pool can now fill a
+                    // path, and `refreshed` includes nothing having needed refreshing, which calls
+                    // back inline - so rebuilding without checking first recurses until the stack
+                    // gives out
+                    std::optional<std::string_view> cannot_build;
+                    if (!refreshed)
+                        cannot_build = "the snode pool could not be refreshed";
+                    else if (auto pool = _snode_pool.lock();
+                             !pool ||
+                             pool->get_unused_nodes(_config.path_length, nodes_to_exclude).size() <
+                                     _config.path_length)
+                        cannot_build = "the snode pool has too few usable nodes";
+
+                    if (cannot_build) {
+                        log::error(
+                                cat,
+                                "[Request {}]: Cannot build a path, {}.",
+                                initiating_req_id.value_or("internal"),
+                                *cannot_build);
+                        _update_status();
+
+                        auto queue_it = _request_queues.find(category);
+                        if (queue_it == _request_queues.end()) {
+                            log::critical(
+                                    cat,
+                                    "No request queue for category '{}'.",
+                                    to_string(category, _config.single_path_mode));
+                            return;
+                        }
+
+                        if (!queue_it->second->is_empty()) {
+                            auto to_fail = queue_it->second->pop_all();
+                            log::error(
+                                    cat,
+                                    "Failing {} queued requests for '{}' paths; {}.",
+                                    to_fail.size(),
+                                    to_string(category, _config.single_path_mode),
+                                    *cannot_build);
+
+                            for (const auto& [req, cb] : to_fail)
+                                cb(false,
+                                   false,
+                                   ERROR_INSUFFICIENT_NODES,
+                                   {content_type_plain_text},
+                                   "Cannot build a path: {}."_format(*cannot_build));
+                        }
+                        return;
+                    }
 
                     log::info(
                             cat,
@@ -1365,7 +1446,7 @@ void OnionRequestRouter::_on_edge_connectivity_response(
                 edge_node.remote_pubkey.short_string());
 
         // The "handshake timeout" error already records a node failure, so don't record another
-        if (error_code && *error_code != static_cast<uint64_t>(NGTCP2_ERR_HANDSHAKE_TIMEOUT))
+        if (error_code && *error_code != quic::CONN_HANDSHAKE_TIMEOUT)
             if (auto snode_pool = _snode_pool.lock())
                 snode_pool->record_node_failure(edge_node);
 
@@ -1746,9 +1827,10 @@ void OnionRequestRouter::_send_on_path(
                     std::move(original_request),
                     false,
                     timeout,
-                    status,
+                    response::undecrypted_status(status),
                     std::move(headers),
-                    std::move("Failed to handle onion response due to error: {}"_format(e.what())),
+                    "Failed to handle onion response (status {}) due to error: {}"_format(
+                            status, e.what()),
                     std::move(cb));
         }
     };
@@ -2283,13 +2365,14 @@ void OnionRequestRouter::_rotate_path(const std::string& path_id, PathCategory c
     }
 
     // Get enough nodes for the path (if the edge node has been used for longer than the cache
-    // duration then we should create an entirely new path, otherwise we should try to reuse the
-    // edge node)
+    // duration, or has been struck out since we connected to it, then we should create an entirely
+    // new path, otherwise we should try to reuse the edge node)
     auto now = std::chrono::system_clock::now();
     auto rotate_at = (std::chrono::steady_clock::now() + _config.path_rotation_frequency);
     std::vector<service_node> rotated_path_nodes;
 
-    if (now > path.edge_first_connected_at + _config.edge_node_cache_duration)
+    if (now > path.edge_first_connected_at + _config.edge_node_cache_duration ||
+        snode_pool->node_struck_out(edge_node))
         rotated_path_nodes = snode_pool->get_unused_nodes(_config.path_length, nodes_to_exclude);
     else {
         rotated_path_nodes =
