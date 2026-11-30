@@ -128,9 +128,7 @@ void UserProfile::set_nts_delete_before(std::chrono::sys_seconds before) {
 }
 
 std::chrono::sys_seconds UserProfile::get_nts_delete_before() const {
-    if (auto* d = data["d"].integer(); d && *d > 0)
-        return as_sys_seconds(*d);
-    return {};
+    return ts_or_epoch(data["d"]);
 }
 
 void UserProfile::set_nts_delete_attach_before(std::chrono::sys_seconds before) {
@@ -140,9 +138,7 @@ void UserProfile::set_nts_delete_attach_before(std::chrono::sys_seconds before) 
 }
 
 std::chrono::sys_seconds UserProfile::get_nts_delete_attach_before() const {
-    if (auto* d = data["D"].integer(); d && *d > 0)
-        return as_sys_seconds(*d);
-    return {};
+    return ts_or_epoch(data["D"]);
 }
 
 void UserProfile::set_blinded_msgreqs(std::optional<bool> value) {
@@ -179,8 +175,8 @@ void UserProfile::set_notify_media_saved(bool notify) {
 }
 
 std::chrono::sys_seconds UserProfile::get_profile_updated() const {
-    if (auto t = data["t"].sys_seconds()) {
-        if (auto T = data["T"].sys_seconds(); T && *T > *t)
+    if (auto t = maybe_ts(data["t"])) {
+        if (auto T = maybe_ts(data["T"]); T && *T > *t)
             return *T;
         return *t;
     }
@@ -249,16 +245,7 @@ void UserProfile::set_animated_avatar(bool enabled) {
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_pro_access_expiry() const {
-    if (auto* E = data["E"].integer()) {
-        int64_t secs = *E;
-        // Backwards compatibility: older clients stored this as epoch *milliseconds*. A seconds
-        // value won't reach 1e12 until the year ~33658, while a millisecond value is ~1.7e12 today,
-        // so treat anything past that threshold as milliseconds and convert.
-        if (secs > 1'000'000'000'000)
-            secs /= 1000;
-        return std::chrono::sys_seconds{std::chrono::seconds{secs}};
-    }
-    return std::nullopt;
+    return maybe_ts(data["E"]);
 }
 
 void UserProfile::set_pro_access_expiry(std::optional<std::chrono::sys_seconds> access_expiry_ts) {
@@ -291,8 +278,7 @@ void UserProfile::set_pro_access_expiry(std::optional<std::chrono::sys_seconds> 
     if (access_expiry_ts && *access_expiry_ts > clock_now_s()) {
         if (data["I"].exists())
             data["I"].erase();
-        if (auto* R = data["R"].integer(); R && std::chrono::sys_seconds{std::chrono::seconds{*R}} <
-                                                        clock_now_s() - std::chrono::weeks{1})
+        if (auto R = maybe_ts(data["R"]); R && *R < clock_now_s() - std::chrono::weeks{1})
             data["R"].erase();
     }
 }
@@ -320,11 +306,10 @@ void UserProfile::set_pro_grace_period(std::chrono::seconds grace) {
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_refund_requested() const {
-    if (auto* R = data["R"].integer()) {
-        std::chrono::sys_seconds when{std::chrono::seconds{*R}};
+    if (auto when = maybe_ts(data["R"])) {
         // Ignore stale values: a request more than a week old is treated as absent, so a flag some
         // client forgot to clear cannot linger indefinitely across the account's devices.
-        if (when >= clock_now_s() - std::chrono::weeks{1})
+        if (*when >= clock_now_s() - std::chrono::weeks{1})
             return when;
     }
     return std::nullopt;
@@ -342,10 +327,9 @@ void UserProfile::set_refund_requested(std::optional<std::chrono::sys_seconds> w
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_pro_prepaid() const {
-    if (auto* I = data["I"].integer()) {
-        std::chrono::sys_seconds when{std::chrono::seconds{*I}};
+    if (auto when = maybe_ts(data["I"])) {
         // Ignore a stale marker (a purchase that never propagated) so devices don't poll forever.
-        if (when >= clock_now_s() - std::chrono::weeks{1})
+        if (*when >= clock_now_s() - std::chrono::weeks{1})
             return when;
     }
     return std::nullopt;

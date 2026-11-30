@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "../src/config/internal.hpp"
+#include "config_utils.hpp"
 #include "utils.hpp"
 
 using namespace session;
@@ -895,4 +896,29 @@ TEST_CASE("UserProfile Pro Storage", "[config][user_profile][pro]") {
         REQUIRE(r.has_value());
         CHECK(*r <= at_boundary);
     }
+}
+
+TEST_CASE("UserProfile timestamps stored in ms or µs", "[config][user_profile][timestamps]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    constexpr std::chrono::sys_seconds t{1'700'000'000s};
+
+    session::config::UserProfile profile{seed, std::nullopt};
+    profile.set_name("Hermes");
+
+    // The right times in the wrong units, as some old clients wrote them:
+    profile.data["t"] = epoch_seconds(t) * 1'000;
+    profile.data["d"] = epoch_seconds(t + 1s) * 1'000'000;
+    profile.data["D"] = epoch_seconds(t + 2s) * 1'000;
+    profile.data["E"] = epoch_seconds(t + 3s) * 1'000'000;
+
+    auto [seqno, to_push, obs] = profile.push();
+    profile.confirm_pushed(seqno, {"fakehash1"});
+    auto dump = profile.dump();
+
+    session::config::UserProfile loaded{seed, dump};
+    check_loaded_clean(loaded, dump);
+    CHECK(loaded.get_profile_updated() == t);
+    CHECK(loaded.get_nts_delete_before() == t + 1s);
+    CHECK(loaded.get_nts_delete_attach_before() == t + 2s);
+    CHECK(loaded.get_pro_access_expiry() == t + 3s);
 }

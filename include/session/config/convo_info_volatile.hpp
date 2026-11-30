@@ -32,7 +32,7 @@ class val_loader;
 ///
 /// 1 - dict of one-to-one conversations.  Each key is the Session ID of the contact (in hex).
 ///     Values are dicts with keys:
-///     e - contacts pro expiry unix timestamp (in milliseconds)
+///     e - contacts pro expiry unix timestamp (in seconds)
 ///     g - contacts pro revocation_tag
 ///     r - the unix timestamp (in integer milliseconds) of the last-read message.  Always
 ///         included, but will be 0 if no messages are read.
@@ -62,7 +62,7 @@ class val_loader;
 ///
 /// b - outgoing blinded message request conversations.  The key is the blinded Session ID without
 ///     the prefix.  Values are dicts with keys:
-///     e - contacts pro expiry unix timestamp (in milliseconds)
+///     e - contacts pro expiry unix timestamp (in seconds)
 ///     g - contacts pro revocation_tag
 ///     r - the unix timestamp (integer milliseconds) of the last-read message.  Always included,
 ///         but will be 0 if no messages are read.

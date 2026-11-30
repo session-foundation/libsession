@@ -11,6 +11,7 @@
 #include <session/util.hpp>
 #include <string_view>
 
+#include "config_utils.hpp"
 #include "utils.hpp"
 
 static constexpr int64_t created_ts = 1680064059;
@@ -1183,4 +1184,43 @@ TEST_CASE("Contacts Pro Storage", "[config][contacts][pro]") {
 
     CHECK_FALSE(contacts.needs_push());
     CHECK_FALSE(contacts.needs_dump());
+}
+
+TEST_CASE("Contacts timestamps stored in ms or µs", "[config][contacts][timestamps]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    constexpr auto sid = "05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"sv;
+    constexpr std::chrono::sys_seconds t{1'700'000'000s};
+
+    session::config::Contacts contacts{seed, std::nullopt};
+    auto c = contacts.get_or_construct(sid);
+    c.set_name("Bender");
+    contacts.set(c);
+
+    // The right times in the wrong units, as some old clients wrote them:
+    auto info = contacts.data["c"][oxenc::from_hex(sid)];
+    info["t"] = epoch_seconds(t) * 1'000;
+    info["d"] = epoch_seconds(t + 1s) * 1'000'000;
+    info["D"] = epoch_seconds(t + 2s) * 1'000;
+
+    auto [seqno, to_push, obs] = contacts.push();
+    contacts.confirm_pushed(seqno, {"fakehash1"});
+    auto dump = contacts.dump();
+
+    session::config::Contacts loaded{seed, dump};
+    check_loaded_clean(loaded, dump);
+    auto l = loaded.get(sid);
+    REQUIRE(l);
+    CHECK(l->profile_updated == t);
+    CHECK(l->delete_before == t + 1s);
+    CHECK(l->delete_attach_before == t + 2s);
+
+    session::config::Contacts merged{seed, std::nullopt};
+    merged.merge(std::vector<std::pair<std::string, std::span<const std::byte>>>{
+            {"fakehash1", to_push[0]}});
+    CHECK_FALSE(merged.needs_push());
+    auto m = merged.get(sid);
+    REQUIRE(m);
+    CHECK(m->profile_updated == t);
+    CHECK(m->delete_before == t + 1s);
+    CHECK(m->delete_attach_before == t + 2s);
 }

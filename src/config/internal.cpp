@@ -6,9 +6,12 @@
 #include <oxenc/bt_value_producer.h>
 #include <oxenc/hex.h>
 
+#include <algorithm>
 #include <iterator>
 #include <optional>
 #include <oxen/log/format.hpp>
+
+#include "session/util.hpp"
 
 using namespace oxen::log::literals;
 
@@ -120,25 +123,30 @@ int64_t int_or_0(const session::config::dict& d, const char* key) {
     return 0;
 }
 
-std::optional<std::chrono::sys_seconds> maybe_ts(const session::config::dict& d, const char* key) {
-    std::optional<std::chrono::sys_seconds> result;
-    if (auto* i = maybe_scalar<int64_t>(d, key))
-        result.emplace(std::chrono::seconds{*i});
-    return result;
+static std::optional<std::chrono::sys_seconds> stored_ts(const int64_t* i) {
+    if (i)
+        return to_sys_seconds(*i);
+    return std::nullopt;
 }
 
-std::optional<std::chrono::sys_time<std::chrono::milliseconds>> maybe_ts_ms(
-        const session::config::dict& d, const char* key) {
-    std::optional<std::chrono::sys_time<std::chrono::milliseconds>> result;
-    if (auto* i = maybe_scalar<int64_t>(d, key))
-        result.emplace(std::chrono::milliseconds{*i});
-    return result;
+static std::chrono::sys_seconds positive_or_epoch(std::optional<std::chrono::sys_seconds> ts) {
+    return std::max(ts.value_or(std::chrono::sys_seconds{}), std::chrono::sys_seconds{});
+}
+
+std::optional<std::chrono::sys_seconds> maybe_ts(const session::config::dict& d, const char* key) {
+    return stored_ts(maybe_scalar<int64_t>(d, key));
+}
+
+std::optional<std::chrono::sys_seconds> maybe_ts(const ConfigBase::DictFieldProxy& field) {
+    return stored_ts(field.integer());
 }
 
 std::chrono::sys_seconds ts_or_epoch(const session::config::dict& d, const char* key) {
-    if (auto* i = maybe_scalar<int64_t>(d, key))
-        return std::chrono::sys_seconds{std::chrono::seconds{*i}};
-    return std::chrono::sys_seconds{};
+    return positive_or_epoch(maybe_ts(d, key));
+}
+
+std::chrono::sys_seconds ts_or_epoch(const ConfigBase::DictFieldProxy& field) {
+    return positive_or_epoch(maybe_ts(field));
 }
 
 std::optional<std::string> maybe_string(const session::config::dict& d, const char* key) {

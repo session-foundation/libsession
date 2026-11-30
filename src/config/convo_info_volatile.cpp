@@ -159,10 +159,10 @@ namespace convo {
     void pro_base::load(const dict& info_dict) {
         base::load(info_dict);
 
-        auto pro_expiry = int_or_0(info_dict, "e");
+        auto pro_expiry = ts_or_epoch(info_dict, "e");
         auto tag = maybe_span(info_dict, "g");
-        if (pro_expiry > 0 && tag && tag->size() == 32) {
-            pro_expiry_at = as_sys_seconds(pro_expiry);
+        if (pro_expiry > std::chrono::sys_seconds{} && tag && tag->size() == 32) {
+            pro_expiry_at = pro_expiry;
             pro_revocation_tag.emplace();
             std::memcpy(pro_revocation_tag->data(), tag->data(), pro_revocation_tag->size());
         }
@@ -325,15 +325,18 @@ convo::blinded_one_to_one ConvoInfoVolatile::get_or_construct_blinded_1to1(
     return convo::blinded_one_to_one{std::string{pubkey_hex}};
 }
 
+static void set_pro(const convo::pro_base& c, const ConfigBase::DictFieldProxy& info) {
+    if (c.pro_expiry_at > std::chrono::sys_seconds{} && c.pro_revocation_tag) {
+        set_ts(info["e"], c.pro_expiry_at);
+        info["g"] = to_span<std::byte>(*c.pro_revocation_tag);
+    }
+}
+
 void ConvoInfoVolatile::set(const convo::one_to_one& c) {
     auto info = data["1"][session_id_to_bytes(c.session_id)];
     set_base(c, info);
 
-    auto pro_expiry = epoch_seconds(c.pro_expiry_at);
-    if (pro_expiry > 0 && c.pro_revocation_tag) {
-        set_nonzero_int(info["e"], pro_expiry);
-        info["g"] = to_span<std::byte>(*c.pro_revocation_tag);
-    }
+    set_pro(c, info);
 }
 
 void ConvoInfoVolatile::set_base(const convo::base& c, DictFieldProxy& info) {
@@ -435,11 +438,7 @@ void ConvoInfoVolatile::set(const convo::blinded_one_to_one& c) {
 
     set_nonzero_int(info["y"], c.legacy_blinding);
 
-    auto pro_expiry = epoch_seconds(c.pro_expiry_at);
-    if (pro_expiry > 0 && c.pro_revocation_tag) {
-        set_nonzero_int(info["e"], pro_expiry);
-        info["g"] = to_span<std::byte>(*c.pro_revocation_tag);
-    }
+    set_pro(c, info);
 }
 
 template <typename Field>
