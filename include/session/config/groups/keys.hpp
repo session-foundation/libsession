@@ -89,7 +89,7 @@ class Keys : public ConfigSig {
 
     struct key_info {
         std::array<std::byte, 32> key;
-        std::chrono::system_clock::time_point timestamp;  // millisecond precision
+        sys_ms timestamp;
         int64_t generation;
 
         auto cmpval() const { return std::tie(generation, timestamp, key); }
@@ -561,8 +561,8 @@ class Keys : public ConfigSig {
     /// Inputs:
     /// - `hash` - the message hash from the swarm
     /// - `data` - the full stored config message value
-    /// - `timestamp_ms` - the timestamp (from the swarm) when this message was stored (used to
-    ///   track when other keys expire).
+    /// - `timestamp` - the timestamp (from the swarm) when this message was stored (used to track
+    ///   when other keys expire).
     /// - `info` - the given group::Info object's en/decryption key list will be updated to match
     ///   this object's key list.
     /// - `members` - the given group::Members object's en/decryption key list will be updated to
@@ -577,7 +577,7 @@ class Keys : public ConfigSig {
     bool load_key_message(
             std::string_view hash,
             std::span<const std::byte> data,
-            int64_t timestamp_ms,
+            sys_ms timestamp,
             Info& info,
             Members& members);
 
