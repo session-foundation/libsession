@@ -1,6 +1,7 @@
 #pragma once
 
 #include <filesystem>
+#include <oxen/quic/opt.hpp>
 #include <type_traits>
 #include <variant>
 
@@ -376,8 +377,22 @@ namespace opt {
         quic_keep_alive(std::chrono::seconds duration) : duration{duration} {}
     };
 
-    /// Can be used to disable Quic MTU discovery.
+    /// Caps the QUIC UDP payload size.  Path MTU discovery still probes upward from 1200 but never
+    /// past this value.  Must be at least 1200, the QUIC minimum.
+    struct quic_max_udp_payload {
+        size_t size;
+        explicit quic_max_udp_payload(size_t s) : size{s} {}
+    };
+
+    /// Equivalent to `quic_max_udp_payload{1200}`, which leaves path MTU discovery nothing to
+    /// probe.
     struct quic_disable_mtu_discovery {};
+
+    /// Can be used to choose the congestion control algorithm Quic connections use for what they
+    /// send; without it libquic's default is used.  BBR keeps its sending rate through loss that
+    /// isn't caused by congestion, which suits jittery mobile networks, while cubic and reno back
+    /// off on any loss.
+    using quic_congestion_control = oxen::quic::opt::congestion_control;
 
     // MARK: Onion Request Router Options
 
@@ -467,7 +482,9 @@ namespace opt {
             // Quic transport options
             quic_handshake_timeout,
             quic_keep_alive,
+            quic_max_udp_payload,
             quic_disable_mtu_discovery,
+            quic_congestion_control,
 
             // Onion request router options
             onionreq_path_strike_threshold,
