@@ -3010,7 +3010,7 @@ bool Client::_update_profile(
         const std::optional<std::string_view>& name,
         const std::optional<std::string_view>& pic_url,
         const std::optional<std::span<const std::byte>>& pic_key,
-        int64_t updated,
+        std::chrono::sys_seconds updated,
         ProfileSource source) {
 
     auto was = c.prepared_maybe_get<std::string>(
@@ -3028,7 +3028,7 @@ WHERE id = ?1
                                                              name,
                                                              pic_url,
                                                              pic_key,
-                                                             updated) > 0
+                                                             epoch_seconds(updated)) > 0
                                                    : c.prepared_exec(
                                                              R"(
 UPDATE accounts
@@ -3047,7 +3047,7 @@ UPDATE accounts
                                                              name,
                                                              pic_url,
                                                              pic_key,
-                                                             updated) > 0;
+                                                             epoch_seconds(updated)) > 0;
 
     // Read back rather than compared against the argument: under `message` a null url leaves the
     // old one in place, so what the account now points at is not what was passed in.
@@ -3198,9 +3198,9 @@ void Client::_reconcile_contacts() {
             // Only when the config's stamp is at least as new as ours: a name observed from a
             // message that arrived late must not displace a newer one.
             bool renamed = false;
-            if (epoch_seconds(entry.profile_updated) >=
-                c.prepared_get<int64_t>(
-                        "SELECT profile_updated FROM accounts WHERE id = ?", account))
+            if (entry.profile_updated >=
+                from_epoch_s(c.prepared_get<int64_t>(
+                        "SELECT profile_updated FROM accounts WHERE id = ?", account)))
                 renamed = _update_profile(
                         c,
                         account,
@@ -3208,7 +3208,7 @@ void Client::_reconcile_contacts() {
                                            : std::optional<std::string_view>{entry.name},
                         pic_url,
                         pic_key,
-                        epoch_seconds(entry.profile_updated),
+                        entry.profile_updated,
                         ProfileSource::config);
 
             // Pro flags are the profile's claim about itself, so they follow the profile.
@@ -3653,7 +3653,7 @@ void Client::_reconcile_user_profile() {
                 name ? std::optional<std::string_view>{*name} : std::nullopt,
                 pic_url,
                 pic_key,
-                epoch_seconds(profile.get_profile_updated()),
+                profile.get_profile_updated(),
                 ProfileSource::config);
 
         // The config is what says a conversation exists -- a conversation is not defined by having
@@ -6245,12 +6245,12 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         pic_key = std::as_bytes(std::span{data.profilekey()});
     }
 
-    // Zero when they did not say, which only a client old enough to predate the field does.  That
-    // then loses to anything we have already been told, which is the right way round: a client that
-    // cannot say when its profile changed has no claim to overwrite one we know the date of.
-    int64_t profile_stamp = 0;
+    // The epoch when they did not say, which only a client old enough to predate the field does.
+    // That then loses to anything we have already been told, which is the right way round: a client
+    // that cannot say when its profile changed has no claim to overwrite one we know the date of.
+    std::chrono::sys_seconds profile_stamp{};
     if (data.has_profile() && data.profile().has_lastupdateseconds())
-        profile_stamp = static_cast<int64_t>(data.profile().lastupdateseconds());
+        profile_stamp = from_epoch_s(static_cast<int64_t>(data.profile().lastupdateseconds()));
 
     auto msgid = msgid_of(content);
 
@@ -6382,8 +6382,8 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         // Contacts config reconcile makes and against the same column: a message that took a week
         // to arrive must not undo a profile change made since.
         if (!outgoing && data.has_profile() &&
-            profile_stamp >= c.prepared_get<int64_t>(
-                                     "SELECT profile_updated FROM accounts WHERE id = ?", sender))
+            profile_stamp >= from_epoch_s(c.prepared_get<int64_t>(
+                                     "SELECT profile_updated FROM accounts WHERE id = ?", sender)))
             renamed = _update_profile(
                     c, sender, name, pic_url, pic_key, profile_stamp, ProfileSource::message);
 
