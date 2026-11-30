@@ -922,3 +922,48 @@ TEST_CASE("UserProfile timestamps stored in ms or µs", "[config][user_profile][
     CHECK(loaded.get_nts_delete_attach_before() == t + 2s);
     CHECK(loaded.get_pro_access_expiry() == t + 3s);
 }
+
+TEST_CASE("UserProfile picks the newer of t/T across units", "[config][user_profile][timestamps]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    const auto key1 = to_vector("qwerty78901234567890123456789012"_bytes);
+    const auto key2 = to_vector("asdfgh78901234567890123456789012"_bytes);
+    const auto older = clock_now_s() - 1h;
+    const auto newer = older + 10s;
+
+    // The newer stamp is in seconds, the older one in the wrong unit: compared as raw integers the
+    // older one would win.
+    auto planted = [&](int64_t t, int64_t T) {
+        session::config::UserProfile profile{seed, std::nullopt};
+        profile.set_profile_pic("http://example.com/t.png", key1);
+        profile.set_reupload_profile_pic("http://example.com/T.png", key2);
+        profile.data["t"] = t;
+        profile.data["T"] = T;
+        auto [seqno, to_push, obs] = profile.push();
+        profile.confirm_pushed(seqno, {"fakehash1"});
+        return profile.dump();
+    };
+
+    SECTION("T newer, t in ms") {
+        auto dump = planted(epoch_seconds(older) * 1'000, epoch_seconds(newer));
+        session::config::UserProfile loaded{seed, dump};
+        check_loaded_clean(loaded, dump);
+        CHECK(loaded.get_profile_pic().url == "http://example.com/T.png");
+        CHECK(loaded.get_profile_updated() == newer);
+
+        loaded.set_name("Zoidberg");
+        CHECK(loaded.data["t"].integer_or(0) == epoch_seconds(older) * 1'000);
+        CHECK(loaded.get_profile_updated() > newer);
+    }
+
+    SECTION("t newer, T in µs") {
+        auto dump = planted(epoch_seconds(newer), epoch_seconds(older) * 1'000'000);
+        session::config::UserProfile loaded{seed, dump};
+        check_loaded_clean(loaded, dump);
+        CHECK(loaded.get_profile_pic().url == "http://example.com/t.png");
+        CHECK(loaded.get_profile_updated() == newer);
+
+        loaded.set_name("Zoidberg");
+        CHECK(loaded.data["T"].integer_or(0) == epoch_seconds(older) * 1'000'000);
+        CHECK(loaded.get_profile_updated() > newer);
+    }
+}
