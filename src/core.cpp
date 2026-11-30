@@ -2,7 +2,6 @@
 #include <fmt/chrono.h>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
-#include <mlkem_native.h>
 #include <oxenc/base64.h>
 #include <oxenc/bt_producer.h>
 #include <oxenc/bt_serialize.h>
@@ -18,6 +17,7 @@
 #include <session/core.hpp>
 #include <session/core/schema/schema_registry.hpp>
 #include <session/crypto/ed25519.hpp>
+#include <session/crypto/mlkem768.hpp>
 #include <session/format.hpp>
 #include <session/network/session_network.hpp>
 #include <session/network/session_network_types.hpp>
@@ -86,9 +86,9 @@ void Core::init() {
 
     _comp_init.clear();
 
-    _update_polling();
+    _update_receiving();
 
-    // Last: from here a poll can run and another thread can hold this Core, so a component
+    // Last: from here a retrieve can run and another thread can hold this Core, so a component
     // touched from anywhere but the loop is misuse rather than construction.
     _constructed = true;
 }
@@ -118,11 +118,11 @@ Core::~Core() {
         _network->on_connection_lost = nullptr;
     }
 
-    // Before the Network goes, because a poll or a renew that fires while it is being torn down
+    // Before the Network goes, because a retrieve or a renew that fires while it is being torn down
     // would reach it; stopping `_jq` below cancels them too, but only once the Network is already
     // gone.  On the loop because the ids are only ever touched there.
     call_get([this] {
-        for (auto* timer : {&_poll_timer, &_sub_timer, &_probe_timer})
+        for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
             _remove_timer(*timer);
     });
 
@@ -166,9 +166,9 @@ network::Network& Core::make_network(network::config::Config config) {
 }
 
 void Core::set_network(std::unique_ptr<network::Network> network) {
-    // Polling signs its retrieve requests with the account key, so attaching a network before the
-    // account has an identity would fail inside a background poll rather than here.  Refuse at the
-    // call site, where the ordering mistake actually is.
+    // Retrieves are signed with the account key, so attaching a network before the account has an
+    // identity would fail inside a background retrieve rather than here.  Refuse at the call site,
+    // where the ordering mistake actually is.
     if (network && !globals.have_account())
         throw no_account{};
 
@@ -190,7 +190,7 @@ void Core::set_network(std::unique_ptr<network::Network> network) {
         // flight.
         // The body is copied because it has to be: the span is the transport's buffer and is only
         // valid for the duration of this call, so anything deferred must own its bytes.  That cost
-        // is what a push is worth -- a poll response arrives the same way and is copied too.
+        // is what a push is worth -- a retrieve response arrives the same way and is copied too.
         //
         // Which node sent it is deliberately not checked: `_sub_node` is our loop's, and by the
         // time this runs the answer could have changed anyway.  It does not need to be, either --
@@ -223,7 +223,13 @@ void Core::set_network(std::unique_ptr<network::Network> network) {
         };
     }
 
-    _update_polling();
+    _update_receiving();
+
+    // The timer's first retrieve is a whole interval away, and until one completes the account sees
+    // nothing new and holds no subscription; so start receiving now as well.  Queued rather than
+    // run here, on the caller's thread.  Requests sent before the network is ready wait for it.
+    if (_network && _receive_on_attach)
+        _jq.call_soon([this] { _start_receiving(); });
 }
 
 void Core::_remove_timer(quic::TimerID& timer) {
@@ -231,33 +237,33 @@ void Core::_remove_timer(quic::TimerID& timer) {
         _jq.remove(t);
 }
 
-void Core::_update_polling() {
-    if (_network && !_poll_timer)
-        _poll_timer = _jq.add_timer(_poll_interval, [this] { _poll(); });
+void Core::_update_receiving() {
+    if (_network && !_retrieve_timer)
+        _retrieve_timer = _jq.add_timer(_retrieve_interval, [this] { _start_receiving(); });
     else if (!_network)
-        _remove_timer(_poll_timer);
+        _remove_timer(_retrieve_timer);
 }
 
-void Core::set_poll_interval(std::chrono::milliseconds interval) {
+void Core::set_retrieve_interval(std::chrono::milliseconds interval) {
     // Marshalled onto the loop rather than done here: this replaces the timer, and both
-    // `_poll_interval` and `_poll_timer` are otherwise only touched there.  `call` runs it inline
-    // when we are already on the loop thread, so this costs nothing in that case.
+    // `_retrieve_interval` and `_retrieve_timer` are otherwise only touched there.  `call` runs it
+    // inline when we are already on the loop thread, so this costs nothing in that case.
     //
     // On our own queue rather than the loop's, so that a interval change still in flight when Core
     // goes away is dropped rather than run against a half-destroyed one.
     _jq.call([this, interval] {
-        _poll_interval = interval;
-        _remove_timer(_poll_timer);
-        _update_polling();
+        _retrieve_interval = interval;
+        _remove_timer(_retrieve_timer);
+        _update_receiving();
     });
 }
 
 // Order matters: the batch's results are handled in this order, so a namespace whose contents
 // another one's depend on has to come first.  The configs lead because a message arriving in the
-// same poll may be from a contact those configs are what tells us about; among themselves,
+// same retrieve may be from a contact those configs are what tells us about; among themselves,
 // ConvoInfoVolatile comes last because it refers to conversations that Contacts and UserGroups
 // are what establish.
-static constexpr std::array POLL_NAMESPACES = {
+static constexpr std::array RECEIVE_NAMESPACES = {
         config::Namespace::UserProfile,
         config::Namespace::Contacts,
         config::Namespace::UserGroups,
@@ -266,9 +272,10 @@ static constexpr std::array POLL_NAMESPACES = {
         config::Namespace::Devices,
         config::Namespace::AccountPubkeys};
 
-// Ceiling on continuation rounds within one poll.  A well-behaved node exhausts a namespace in far
-// fewer; this exists so that a node whose `more` never goes false cannot poll indefinitely.
-static constexpr int POLL_MAX_ROUNDS = 20;
+// Ceiling on continuation rounds within one retrieve.  A well-behaved node exhausts a namespace in
+// far fewer; this exists so that a node whose `more` never goes false cannot keep a retrieve going
+// indefinitely.
+static constexpr int RETRIEVE_MAX_ROUNDS = 20;
 
 /// One namespace's slice of a batch retrieve response, decoded but not yet handled.
 ///
@@ -372,14 +379,14 @@ struct Core::ProfileFanOut {
     bool concluded = false;
 };
 
-// The namespaces we ask a storage server to push to us: the ones we poll, in ascending order,
+// The namespaces we ask a storage server to push to us: the ones we retrieve, in ascending order,
 // which is what the server requires (it rejects an unordered `n=` list).  Derived from
-// POLL_NAMESPACES rather than written out so that adding a namespace to the poll cannot leave the
-// subscription silently not covering it.
+// RECEIVE_NAMESPACES rather than written out so that adding a namespace to what we receive cannot
+// leave the subscription silently not covering it.
 static constexpr auto SUBSCRIBE_NAMESPACES = [] {
-    std::array<int16_t, POLL_NAMESPACES.size()> ns{};
-    for (size_t i = 0; i < POLL_NAMESPACES.size(); i++)
-        ns[i] = static_cast<int16_t>(POLL_NAMESPACES[i]);
+    std::array<int16_t, RECEIVE_NAMESPACES.size()> ns{};
+    for (size_t i = 0; i < RECEIVE_NAMESPACES.size(); i++)
+        ns[i] = static_cast<int16_t>(RECEIVE_NAMESPACES[i]);
     std::ranges::sort(ns);
     return ns;
 }();
@@ -553,15 +560,15 @@ void Core::_swarm_response(
         bool timeout,
         int16_t status,
         std::optional<std::string> body) {
-    // Not this member's swarm.  Network has already taken the corrected membership
-    // out of the rejection, so resolving again gets the new one -- and whatever we
-    // were sticking to is exactly what was wrong.
+    // Not this member's swarm.  Network reports this only once the swarm has been corrected -- from
+    // the rejection's redirect, or by a refresh -- so resolving again gets the new one, and
+    // whatever we were sticking to is exactly what was wrong.  A rejection it could not correct
+    // arrives as ERROR_SWARM_UNRESOLVED instead, and ends the operation below.
     if (status == network::ERROR_MISDIRECTED_REQUEST) {
         op->prefer.reset();
 
         // Spent, not merely wrong to stick to: a member that says the account is not its own will
-        // say so again, and the corrected swarm may not have arrived -- an older server sends no
-        // swarm with the rejection, and then re-resolving returns the very same membership.
+        // say so again, and a refreshed pool can still place it in the account's swarm.
         op->spent.push_back(node);
 
         if (++op->redirects > SWARM_REDIRECT_LIMIT)
@@ -596,14 +603,21 @@ void Core::_swarm_response(
     op->on_done({timeout, status, std::move(body), node});
 }
 
-void Core::_poll() {
+void Core::_start_receiving() {
     if (!_network) {
-        log::debug(cat, "Not polling: no network attached");
+        log::debug(cat, "Not retrieving: no network attached");
         return;
     }
 
-    log::debug(cat, "Polling swarm for {}", globals.session_id_hex());
-    _send_poll({POLL_NAMESPACES.begin(), POLL_NAMESPACES.end()}, 0, std::nullopt);
+    // Held, not merely asked for: until the node confirms, `_sub_node` is set but nothing is being
+    // pushed yet, and retrieving carries on so that a subscribe that fails loses nothing.
+    if (_subscribed) {
+        log::debug(cat, "Not retrieving: subscribed with {}", _sub_node->remote_pubkey.hex());
+        return;
+    }
+
+    log::debug(cat, "Retrieving from swarm for {}", globals.session_id_hex());
+    _send_retrieve({RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, std::nullopt);
 }
 
 void Core::fetch_user_profile(std::function<void(bool found)> done) {
@@ -627,7 +641,7 @@ void Core::fetch_user_profile(std::function<void(bool found)> done) {
             if (state->concluded)
                 return;
             if (swarm.empty()) {
-                // Not an error worth failing loudly over: the ordinary poll still runs, and this
+                // Not an error worth failing loudly over: ordinary receiving still runs, and this
                 // was only ever an attempt to get there sooner.  A swarm of one is still worth
                 // asking -- one member holding the config is the whole answer.
                 log::warning(cat, "Cannot fan out a profile fetch: no swarm members available");
@@ -700,8 +714,8 @@ std::vector<std::byte> Core::_profile_retrieve_body() {
 /// One member's answer, whenever it arrives -- including after the fetch has reported.
 ///
 /// **Every config that arrives is merged**, even one landing after `done` has been called: it came
-/// from a member of our own swarm, and dropping it would only leave the next ordinary poll to fetch
-/// it again.  What the end of the fetch decides is when `done` is called, not which answers count.
+/// from a member of our own swarm, and dropping it would only leave a later retrieve to fetch it
+/// again.  What the end of the fetch decides is when `done` is called, not which answers count.
 void Core::_handle_profile_response(
         const std::shared_ptr<ProfileFanOut>& state,
         const network::service_node& node,
@@ -751,8 +765,9 @@ void Core::_absorb_profile_answer(
         const network::ed25519_pubkey& node, std::span<const SwarmMessage> messages) {
     auto configs_held = configs.batch();
     // Final, even where the member said it was holding more.  This is a one-shot fetch rather than
-    // a poll that continues: the cursor recorded below is what lets the ordinary poll pick up
-    // anything left, and a handler told to wait for a final that never comes would wait for ever.
+    // a retrieve that continues: the cursor recorded below is what lets a later retrieve from this
+    // member pick up anything left, and a handler told to wait for a final that never comes would
+    // wait for ever.
     auto handled = receive_messages(messages, config::Namespace::UserProfile, true);
     _record_swarm_cursor(node, config::Namespace::UserProfile, messages.first(handled));
 }
@@ -773,7 +788,7 @@ void Core::_conclude_profile_fetch(ProfileFanOut& state) {
         state.done(state.found);
 }
 
-void Core::_send_poll(
+void Core::_send_retrieve(
         std::vector<config::Namespace> namespaces,
         int round,
         std::optional<network::service_node> node) {
@@ -781,13 +796,13 @@ void Core::_send_poll(
             globals.pubkey_x25519(),
             "batch",
             [this, namespaces](const network::service_node& n) {
-                return _build_poll_body(n, namespaces);
+                return _build_retrieve_body(n, namespaces);
             },
             [this, namespaces, round](SwarmResponse res) mutable {
                 if (!res.ok() || !res.body) {
                     log::warning(
                             cat,
-                            "Swarm poll request failed: {}",
+                            "Swarm retrieve request failed: {}",
                             res.timeout ? "timed out"
                             : res.body  ? *res.body
                                         : "request failed");
@@ -796,22 +811,23 @@ void Core::_send_poll(
 
                 // The member that actually answered, which is not necessarily the one the attempt
                 // started with.  Everything below records against it -- the retrieve cursors, and
-                // the subscription that a drained poll goes on to make.
+                // the subscription that a drained retrieve goes on to make.
                 _swarm_node = res.node;
 
-                _handle_poll_response(res.node, std::move(namespaces), std::move(*res.body), round);
+                _handle_retrieve_response(
+                        res.node, std::move(namespaces), std::move(*res.body), round);
             },
             std::move(node));
 }
 
-std::vector<std::byte> Core::_build_poll_body(
+std::vector<std::byte> Core::_build_retrieve_body(
         const network::service_node& node, const std::vector<config::Namespace>& namespaces) {
     auto now_ms = epoch_ms(clock_now_ms());
     auto ed25519_hex = globals.pubkey_ed25519().hex();
 
     // Build per-namespace signatures for namespaces that require authentication; index-aligned with
     // `namespaces`.  Empty string means no auth needed for that namespace.  Signed here rather than
-    // once per poll because the signature covers a timestamp the storage server checks for
+    // once per retrieve because the signature covers a timestamp the storage server checks for
     // freshness, so a continuation round cannot reuse the first round's.
     std::vector<std::string> ns_sig(namespaces.size());
     {
@@ -904,7 +920,7 @@ void Core::_record_swarm_cursor(
 
     // Every hash goes in, not just the ones that produced something we kept: the cursor is a
     // position in what this node returned, so leaving out what we ignored would park it behind
-    // those and fetch them again on every poll.  Insertion order is the order the node returned
+    // those and fetch them again on every retrieve.  Insertion order is the order the node returned
     // them, which is what `id DESC` reads back.
     conn.prepared_exec(
             "INSERT INTO swarm_nodes (pubkey) VALUES (?) ON CONFLICT DO NOTHING", node_pubkey);
@@ -948,7 +964,7 @@ DELETE FROM swarm_hashes
             SWARM_HASH_HISTORY);
 }
 
-void Core::_handle_poll_response(
+void Core::_handle_retrieve_response(
         network::service_node node,
         std::vector<config::Namespace> namespaces,
         std::string body,
@@ -970,9 +986,10 @@ void Core::_handle_poll_response(
         if (it == json.end() || !it->is_array())
             return;
 
-        // One poll can carry several config namespaces, and each merge would otherwise dump on its
-        // way out.  Nothing reads those intermediate states, so hold them until the whole response
-        // is handled.  (An external caller feeding receive_messages() directly can take its own.)
+        // One retrieve can carry several config namespaces, and each merge would otherwise dump on
+        // its way out.  Nothing reads those intermediate states, so hold them until the whole
+        // response is handled.  (An external caller feeding receive_messages() directly can take
+        // its own.)
         auto configs_held = configs.batch();
 
         auto& results = *it;
@@ -993,14 +1010,14 @@ void Core::_handle_poll_response(
                 unfinished.push_back(ns);
         }
     } catch (const std::exception& e) {
-        log::warning(cat, "Failed to parse poll response: {}", e.what());
+        log::warning(cat, "Failed to parse retrieve response: {}", e.what());
         return;
     }
 
-    // The refused message is fetched again by the next poll, which resumes from the cursor left in
-    // front of it.  So no continuation, which would only ask again straight away, and above all no
-    // subscription: that stops the polling, and the message would then wait for the subscription
-    // to drop.  For the same reason one already held -- this can be the poll that follows
+    // The refused message is fetched again by the next retrieve, which resumes from the cursor left
+    // in front of it.  So no continuation, which would only ask again straight away, and above all
+    // no subscription: that stops retrieving, and the message would then wait for the subscription
+    // to drop.  For the same reason one already held -- this can be the retrieve that follows
     // subscribing -- is given up.
     if (refused) {
         _drop_subscription("a retrieved message was not stored");
@@ -1015,12 +1032,12 @@ void Core::_handle_poll_response(
         return;
     }
 
-    if (round + 1 >= POLL_MAX_ROUNDS) {
+    if (round + 1 >= RETRIEVE_MAX_ROUNDS) {
         log::warning(
                 cat,
-                "Stopping poll of {} after {} rounds with {} namespace(s) still reporting more",
+                "Stopping retrieve from {} after {} rounds; {} namespace(s) still report more",
                 sn_pubkey.hex(),
-                POLL_MAX_ROUNDS,
+                RETRIEVE_MAX_ROUNDS,
                 unfinished.size());
         return;
     }
@@ -1029,7 +1046,7 @@ void Core::_handle_poll_response(
     // continuation has to go back to the same one.  If it has since become unusable the swarm
     // request falls back to choosing normally, and the round starts over from that member's
     // cursor rather than resuming from one it never issued.
-    _send_poll(std::move(unfinished), round + 1, std::move(node));
+    _send_retrieve(std::move(unfinished), round + 1, std::move(node));
 }
 
 std::optional<network::PathInfo> Core::current_swarm_path() const {
@@ -1041,7 +1058,7 @@ std::optional<network::PathInfo> Core::current_swarm_path() const {
 
 void Core::_maybe_subscribe(const network::service_node& node) {
     // On our queue because everything below -- the timer ids especially -- is Core's loop state.
-    // Inline once the caller is already there, which the poll response now is, so this costs a
+    // Inline once the caller is already there, which the retrieve response now is, so this costs a
     // check rather than a turn of the loop.
     call([this, node] {
         // Already have one, or are waiting on one: a subscription is with a single node, and
@@ -1137,25 +1154,29 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
                     if (!_subscribed) {
                         _subscribed = true;
 
-                        // Stop polling: from here the node pushes what arrives, and the only
-                        // requests we make are the renew tick's.
-                        _remove_timer(_poll_timer);
+                        // Stop the periodic retrieves: from here the node pushes what arrives, and
+                        // the only requests we make are the renew's and the probe's.
+                        _remove_timer(_retrieve_timer);
                         _sub_timer = _jq.add_timer(
                                 SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
                         _probe_timer = _jq.add_timer(
                                 SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
 
                         log::info(
-                                cat, "Subscribed to {}; polling stopped", node.remote_pubkey.hex());
+                                cat,
+                                "Subscribed to {}; periodic retrieves stopped",
+                                node.remote_pubkey.hex());
 
-                        // One last poll, against the member we just subscribed with.
+                        // One last retrieve, against the member we just subscribed with.  Sent
+                        // directly: `_start_receiving` declines once a subscription is held.
                         //
                         // Draining ran before the subscription existed, so a message stored
                         // between the last retrieve's snapshot and the subscription taking effect
                         // was in neither: too late for the retrieve, too early to be pushed.  This
                         // is the only thing that closes that window -- the renew sends no
                         // retrieve, and the probe asks about a namespace that is empty by design.
-                        _send_poll({POLL_NAMESPACES.begin(), POLL_NAMESPACES.end()}, 0, node);
+                        _send_retrieve(
+                                {RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, node);
                     }
                 });
             });
@@ -1174,8 +1195,8 @@ void Core::_subscription_renew() {
 //
 // This exists because a subscription that has stopped applying is *silent*.  The storage server
 // runs no swarm check when subscribing and none when a swarm changes underneath one:
-// `get_notifiers` simply stops matching, so a client that has given up polling cannot tell "nothing
-// has been sent to me" from "I am subscribed to a node that no longer holds my messages".
+// `get_notifiers` simply stops matching, so a client that has stopped retrieving cannot tell
+// "nothing has been sent to me" from "I am subscribed to a node that no longer holds my messages".
 //
 // It is deliberately the cheapest question that still produces a 421.  The storage server decides
 // that from the pubkey alone, on the first two lines of its retrieve handler -- before the
@@ -1262,9 +1283,9 @@ void Core::_drop_subscription(std::string_view why) {
     for (auto* timer : {&_sub_timer, &_probe_timer})
         _remove_timer(*timer);
 
-    // Back to polling, which is also what picks the next node: the swarm member a fresh
+    // Back to periodic retrieves, which are also what pick the next node: the swarm member a fresh
     // `get_swarm` happens to hand back first.
-    _update_polling();
+    _update_receiving();
 }
 
 void Core::_handle_server_push(std::string_view endpoint, std::span<const std::byte> body) {
@@ -1310,8 +1331,8 @@ void Core::_handle_server_push(std::string_view endpoint, std::span<const std::b
     SwarmMessage msg{
             to_span(data), std::move(hash), from_epoch_ms(timestamp), from_epoch_ms(expiry)};
 
-    // A refused push is retrieved again once polling resumes, from a cursor that no push ever
-    // moved.  But polling is stopped for as long as the subscription lasts, so it has to go.
+    // A refused push is retrieved again once retrieving resumes, from a cursor that no push ever
+    // moved.  But retrieving is stopped for as long as the subscription lasts, so it has to go.
     if (receive_messages({&msg, 1}, static_cast<config::Namespace>(ns_val), true) == 0)
         _drop_subscription("a pushed message was not stored");
 }
@@ -1413,7 +1434,7 @@ bool Core::_store_pfs_keys(
         std::span<const std::byte, 1184> mlkem768_pub) {
     auto now_s = epoch_seconds(clock_now_s());
     auto conn = db.conn();
-    SQLite::Transaction tx{conn.sql};
+    auto tx = conn.begin_immediate();
 
     bool is_unchanged = conn.prepared_maybe_get<int>(
                                     R"(
@@ -1472,7 +1493,7 @@ void Core::_handle_pfs_response(std::span<const std::byte, 33> sid, std::string 
 
         // Track the most recently valid pubkeys seen across all messages.
         std::optional<std::array<std::byte, 32>> pk_x25519;
-        std::optional<std::array<std::byte, MLKEM768_PUBLICKEYBYTES>> pk_mlkem768;
+        std::optional<std::array<std::byte, mlkem768::PUBLICKEYBYTES>> pk_mlkem768;
 
         for (const auto& msg : *msgs_it) {
             auto data_it = msg.find("data");
@@ -1489,7 +1510,7 @@ void Core::_handle_pfs_response(std::span<const std::byte, 33> sid, std::string 
             oxenc::from_base64(b64.begin(), b64.end(), std::back_inserter(decoded));
             try {
                 oxenc::bt_dict_consumer in{decoded};
-                auto M = in.require_span<std::byte, MLKEM768_PUBLICKEYBYTES>("M");
+                auto M = in.require_span<std::byte, mlkem768::PUBLICKEYBYTES>("M");
                 auto X = in.require_span<std::byte, 32>("X");
                 in.require_signature(
                         "~",
@@ -2098,7 +2119,32 @@ size_t Core::receive_messages(
 void Core::apply_migrations() {
     auto cat = log::Cat("schema");
 
+    // Checked before anything is applied, so that a mistake here cannot roll Core's own migrations
+    // back with it
+    std::unordered_set<std::string_view> owners;
+    for (const auto& ext : _schema_extensions) {
+        if (ext.owner.empty() || ext.owner.find(':') != std::string_view::npos)
+            throw std::invalid_argument{
+                    "schema_extension owner must be non-empty and must not contain ':' (got '{}')"_format(
+                            ext.owner)};
+        if (!owners.insert(ext.owner).second)
+            throw std::invalid_argument{
+                    "duplicate schema_extension owner '{}': migration names would collide"_format(
+                            ext.owner)};
+    }
+
     auto conn = db.conn();
+
+    // One transaction for every migration, holding the write lock from BEGIN: another process on
+    // the same file -- the app and its notification extension, opening together just after an
+    // update -- may be applying the same ones, and with the lock held throughout, what is read here
+    // as applied stays true until this commits.  It also makes an upgrade all-or-nothing.
+    //
+    // The cost is that the other process waits out the whole run, rather than one migration at a
+    // time, so a run outlasting its busy timeout makes its open fail with SQLITE_BUSY.  Migrations
+    // run inside this transaction, so they must not begin one of their own.
+    auto tx = conn.begin_immediate();
+
     exec_query(conn.sql, R"(
 CREATE TABLE IF NOT EXISTS migrations_applied (
     name TEXT PRIMARY KEY NOT NULL
@@ -2111,6 +2157,10 @@ CREATE TABLE IF NOT EXISTS migrations_applied (
         while (st.executeStep())
             applied.insert(get<std::string>(st));
     }
+    auto record = [&](std::string key) {
+        conn.prepared_exec("INSERT INTO migrations_applied (name) VALUES (?)", key);
+        applied.insert(std::move(key));
+    };
 
     log::debug(cat, "Checking schema migrations");
 
@@ -2148,16 +2198,11 @@ CREATE TABLE IF NOT EXISTS migrations_applied (
             try {
                 log::info(
                         cat, "Creating {} schema from full_schema", owner.empty() ? "core" : owner);
-
-                SQLite::Transaction tx{conn.sql};
-
                 conn.sql.exec(std::string{full_schema});
-                conn.prepared_exec("INSERT INTO migrations_applied (name) VALUES (?)", created_key);
+                record(created_key);
                 for (const auto& m : migrations)
-                    conn.prepared_exec(
-                            "INSERT INTO migrations_applied (name) VALUES (?)", key_for(m.name));
-
-                tx.commit();
+                    record(key_for(m.name));
+                return;
             } catch (const std::exception& e) {
                 log::critical(
                         cat,
@@ -2166,7 +2211,6 @@ CREATE TABLE IF NOT EXISTS migrations_applied (
                         e.what());
                 throw;
             }
-            return;
         }
 
         for (const auto& [name, apply] : migrations) {
@@ -2178,13 +2222,8 @@ CREATE TABLE IF NOT EXISTS migrations_applied (
 
             try {
                 log::info(cat, "Applying database schema migration {}", key);
-
-                SQLite::Transaction tx{conn.sql};
-
                 apply(conn, *this);
-                conn.prepared_exec("INSERT INTO migrations_applied (name) VALUES (?)", key);
-
-                tx.commit();
+                record(key);
             } catch (const std::exception& e) {
                 log::critical(cat, "Database schema migration '{}' failed: {}", key, e.what());
                 throw;
@@ -2193,21 +2232,11 @@ CREATE TABLE IF NOT EXISTS migrations_applied (
     };
 
     apply_set("", schema::MIGRATIONS, schema::FULL_SCHEMA);
-
-    std::unordered_set<std::string_view> owners;
-    for (const auto& ext : _schema_extensions) {
-        if (ext.owner.empty() || ext.owner.find(':') != std::string_view::npos)
-            throw std::invalid_argument{
-                    "schema_extension owner must be non-empty and must not contain ':' (got '{}')"_format(
-                            ext.owner)};
-        if (!owners.insert(ext.owner).second)
-            throw std::invalid_argument{
-                    "duplicate schema_extension owner '{}': migration names would collide"_format(
-                            ext.owner)};
+    for (const auto& ext : _schema_extensions)
         apply_set(ext.owner, ext.migrations, ext.full_schema);
-    }
     _schema_extensions.clear();
 
+    tx.commit();
     log::debug(cat, "All schema migrations are applied");
 }
 

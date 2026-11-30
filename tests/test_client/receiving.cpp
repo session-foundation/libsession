@@ -855,7 +855,7 @@ TEST_CASE("Client: a sender's picture arrives with their message", "[client][rec
 
 TEST_CASE(
         "Client: a message a locked database cannot store holds the retrieve cursor before it",
-        "[client][receive][poll]") {
+        "[client][receive][retrieve]") {
     TempClient c;
     auto* net = attach_mock_network(c->core);
     net->current_node.remote_pubkey[0] = std::byte{0x01};
@@ -878,10 +878,10 @@ TEST_CASE(
         std::ranges::sort(out);
         return out;
     };
-    // Answers a poll with the whole batch.
-    auto answer_poll = [&] {
+    // Answers a retrieve with the whole batch.
+    auto answer_retrieve = [&] {
         net->sent_requests.clear();
-        TestHelper::poll(c->core);
+        TestHelper::start_receiving(c->core);
         REQUIRE(net->sent_requests.size() == 1);
         auto request = *net->sent_requests[0].request.body;
         auto reply = net->sent_requests[0].callback;
@@ -892,7 +892,7 @@ TEST_CASE(
     // The first message arrives on its own and is stored, which puts the cursor on it.
     auto full = batch;
     batch.resize(1);
-    answer_poll();
+    answer_retrieve();
     REQUIRE(bodies() == std::vector<std::string>{"one"});
     REQUIRE(TestHelper::namespace_last_hash(c->core, dm_ns, node) == "h1");
 
@@ -900,21 +900,21 @@ TEST_CASE(
     // database can, for longer than the busy timeout.  The node answers from the start of the
     // batch, as one without our cursor would: the first message's store already fails, so nothing
     // is stored and the cursor stays where it was.  Nothing went out after the answer either:
-    // neither a continuation nor a subscription, which would stop the polling that is to fetch the
-    // rest.
+    // neither a continuation nor a subscription, which would stop the retrieving that is to fetch
+    // the rest.
     batch = full;
     auto blocker = c->core.database().unique_conn();
     blocker.sql.exec("BEGIN IMMEDIATE");
-    answer_poll();
+    answer_retrieve();
 
     CHECK(bodies() == std::vector<std::string>{"one"});
     CHECK(TestHelper::namespace_last_hash(c->core, dm_ns, node) == "h1");
     CHECK(net->sent_requests.size() == 1);
 
-    // Once the lock is released, the next poll brings in the rest, and the stored first message
+    // Once the lock is released, the next retrieve brings in the rest, and the stored first message
     // dedupes.
     blocker.sql.exec("ROLLBACK");
-    answer_poll();
+    answer_retrieve();
 
     CHECK(bodies() == std::vector<std::string>{"one", "three", "two"});
     CHECK(TestHelper::namespace_last_hash(c->core, dm_ns, node) == "h3");
@@ -922,7 +922,7 @@ TEST_CASE(
 
 TEST_CASE(
         "Client: a message that can never be stored is dropped rather than holding the cursor",
-        "[client][receive][poll]") {
+        "[client][receive][retrieve]") {
     TempClient c;
     auto* net = attach_mock_network(c->core);
     net->current_node.remote_pubkey[0] = std::byte{0x01};
@@ -946,7 +946,7 @@ TEST_CASE(
         return 0;
     });
 
-    TestHelper::poll(c->core);
+    TestHelper::start_receiving(c->core);
     REQUIRE(net->sent_requests.size() == 1);
     auto request = *net->sent_requests[0].request.body;
     net->sent_requests[0].callback(

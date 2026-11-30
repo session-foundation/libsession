@@ -44,8 +44,6 @@ macro(add_libsession_util_library name)
         OUTPUT_NAME session-${name}
         SOVERSION ${LIBSESSION_LIBVERSION})
 
-    libsession_static_bundle(${name})
-
     list(APPEND export_targets ${name})
 endmacro()
 
@@ -53,7 +51,6 @@ endmacro()
 
 add_libsession_util_library(util
     file.cpp
-    image/thumbhash.cpp
     logging.cpp
     util.cpp
 )
@@ -62,9 +59,9 @@ add_libsession_util_library(crypto
     attachments.cpp
     blinding.cpp
     crypto/ed25519.cpp
-    crypto/mlkem768.cpp
     crypto/x25519.cpp
     curve25519.cpp
+    encrypt.cpp
     hash.cpp
     multi_encrypt.cpp
     random.cpp
@@ -114,12 +111,14 @@ target_link_libraries(crypto
     session::secure_buffer
     PRIVATE
     sessiondep::libsodium
+    sessiondep::libzstd
     # AES-CBC for legacy attachment decryption, which libsodium has no equivalent of: it exposes
     # AES only as GCM, and only where the hardware supports it.
     sessiondep::nettle
     sessiondep::simdutf
     sessiondep::libutf8proc
-    mlkem_native::mlkem768
+    # session::mlkem768
+    session-router::core
     nlohmann_json::nlohmann_json
     libsession::protos
 )
@@ -169,8 +168,9 @@ target_link_libraries(
     libsession::protos
     sessiondep::libsodium
     nlohmann_json::nlohmann_json
-    mlkem_native::mlkem768
     oxen::quic
+    # session::mlkem768
+    session-router::core
 )
 
 target_link_libraries(config
@@ -204,16 +204,16 @@ add_libsession_util_library(network
     network/transport/quic_transport.cpp
     network/routing/direct_router.cpp
     network/routing/onion_request_router.cpp
+    network/routing/session_router_router.cpp
 )
 
 target_link_libraries(network
     PUBLIC
     crypto
     oxen::quic
-    # service_node.hpp declares `service_node::from_json(nlohmann::json)`, so anything including it
-    # -- which core.hpp does, and so anything using core -- needs the json headers.
     nlohmann_json::nlohmann_json
     PRIVATE
+    session-router::core
     sessiondep::libsodium
     sessiondep::nettle
     date::date
@@ -236,14 +236,6 @@ else()
     target_sources(network PRIVATE network/ip_country/no_data.cpp)
 endif()
 
-if(ENABLE_NETWORKING_SROUTER)
-    target_sources(network
-        PRIVATE
-        network/routing/session_router_router.cpp)
-    target_link_libraries(network PUBLIC session-router::core)
-    target_compile_definitions(network PUBLIC ENABLE_NETWORKING_SROUTER)
-endif()
-
 if (BUILD_STATIC_DEPS)
     target_include_directories(network PUBLIC ${CMAKE_BINARY_DIR}/static-deps/include)
 endif()
@@ -251,6 +243,36 @@ endif()
 # core's public headers expose network::Network and it constructs network::Request, so it
 # depends on the network target (defined after core above).
 target_link_libraries(core PUBLIC network)
+
+add_libsession_util_library(image
+    image/jpeg_encode.cpp
+    image/probe.cpp
+    image/source.cpp
+    image/thumbhash.cpp
+    image/vips.cpp
+)
+target_link_libraries(image
+    PUBLIC
+    # Source reads encrypted files with attachment::SeekableDecryptor.
+    crypto
+    PRIVATE
+    sessiondep::vips
+    sessiondep::libheif
+)
+if(APPLE)
+    # HEIC decodes through ImageIO, since we ship no HEVC decoder.
+    target_sources(image PRIVATE image/platform_apple.cpp)
+    target_link_libraries(image PRIVATE
+        "-framework ImageIO" "-framework CoreGraphics" "-framework CoreFoundation")
+else()
+    target_sources(image PRIVATE image/platform_none.cpp)
+endif()
+if(SESSION_ENABLE_JPEGLI)
+    # jpegli's include directory comes first and holds its own <jpeglib.h>, so no source in this
+    # library may use libjpeg(-turbo) directly; only libvips, compiled elsewhere, does.
+    target_link_libraries(image PRIVATE sessiondep::jpegli)
+    target_compile_definitions(image PRIVATE SESSION_ENABLE_JPEGLI)
+endif()
 
 if(WARNINGS_AS_ERRORS AND NOT USE_LTO AND CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION MATCHES "^11\\.")
     # GCC 11 has an overzealous (and false) stringop-overread warning, but only when LTO is off.
@@ -294,7 +316,6 @@ else()
     endif()
 endif()
 add_library(version STATIC version.c)
-libsession_static_bundle(version)
 target_include_directories(version PRIVATE ../include)
 target_link_libraries(common INTERFACE version)
 
