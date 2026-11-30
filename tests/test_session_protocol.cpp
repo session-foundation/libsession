@@ -17,9 +17,7 @@ using namespace session;
 struct SerialisedProtobufContentWithProForTesting {
     ProProof proof;
     std::string plaintext;
-    std::vector<std::byte> plaintext_padded;
     b64 sig_over_plaintext_with_user_pro_key;
-    b64 sig_over_plaintext_padded_with_user_pro_key;
     cbytes64 sig_over_plaintext_with_user_pro_key_c;
 };
 
@@ -73,15 +71,11 @@ static SerialisedProtobufContentWithProForTesting build_protobuf_content_with_se
 
     // Generate the plaintext
     result.plaintext = content.SerializeAsString();
-    result.plaintext_padded = session::pad_message(to_span(result.plaintext));
     REQUIRE(result.plaintext.size() > data_body.size());
-    REQUIRE(result.plaintext_padded.size() % SESSION_PROTOCOL_COMMUNITY_OR_1O1_MSG_PADDING == 0);
 
     // Sign the plaintext with the user's pro key
     result.sig_over_plaintext_with_user_pro_key =
             ed25519::sign(user_rotating_privkey, to_span(result.plaintext));
-    result.sig_over_plaintext_padded_with_user_pro_key =
-            ed25519::sign(user_rotating_privkey, result.plaintext_padded);
 
     // Setup the C versions for convenience
     std::memcpy(
@@ -849,52 +843,6 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
         REQUIRE(decoded.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
     }
 
-    SECTION("Decode for community (envelope)") {
-        SessionProtos::Envelope envelope;
-        envelope.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
-        envelope.set_timestamp(timestamp_ms.time_since_epoch().count());
-        envelope.set_content(
-                protobuf_content.plaintext_padded.data(), protobuf_content.plaintext_padded.size());
-        std::string envelope_plaintext = envelope.SerializeAsString();
-
-        session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
-                envelope_plaintext.data(),
-                envelope_plaintext.size(),
-                timestamp_s.time_since_epoch().count(),
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(decoded.has_envelope);
-        REQUIRE(!decoded.has_pro);
-    }
-
-    SECTION("Decode for community (envelope+pro)") {
-        SessionProtos::Envelope envelope;
-        envelope.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
-        envelope.set_timestamp(timestamp_ms.time_since_epoch().count());
-        envelope.set_content(
-                protobuf_content.plaintext_padded.data(), protobuf_content.plaintext_padded.size());
-        envelope.set_prosig(
-                protobuf_content.sig_over_plaintext_padded_with_user_pro_key.data(),
-                protobuf_content.sig_over_plaintext_padded_with_user_pro_key.size());
-        std::string envelope_plaintext = envelope.SerializeAsString();
-
-        session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
-                envelope_plaintext.data(),
-                envelope_plaintext.size(),
-                timestamp_s.time_since_epoch().count(),
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(decoded.has_envelope);
-        REQUIRE(decoded.has_pro);
-        REQUIRE(decoded.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
-    }
-
     SECTION("Encode/decode for community inbox (content message)") {
         const auto community_seed =
                 "0123456789abcdef0123456789abcdeff00baadeadb33f000000000000000000"_hex_b;
@@ -980,15 +928,15 @@ TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     CHECK(seed_hex(1700604800) != seed_hex(1700000000));
 }
 
-// What a C envelope must hold: the timestamp exactly when there is one to report, the Pro signature
-// exactly when given one (and zero otherwise), and nothing at all in the fields no C++ result
-// carries, whatever the protobuf envelope held.
+// What a C envelope must hold: the timestamp, the Pro signature exactly when given one (and zero
+// otherwise), and nothing at all in the fields no C++ result carries, whatever the protobuf
+// envelope held.
 static void check_c_envelope(
-        std::optional<sys_ms> sent_timestamp,
+        sys_ms sent_timestamp,
         const std::optional<b64>& pro_sig,
         const session_protocol_envelope& c) {
-    CHECK(bool(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP) == sent_timestamp.has_value());
-    CHECK(c.timestamp_ms == static_cast<uint64_t>(epoch_ms(sent_timestamp.value_or(sys_ms{}))));
+    CHECK(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP);
+    CHECK(c.timestamp_ms == static_cast<uint64_t>(epoch_ms(sent_timestamp)));
 
     CHECK(bool(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG) == pro_sig.has_value());
     CHECK(std::ranges::equal(std::as_bytes(std::span{c.pro_sig.data}), pro_sig.value_or(b64{})));
@@ -1001,6 +949,37 @@ static void check_c_envelope(
     CHECK(c.server_timestamp == 0);
 }
 
+// Decodes a community message through both APIs, checking that they agree.  Returns nullopt if the
+// message was rejected.
+static std::optional<DecodedCommunityMessage> decode_community(
+        std::span<const std::byte> blob, std::chrono::sys_seconds now) {
+    auto c = session_protocol_decode_for_community(
+            blob.data(),
+            blob.size(),
+            epoch_seconds(now),
+            pro_backend::PUBKEY.data(),
+            pro_backend::PUBKEY.size(),
+            nullptr,
+            0);
+    scope_exit c_free{[&]() { session_protocol_decode_for_community_free(&c); }};
+
+    std::optional<DecodedCommunityMessage> decoded;
+    try {
+        decoded = decode_for_community(blob, now, pro_backend::PUBKEY);
+    } catch (const std::exception&) {
+    }
+    REQUIRE(c.success == decoded.has_value());
+    if (decoded) {
+        CHECK(std::ranges::equal(
+                std::as_bytes(std::span{c.content_plaintext.data, c.content_plaintext.size}),
+                decoded->content));
+        CHECK(std::ranges::equal(
+                std::as_bytes(std::span{c.pro_sig.data}), decoded->pro_sig.value_or(b64{})));
+        CHECK(c.has_pro == decoded->pro.has_value());
+    }
+    return decoded;
+}
+
 TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelope]") {
     SessionProtos::Content content;
     content.mutable_datamessage()->set_body("Good news, everyone!");
@@ -1010,67 +989,19 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
     b64 sig;
     sig.fill(std::byte{0x42});
 
-    // Decodes a community blob through both APIs.  `envelope_sig` is the signature the C API's
-    // envelope should report: one that came from the envelope, not one from the Content.
-    auto decode_community = [&](std::string_view bytes,
-                                bool is_envelope,
-                                const std::optional<b64>& expected_sig,
-                                const std::optional<b64>& envelope_sig) {
-        auto decoded = decode_for_community(
-                to_span(bytes), floor<std::chrono::seconds>(ts), pro_backend::PUBKEY);
-        CHECK(decoded.pro_sig == expected_sig);
-
-        auto c = session_protocol_decode_for_community(
-                bytes.data(),
-                bytes.size(),
-                epoch_seconds(floor<std::chrono::seconds>(ts)),
-                pro_backend::PUBKEY.data(),
-                pro_backend::PUBKEY.size(),
-                nullptr,
-                0);
-        scope_exit c_free{[&]() { session_protocol_decode_for_community_free(&c); }};
-        REQUIRE(c.success);
-        CHECK(std::ranges::equal(
-                std::as_bytes(std::span{c.pro_sig.data}), expected_sig.value_or(b64{})));
-        CHECK(c.has_envelope == is_envelope);
-        // A community envelope's timestamp is never reported: the server's says when it was sent.
-        if (is_envelope)
-            check_c_envelope(std::nullopt, envelope_sig, c.envelope);
-    };
-
-    SECTION("Community envelope with every protobuf field") {
-        SessionProtos::Envelope env;
-        env.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
-        env.set_timestamp(epoch_ms(ts));
-        // Nothing reads the source, so what it holds, even something of the wrong size for a
-        // Session ID, does not matter.
-        env.set_source("not a Session ID");
-        env.set_sourcedevice(7);
-        env.set_servertimestamp(1'234'567);
-        env.set_prosig(std::string{to_string_view(sig)});
-        env.set_content(std::string{to_string_view(padded)});
-
-        decode_community(env.SerializeAsString(), true, sig, sig);
+    SECTION("Community message without a signature") {
+        auto decoded = decode_community(padded, floor<std::chrono::seconds>(ts));
+        REQUIRE(decoded.has_value());
+        CHECK_FALSE(decoded->pro_sig);
     }
 
-    SECTION("Community envelope with only the required fields") {
-        SessionProtos::Envelope env;
-        env.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
-        env.set_timestamp(epoch_ms(ts));
-        env.set_content(std::string{to_string_view(padded)});
-
-        decode_community(env.SerializeAsString(), true, std::nullopt, std::nullopt);
-    }
-
-    SECTION("Community message sent as a bare Content") {
-        decode_community(to_string_view(padded), false, std::nullopt, std::nullopt);
-    }
-
-    SECTION("Community Content carrying its own signature") {
+    SECTION("Community message carrying a signature") {
         SessionProtos::Content signed_content = content;
         signed_content.set_prosigforcommunitymessageonly(std::string{to_string_view(sig)});
         auto signed_padded = pad_message(to_span(signed_content.SerializeAsString()));
-        decode_community(to_string_view(signed_padded), false, sig, std::nullopt);
+        auto decoded = decode_community(signed_padded, floor<std::chrono::seconds>(ts));
+        REQUIRE(decoded.has_value());
+        CHECK(decoded->pro_sig == sig);
     }
 
     SECTION("One-to-one with only a placeholder Pro signature") {
@@ -1233,5 +1164,89 @@ TEST_CASE("Community message Pro signature", "[session_protocol][community][pro]
         content.set_prosigforcommunitymessageonly(std::string(63, 'x'));
         CHECK_THROWS(decode_for_community(
                 pad_message(to_span(content.SerializeAsString())), now, backend_pk));
+    }
+}
+
+// Protobuf wire encoding by hand, for messages the generated serialisers will not write: the same
+// field number twice, with different wire types.
+static void append_varint(std::string& out, uint64_t value) {
+    for (; value >= 0x80; value >>= 7)
+        out += static_cast<char>((value & 0x7f) | 0x80);
+    out += static_cast<char>(value);
+}
+
+static void append_varint_field(std::string& out, uint32_t field, uint64_t value) {
+    append_varint(out, uint64_t{field} << 3);
+    append_varint(out, value);
+}
+
+static void append_bytes_field(std::string& out, uint32_t field, std::string_view bytes) {
+    append_varint(out, uint64_t{field} << 3 | 2);
+    append_varint(out, bytes.size());
+    out += bytes;
+}
+
+TEST_CASE("Community messages are a Content and nothing else", "[session_protocol][community]") {
+    const std::chrono::sys_seconds now{1'700'000'000s};
+
+    auto body_of = [](std::span<const std::byte> content) {
+        SessionProtos::Content parsed;
+        REQUIRE(parsed.ParseFromArray(content.data(), content.size()));
+        return parsed.datamessage().body();
+    };
+
+    SECTION("A message that is also a valid Envelope saying something else") {
+        // Each parser takes only the occurrences of a field number whose wire type its own schema
+        // gives that field, so one message can be a Content and an Envelope with different
+        // contents.  The community server reads a post as a Content, so every client must too.
+        SessionProtos::DataMessage benign;
+        benign.set_body("benign");
+        SessionProtos::Content hidden;
+        hidden.mutable_datamessage()->set_body("hidden");
+
+        // Field 8 is Envelope.content to an Envelope parser, and dataExtractionNotification to a
+        // Content parser, whose required `type` the leading varint supplies.
+        std::string field8;
+        append_varint_field(field8, 1, SessionProtos::DataExtractionNotification_Type_SCREENSHOT);
+        field8 += hidden.SerializeAsString();
+
+        std::string blob;
+        append_varint_field(blob, 1, SessionProtos::Envelope_Type_SESSION_MESSAGE);
+        append_varint_field(blob, 5, epoch_ms(sys_ms{now}));
+        append_bytes_field(blob, 1, benign.SerializeAsString());
+        append_bytes_field(blob, 8, field8);
+
+        SessionProtos::Envelope as_envelope;
+        REQUIRE(as_envelope.ParseFromString(blob));
+        SessionProtos::Content enveloped;
+        REQUIRE(enveloped.ParseFromString(as_envelope.content()));
+        REQUIRE(enveloped.datamessage().body() == "hidden");
+
+        auto decoded = decode_community(to_span(blob), now);
+        REQUIRE(decoded.has_value());
+        CHECK(body_of(decoded->content) == "benign");
+    }
+
+    SECTION("A message sent as an Envelope") {
+        // An Envelope's content, field 8, is a dataExtractionNotification to a Content parser, and
+        // no real Content is a valid one: it lacks that message's required `type`.
+        SessionProtos::Content content;
+        content.mutable_datamessage()->set_body("hello");
+        SessionProtos::Envelope env;
+        env.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
+        env.set_timestamp(epoch_ms(sys_ms{now}));
+        env.set_content(
+                std::string{to_string_view(pad_message(to_span(content.SerializeAsString())))});
+        CHECK_FALSE(decode_community(to_span(env.SerializeAsString()), now).has_value());
+
+        b64 sig;
+        sig.fill(std::byte{0x42});
+        env.set_prosig(std::string{to_string_view(sig)});
+        CHECK_FALSE(decode_community(to_span(env.SerializeAsString()), now).has_value());
+
+        env.set_source("not a Session ID");
+        env.set_sourcedevice(7);
+        env.set_servertimestamp(1'234'567);
+        CHECK_FALSE(decode_community(to_span(env.SerializeAsString()), now).has_value());
     }
 }

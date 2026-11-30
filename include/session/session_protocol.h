@@ -179,8 +179,6 @@ LIBSESSION_EXPORT void session_protocol_encode_for_destination_free(
 
 typedef struct session_protocol_decoded_community_message {
     bool success;
-    bool has_envelope;
-    session_protocol_envelope envelope;
     span_u8 content_plaintext;
     bool has_pro;
     cbytes64 pro_sig;
@@ -637,12 +635,14 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
 
 /// API: session_protocol/session_protocol_decode_for_community
 ///
-/// Given an unencrypted content or envelope payload extract the plaintext to the content and any
-/// associated pro metadata if there was any in the message.
+/// Decodes a community message: a padded, unencrypted protobuf `Content`, with the sender's Session
+/// Pro signature, if any, in its `proSigForCommunityMessageOnly` field.  The message is parsed as a
+/// `Content` only, even when the same bytes would also parse as an `Envelope`.
+///
+/// See: session_protocol/decode_for_community for more information
 ///
 /// Inputs:
-/// - `content_or_envelope_payload` -- the unencrypted content or envelope payload containing the
-///   community message
+/// - `padded_content` -- the community message as posted: a padded protobuf `Content`.
 /// - `ts` -- pass in the current system time which is used to determine, whether or
 ///   not the Session Pro proof has expired or not if it is in the payload. Ignored if there's no
 ///   proof in the message.
@@ -651,28 +651,23 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
 ///   issuer
 ///
 /// Outputs:
-/// - `envelope` -- Envelope structure that was parsed from the `content_or_envelope_payload` if the
-///   payload was an envelope. Nil otherwise.
-/// - `content_plaintext` -- The protobuf encoded stream that can be parsed into a protobuf
-///   `Content` structure that was extracted from the `content_or_envelope_payload`
+/// - `success` -- false if the message is not a valid `Content` or its signature is the wrong size.
+/// - `content_plaintext` -- The unpadded protobuf encoded `Content`, as it was posted (so including
+///   any signature field).
 /// - `has_pro` -- Flag that indicates if the `pro` struct was populated or not.
-/// - `pro_sig` -- Optional pro signature if there was one located in the
-///   `content_or_envelope_payload`. This is the same signature as the one located in the `envelope`
-///   object if the original payload was an envelope.
-/// - `pro` -- Optional object that is set if there was pro metadata associatd with the envelope, if
-///   any. The `status` field in the decrypted pro object should be used to determine whether or not
-///   the caller can respect the contents of the `proof` and `features`.
+/// - `pro_sig` -- The Session Pro signature from the `Content` if it has one; all zero otherwise.
+/// - `pro` -- Set if the message carries both a signature and Pro data. The `status` field in the
+///   decoded pro object should be used to determine whether or not the caller can respect the
+///   contents of the `proof` and `features`.  If the `status` is set to valid the caller can
+///   proceed with entitling the message with access to pro features if it's using any.
 /// - `error_len_incl_null_terminator` -- The length of the error message if success was false. If
 ///   the user passes in a non-NULL error buffer this is the amount of characters written to the
 ///   error buffer. If the user passes in a NULL error buffer, this is the amount of characters
 ///   required to write the error. Both counts include the null-terminator. The user must allocate
-///   at minimum the requested lengthin order for the error message to be preserved in full.
-///
-///   If the `status` is set to valid the the caller can proceed with entitling the envelope with
-///   access to pro features if it's using any.
+///   at minimum the requested length in order for the error message to be preserved in full.
 LIBSESSION_EXPORT session_protocol_decoded_community_message session_protocol_decode_for_community(
-        const void* content_or_envelope_payload,
-        size_t content_or_envelope_payload_len,
+        const void* padded_content,
+        size_t padded_content_len,
         int64_t ts,
         OPTIONAL const void* pro_backend_pubkey,
         size_t pro_backend_pubkey_len,
