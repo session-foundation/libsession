@@ -84,7 +84,8 @@ namespace {
 bool HopEncryption::response_long_enough(EncryptType type, size_t response_size) {
     switch (type) {
         case EncryptType::xchacha20:
-            return (response_size >= crypto_aead_xchacha20poly1305_ietf_ABYTES);
+            return (response_size >= crypto_aead_xchacha20poly1305_ietf_NPUBBYTES +
+                                             crypto_aead_xchacha20poly1305_ietf_ABYTES);
         case EncryptType::aes_gcm: return (response_size >= GCM_IV_SIZE + GCM_DIGEST_SIZE);
     }
     return false;
@@ -212,8 +213,7 @@ std::vector<unsigned char> HopEncryption::encrypt_xchacha20(
 
 std::vector<unsigned char> HopEncryption::decrypt_xchacha20(
         std::vector<unsigned char> ciphertext_, const network::x25519_pubkey& pubKey) const {
-    if (ciphertext_.size() <
-        crypto_aead_xchacha20poly1305_ietf_NPUBBYTES + crypto_aead_xchacha20poly1305_ietf_ABYTES)
+    if (!response_long_enough(EncryptType::xchacha20, ciphertext_.size()))
         throw std::invalid_argument{
                 "Invalid ciphertext: too short to contain valid encrypted data"};
 

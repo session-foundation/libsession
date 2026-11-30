@@ -54,6 +54,11 @@ TEST_CASE("Onion request encryption", "[encryption][onionreq]") {
                         std::vector<unsigned char>(size, 0x41), x25519_pubkey::from_bytes(A)),
                 std::invalid_argument);
     }
+
+    CHECK_FALSE(HopEncryption::response_long_enough(EncryptType::xchacha20, 39));
+    CHECK(HopEncryption::response_long_enough(EncryptType::xchacha20, 40));
+    CHECK_FALSE(HopEncryption::response_long_enough(EncryptType::aes_gcm, 27));
+    CHECK(HopEncryption::response_long_enough(EncryptType::aes_gcm, 28));
 }
 
 TEST_CASE("Onion request parser", "[onionreq][parser]") {
