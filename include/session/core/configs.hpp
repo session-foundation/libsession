@@ -81,6 +81,13 @@ class Configs : public detail::CoreComponent {
     bool _push_scheduled = false;
     bool _push_in_flight = false;
 
+    // Consecutive pushes that failed, and whether a retry is waiting on its timer.  A failed push
+    // retries on its own rather than waiting for the next change to schedule one: an account that
+    // is quiet, or holds a subscription and so is not retrieving either, may not make another for a
+    // long time, and what it failed to push exists nowhere else.
+    int _push_failures = 0;
+    bool _push_retry_scheduled = false;
+
     // The network's callbacks outlive this component and are owned by the Network rather than by
     // Core's job queue, so cancelling the queue cannot reach them: they capture a weak reference
     // to this and do nothing if it has expired.  That is what stops a push completing into a
@@ -106,15 +113,19 @@ class Configs : public detail::CoreComponent {
     void _push_if_due();
     void _send_push();
 
-    // Applies a config push's answer.  Split out from the callback that receives it because that
-    // one arrives on the Network's own loop, and all of this is Configs' state: the callback
-    // checks it is still alive and hands this to Core's queue.
+    // Applies a config push's answer, on Core's queue, and decides what follows: confirming what
+    // was stored, then pushing again for anything changed meanwhile, or retrying after a failure.
     void _handle_push_response(
             std::vector<Pending> pending,
             bool success,
             bool timeout,
             int16_t status,
             std::optional<std::string> resp);
+
+    // How long the next retry waits, given the failures so far.
+    std::chrono::milliseconds _push_retry_delay() const;
+    void _schedule_push_retry();
+    void _retry_push();
 
     // Constructs the configs from their stored dumps, or empty if there are none.  Requires an
     // account; throws globals::no_account if there is not one yet.
@@ -205,6 +216,13 @@ class Configs : public detail::CoreComponent {
     /// Settable mostly so a test does not have to spend real seconds proving it.
     std::chrono::milliseconds push_debounce = std::chrono::seconds{2};
     std::chrono::milliseconds push_max_delay = std::chrono::seconds{10};
+
+    /// How long a failed push waits before it is tried again: `push_retry_min` after the first
+    /// failure, doubling with each consecutive one up to `push_retry_max`.  A push that succeeds
+    /// starts it over.  A failure is the request failing, an answer that cannot be read, or the
+    /// swarm refusing a store.
+    std::chrono::milliseconds push_retry_min = std::chrono::seconds{5};
+    std::chrono::milliseconds push_retry_max = std::chrono::minutes{5};
 
     /// Writes the defaults a brand-new account starts with.
     ///

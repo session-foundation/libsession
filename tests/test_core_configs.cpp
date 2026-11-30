@@ -116,6 +116,14 @@ struct PushableCore {
         net->sent_requests.clear();
         callback(true, false, 200, {}, nlohmann::json{{"results", results}}.dump());
     }
+
+    /// Fails the outstanding request the way a timeout does: no answer at all.
+    void fail() {
+        REQUIRE(net->sent_requests.size() == 1);
+        auto callback = net->sent_requests[0].callback;
+        net->sent_requests.clear();
+        callback(false, true, 0, {}, std::nullopt);
+    }
 };
 
 }  // namespace
@@ -795,6 +803,93 @@ TEST_CASE("Configs: pushing can be switched off entirely", "[core][configs][push
         c->configs.push_enabled = true;
         c->configs.push_now();
         CHECK(c.net->sent_requests.size() == 1);
+    });
+}
+
+TEST_CASE("Configs: a failed push is retried without another change", "[core][configs][push]") {
+    PushableCore c;
+
+    TestHelper::on_loop(*c.core, [&] {
+        c->configs.user_profile().set_name("Leia");
+        c->configs.push_now();
+        c.fail();
+
+        // Nothing else changes, so nothing else would schedule a push: the retry has to.
+        CHECK(c->configs.needs_push());
+        CHECK(TestHelper::push_retry_scheduled(c->configs));
+        CHECK(c.net->sent_requests.empty());
+
+        TestHelper::retry_push(c->configs);
+        CHECK(c.subrequests().size() == 1);
+        CHECK_FALSE(TestHelper::push_retry_scheduled(c->configs));
+    });
+}
+
+TEST_CASE("Configs: push retries back off, and a success starts over", "[core][configs][push]") {
+    PushableCore c;
+    c->configs.push_retry_min = 5s;
+    c->configs.push_retry_max = 15s;
+
+    TestHelper::on_loop(*c.core, [&] {
+        c->configs.user_profile().set_name("Leia");
+        c->configs.push_now();
+
+        std::vector<std::chrono::milliseconds> delays;
+        for (int i = 0; i < 4; i++) {
+            c.fail();
+            delays.push_back(TestHelper::push_retry_delay(c->configs));
+            TestHelper::retry_push(c->configs);
+            REQUIRE(c.net->sent_requests.size() == 1);
+        }
+        CHECK(delays == std::vector<std::chrono::milliseconds>{5s, 10s, 15s, 15s});
+
+        c.answer({"hash1"});
+        CHECK_FALSE(c->configs.needs_push());
+
+        c->configs.user_profile().set_name("Padmé");
+        c->configs.push_now();
+        c.fail();
+        CHECK(TestHelper::push_retry_delay(c->configs) == 5s);
+    });
+}
+
+TEST_CASE(
+        "Configs: a refused store is retried with backoff, not the debounce",
+        "[core][configs][push]") {
+    PushableCore c;
+
+    // The change schedules the ordinary debounced push; it goes out through that, which clears it,
+    // so anything scheduled afterwards is the refusal's doing.
+    TestHelper::on_loop(*c.core, [&] { c->configs.user_profile().set_name("Leia"); });
+    TestHelper::on_loop(*c.core, [&] {
+        REQUIRE(TestHelper::push_scheduled(c->configs));
+        TestHelper::backdate_push_state(c->configs, 3s, 3s);
+        TestHelper::push_if_due(c->configs);
+        REQUIRE_FALSE(TestHelper::push_scheduled(c->configs));
+
+        c.answer({std::nullopt});
+
+        // The debounce would resend something the swarm keeps refusing every couple of seconds.
+        CHECK(TestHelper::push_retry_scheduled(c->configs));
+        CHECK_FALSE(TestHelper::push_scheduled(c->configs));
+    });
+}
+
+TEST_CASE("Configs: a retry with nothing left to push sends nothing", "[core][configs][push]") {
+    PushableCore c;
+
+    TestHelper::on_loop(*c.core, [&] {
+        c->configs.user_profile().set_name("Leia");
+        c->configs.push_now();
+        c.fail();
+        REQUIRE(TestHelper::push_retry_scheduled(c->configs));
+
+        // Something else pushed it in the meantime, as a change made during the wait would.
+        c->configs.push_now();
+        c.answer({"hash1"});
+
+        TestHelper::retry_push(c->configs);
+        CHECK(c.net->sent_requests.empty());
     });
 }
 

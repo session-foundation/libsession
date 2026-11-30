@@ -452,74 +452,15 @@ void Configs::_send_push() {
             "sequence",
             [body = std::move(body)](const network::service_node&) { return body; },
             [this, alive = std::weak_ptr<int>{_alive}, pending = std::move(pending)](
-                    Core::SwarmResponse res) {
+                    Core::SwarmResponse res) mutable {
                 if (alive.expired())
                     return;
-                _push_in_flight = false;
-
-                if (!res.ok() || !res.body) {
-                    log::warning(
-                            cat,
-                            "Config push failed ({}): {}",
-                            res.timeout ? "timed out" : "status {}"_format(res.status_code),
-                            res.body.value_or("no response body"));
-                    return;
-                }
-
-                // A config is confirmed only if *every* message it split into was stored.
-                // Confirming a partial push would drop the parts that did land from the obsolete
-                // list while leaving the config believing it is clean, so the missing part would
-                // never be sent again.
-                try {
-                    auto json = nlohmann::json::parse(*res.body);
-                    auto results = json.find("results");
-                    if (results == json.end() || !results->is_array()) {
-                        log::warning(cat, "Config push response carried no results");
-                        return;
-                    }
-
-                    for (const auto& p : pending) {
-                        std::unordered_set<std::string> hashes;
-                        bool stored = true;
-                        for (size_t i = p.first; stored && i < p.first + p.count; i++) {
-                            if (i >= results->size()) {
-                                stored = false;
-                                break;
-                            }
-                            const auto& r = (*results)[i];
-                            auto code = r.find("code");
-                            auto b = r.find("body");
-                            if (code == r.end() || code->get<int>() != 200 || b == r.end()) {
-                                stored = false;
-                                break;
-                            }
-                            auto h = b->find("hash");
-                            if (h == b->end() || !h->is_string()) {
-                                stored = false;
-                                break;
-                            }
-                            hashes.insert(h->get<std::string>());
-                        }
-
-                        if (!stored) {
-                            log::warning(
-                                    cat,
-                                    "Config push: {} was not stored, leaving it dirty",
-                                    p.conf->encryption_domain());
-                            continue;
-                        }
-                        p.conf->confirm_pushed(p.seqno, std::move(hashes));
-                    }
-                } catch (const std::exception& e) {
-                    log::warning(cat, "Could not read config push response: {}", e.what());
-                    return;
-                }
-
-                // Confirming changes the configs' state, and a change that arrived while this was
-                // in flight has re-dirtied them.
-                store_dumps();
-                if (needs_push())
-                    _schedule_push();
+                _handle_push_response(
+                        std::move(pending),
+                        res.ok(),
+                        res.timeout,
+                        res.status_code,
+                        std::move(res.body));
             });
 }
 
@@ -539,17 +480,20 @@ void Configs::_handle_push_response(
                 "Config push failed ({}): {}",
                 timeout ? "timed out" : "status {}"_format(status),
                 resp.value_or("no response body"));
+        _schedule_push_retry();
         return;
     }
 
     // A config is confirmed only if *every* message it split into was stored.  Confirming a
     // partial push would drop the parts that did land from the obsolete list while leaving the
     // config believing it is clean, so the missing part would never be sent again.
+    bool rejected = false;
     try {
         auto json = nlohmann::json::parse(*resp);
         auto results = json.find("results");
         if (results == json.end() || !results->is_array()) {
             log::warning(cat, "Config push response carried no results");
+            _schedule_push_retry();
             return;
         }
 
@@ -581,20 +525,60 @@ void Configs::_handle_push_response(
                         cat,
                         "Config push: {} was not stored, leaving it dirty",
                         p.conf->encryption_domain());
+                rejected = true;
                 continue;
             }
             p.conf->confirm_pushed(p.seqno, std::move(hashes));
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Could not read config push response: {}", e.what());
+        _schedule_push_retry();
         return;
     }
 
     // Confirming changes the configs' state, and a change that arrived while this was in flight
     // has re-dirtied them.
     store_dumps();
+
+    // A store the swarm refused is a failure like any other: retried with backoff rather than on
+    // the debounce, which would resend something it keeps refusing every couple of seconds.
+    if (rejected) {
+        _schedule_push_retry();
+        return;
+    }
+
+    _push_failures = 0;
     if (needs_push())
         _schedule_push();
+}
+
+std::chrono::milliseconds Configs::_push_retry_delay() const {
+    auto delay = push_retry_min;
+    for (int i = 1; i < _push_failures && delay < push_retry_max; i++)
+        delay *= 2;
+    return std::min(delay, push_retry_max);
+}
+
+void Configs::_schedule_push_retry() {
+    ++_push_failures;
+    if (_push_retry_scheduled)
+        return;
+    _push_retry_scheduled = true;
+
+    auto delay = _push_retry_delay();
+    log::info(cat, "Retrying the config push in {}ms (failure {})", delay.count(), _push_failures);
+
+    // On Core's queue, like the debounce timer, so stopping the queue deletes it.
+    jq().call_later(delay, [this] { _retry_push(); });
+}
+
+void Configs::_retry_push() {
+    _push_retry_scheduled = false;
+
+    // A change made during the wait may already have pushed everything; and if a push is in flight,
+    // push_now leaves it be, and its completion is what decides what happens next.
+    if (needs_push())
+        push_now();
 }
 
 }  // namespace session::core
