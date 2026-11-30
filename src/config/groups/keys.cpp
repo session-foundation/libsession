@@ -28,10 +28,6 @@ using namespace std::literals;
 
 namespace session::config::groups {
 
-static auto sys_time_from_ms(int64_t milliseconds_since_epoch) {
-    return std::chrono::system_clock::time_point{milliseconds_since_epoch * 1ms};
-}
-
 Keys::Keys(
         const ed25519::PrivKeySpan& user_ed25519_secretkey,
         std::span<const std::byte, 32> group_ed25519_pubkey,
@@ -136,7 +132,7 @@ void Keys::load_dump(std::span<const std::byte> dump) {
 
             if (!kd.skip_until("t"))
                 throw config_value_error{"Invalid Keys dump: found key without timestamp (t)"};
-            key.timestamp = sys_time_from_ms(kd.consume_integer<int64_t>());
+            key.timestamp = from_epoch_ms(kd.consume_integer<int64_t>());
 
             if (keys_.size() > 1 && *std::prev(keys_.end(), 2) >= key)
                 throw config_value_error{"Invalid Keys dump: keys are not in proper sorted order"};
@@ -783,7 +779,7 @@ namespace {
 bool Keys::load_key_message(
         std::string_view hash,
         std::span<const std::byte> data,
-        int64_t timestamp_ms,
+        sys_ms timestamp,
         Info& info,
         Members& members) {
 
@@ -872,7 +868,7 @@ bool Keys::load_key_message(
                 std::memcpy(new_key.key.data(), key_val.data(), 32);
                 if (!keyinf.skip_until("t"))
                     throw config_value_error{"Invalid supplemental key message: no `t` timestamp"};
-                new_key.timestamp = sys_time_from_ms(keyinf.consume_integer<int64_t>());
+                new_key.timestamp = from_epoch_ms(keyinf.consume_integer<int64_t>());
             }
         }
 
@@ -890,7 +886,7 @@ bool Keys::load_key_message(
 
         bool found_key = false;
         auto& new_key = new_keys.emplace_back();
-        new_key.timestamp = sys_time_from_ms(timestamp_ms);
+        new_key.timestamp = timestamp;
 
         if (!d.skip_until("G"))
             throw config_value_error{"Key message missing required generation (G) field"};
@@ -1317,7 +1313,7 @@ LIBSESSION_C_API bool groups_keys_load_message(
                 unbox(conf).load_key_message(
                         msg_hash,
                         to_byte_span(data, datalen),
-                        timestamp_ms,
+                        from_epoch_ms(timestamp_ms),
                         *unbox<groups::Info>(info),
                         *unbox<groups::Members>(members));
                 return true;

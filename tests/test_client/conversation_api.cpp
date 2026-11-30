@@ -37,7 +37,7 @@ TEST_CASE("Client: a conversation reports the settings it carries", "[client][co
     auto entry = in_configs(*c, [&](auto& cfg) { return cfg.contacts().get(them); });
     REQUIRE(entry);
     CHECK(entry->notifications == config::notify_mode::disabled);
-    CHECK(entry->mute_until == 1700000000);
+    CHECK(entry->mute_until == std::chrono::sys_seconds{1700000000s});
     CHECK(entry->exp_mode == config::expiration_mode::after_read);
     CHECK(entry->exp_timer == 86400s);
     CHECK(entry->blocked);
@@ -98,7 +98,7 @@ TEST_CASE("Client: settings from another device reach the conversation", "[clien
         e.approved = true;
         e.blocked = true;
         e.notifications = config::notify_mode::disabled;
-        e.mute_until = 1700000000;
+        e.mute_until = std::chrono::sys_seconds{1700000000s};
         e.exp_mode = config::expiration_mode::after_send;
         e.exp_timer = 600s;
     });

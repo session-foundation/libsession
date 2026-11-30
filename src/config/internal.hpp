@@ -176,20 +176,20 @@ std::optional<int64_t> maybe_int(const session::config::dict& d, const char* key
 // int.  Equivalent to `maybe_int(d, key).value_or(0)`.
 int64_t int_or_0(const session::config::dict& d, const char* key);
 
-// Digs into a config `dict` to get out an int64_t containing unix timestamp seconds, returns it
-// wrapped in a std::chrono::sys_seconds.  Returns nullopt if not there (or not int).
+// Reads a stored unix timestamp (seconds) out of a config `dict` (or the field a proxy refers to);
+// nullopt if not there (or not int).
+//
+// Every stored seconds timestamp goes through `to_sys_seconds`'s magnitude guess, because older
+// clients sometimes wrote milliseconds or microseconds into these fields and the value still has to
+// mean the right time.  Reading never rewrites the stored value: a config must serialize the same
+// way after loading as before, so a damaged value is only replaced when the field is next set.
 std::optional<std::chrono::sys_seconds> maybe_ts(const session::config::dict& d, const char* key);
+std::optional<std::chrono::sys_seconds> maybe_ts(const ConfigBase::DictFieldProxy& field);
 
-// Digs into a config `dict` to get out an int64_t containing unix timestamp milliseconds, returns
-// it wrapped in a std::chrono::sys_time<std::chrono::milliseconds>.  Returns nullopt if not there
-// (or not int).
-std::optional<std::chrono::sys_time<std::chrono::milliseconds>> maybe_ts_ms(
-        const session::config::dict& d, const char* key);
-
-// Works like maybe_ts, except that if the value isn't present it returns a default-constructed
-// sys_seconds (i.e. unix timestamp 0).  Equivalent to `maybe_ts(d,
-// key).value_or(std::chrono::sys_seconds{})`.
+// As maybe_ts, but returns the epoch if the value is absent or not positive: the epoch is what
+// fields stored with `set_ts` use for "not set", since `set_ts` drops a value <= 0.
 std::chrono::sys_seconds ts_or_epoch(const session::config::dict& d, const char* key);
+std::chrono::sys_seconds ts_or_epoch(const ConfigBase::DictFieldProxy& field);
 
 // Digs into a config `dict` to get out a string; nullopt if not there (or not string)
 std::optional<std::string> maybe_string(const session::config::dict& d, const char* key);

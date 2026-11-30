@@ -8,10 +8,11 @@
 #include <string_view>
 #include <variant>
 
+#include "config_utils.hpp"
 #include "session/config/notify.hpp"
 #include "utils.hpp"
 
-static constexpr int64_t created_ts = 1680064059;
+static constexpr std::chrono::sys_seconds created_ts{1680064059s};
 
 TEST_CASE("Open Group URLs", "[config][community_urls]") {
 
@@ -94,9 +95,7 @@ TEST_CASE("User Groups", "[config][groups]") {
     constexpr auto definitely_real_id =
             "055000000000000000000000000000000000000000000000000000000000000000"sv;
 
-    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 
     CHECK_FALSE(groups.get_legacy_group(definitely_real_id));
 
@@ -112,9 +111,9 @@ TEST_CASE("User Groups", "[config][groups]") {
     CHECK(c.priority == 0);
     CHECK(c.name == "");
     CHECK(c.members().empty());
-    CHECK(c.joined_at == 0);
+    CHECK(c.joined_at == std::chrono::sys_seconds{});
     CHECK(c.notifications == session::config::notify_mode::defaulted);
-    CHECK(c.mute_until == 0);
+    CHECK(c.mute_until == std::chrono::sys_seconds{});
 
     CHECK_FALSE(groups.needs_push());
     CHECK_FALSE(groups.needs_dump());
@@ -131,9 +130,9 @@ TEST_CASE("User Groups", "[config][groups]") {
 
     c.name = "Englishmen";
     c.disappearing_timer = 60min;
-    c.joined_at = created_ts * 1000;  // milliseconds
+    c.joined_at = created_ts;
     c.notifications = session::config::notify_mode::mentions_only;
-    c.mute_until = now + 3600;
+    c.mute_until = now + 3600s;
     CHECK(c.insert(users[0], false));
     CHECK(c.insert(users[1], true));
     CHECK(c.insert(users[2], false));
@@ -237,7 +236,7 @@ TEST_CASE("User Groups", "[config][groups]") {
     CHECK(c1.name == "Englishmen");
     CHECK(c1.joined_at == created_ts);
     CHECK(c1.notifications == session::config::notify_mode::mentions_only);
-    CHECK(c1.mute_until == now + 3600);
+    CHECK(c1.mute_until == now + 3600s);
 
     CHECK_FALSE(g2.needs_push());
     CHECK_FALSE(g2.needs_dump());
@@ -445,9 +444,9 @@ TEST_CASE("User Groups -- (non-legacy) groups", "[config][groups][new]") {
     CHECK(c.secretkey.empty());
     CHECK(c.id == definitely_real_id);
     CHECK(c.priority == 0);
-    CHECK(c.joined_at == 0);
+    CHECK(c.joined_at == std::chrono::sys_seconds{});
     CHECK(c.notifications == session::config::notify_mode::defaulted);
-    CHECK(c.mute_until == 0);
+    CHECK(c.mute_until == std::chrono::sys_seconds{});
 
     c.secretkey = session::to_vector(ed_sk);  // This *isn't* the right secret key for the group, so
                                               // won't propagate, and so auth data will:
@@ -473,16 +472,16 @@ TEST_CASE("User Groups -- (non-legacy) groups", "[config][groups][new]") {
 
     CHECK(c2->id == definitely_real_id);
     CHECK(c2->priority == 0);
-    CHECK(c2->joined_at == 0);
+    CHECK(c2->joined_at == std::chrono::sys_seconds{});
     CHECK(c2->notifications == session::config::notify_mode::defaulted);
-    CHECK(c2->mute_until == 0);
+    CHECK(c2->mute_until == std::chrono::sys_seconds{});
     CHECK_FALSE(c2->invited);
     CHECK(c2->name == "");
 
     c2->priority = 123;
-    c2->joined_at = (int64_t)1'234'567'890 * 1'000;
+    c2->joined_at = std::chrono::sys_seconds{1'234'567'890s};
     c2->notifications = session::config::notify_mode::mentions_only;
-    c2->mute_until = (int64_t)456'789'012 * 1'000'000;
+    c2->mute_until = std::chrono::sys_seconds{456'789'012s};
     c2->invited = true;
     c2->name = "Magic Special Room";
 
@@ -516,9 +515,9 @@ TEST_CASE("User Groups -- (non-legacy) groups", "[config][groups][new]") {
           "0000000000000000000000000000");
     CHECK(c3->id == definitely_real_id);
     CHECK(c3->priority == 123);
-    CHECK(c3->joined_at == 1234567890);
+    CHECK(c3->joined_at == std::chrono::sys_seconds{1'234'567'890s});
     CHECK(c3->notifications == session::config::notify_mode::mentions_only);
-    CHECK(c3->mute_until == 456789012);
+    CHECK(c3->mute_until == std::chrono::sys_seconds{456'789'012s});
     CHECK(c3->invited);
     CHECK(c3->name == "Magic Special Room");
 
@@ -594,7 +593,7 @@ TEST_CASE("User Groups members C API", "[config][groups][c]") {
     ugroups_legacy_group_info* group =
             user_groups_get_or_construct_legacy_group(conf, definitely_real_id);
     CHECK(group->joined_at == 0);
-    group->joined_at = created_ts;
+    group->joined_at = epoch_seconds(created_ts) * 1'000;  // C callers' ms are still accepted
 
     std::vector<std::string> users = {
             "050000000000000000000000000000000000000000000000000000000000000000"s,
@@ -801,49 +800,42 @@ TEST_CASE("User groups empty member bug", "[config][groups][bug]") {
 }
 
 TEST_CASE("User groups mute_until & joined_at are always seconds", "[config][groups][bug]") {
-    // Tests a bug where setting legacy group with empty members (or empty admin) list would dirty
-    // the config, even when the current members (or admin) list is empty.  (This isn't strictly
-    // specific to user groups, but that's where the bug is easily encountered).
+    // Clients have passed milliseconds and microseconds where these want seconds, and had them
+    // stored as given.  The C API still takes raw integers, so it still has to work out the unit,
+    // and values already stored that way still have to load as the right time.
 
     const auto seed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000000000000000000000"_hex_b;
     auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
 
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
+    config_object* conf;
+    REQUIRE(user_groups_init(&conf, to_unsigned(ed_sk.data()), nullptr, 0, nullptr) == 0);
 
-    session::config::UserGroups c{seed, std::nullopt};
-
-    CHECK_FALSE(c.needs_push());
+    constexpr int64_t ts = 1'733'979'503;
 
     {
-        auto lg = c.get_or_construct_legacy_group(
-                "051234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
-        int64_t joined_at = get_timestamp_us();
-        int64_t mute_until = get_timestamp_s();
-        lg.joined_at = joined_at;
-        lg.mute_until = mute_until;
-        c.set(lg);
-        auto lg2 = c.get_or_construct_legacy_group(
-                "051234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
-        CHECK(lg2.joined_at == joined_at / 1'000'000);  // joined_at was given in microseconds
-        CHECK(lg2.mute_until == mute_until);            // mute_until was given in seconds
-        c.erase_legacy_group("051234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+        constexpr auto id = "051234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        auto* lg = user_groups_get_or_construct_legacy_group(conf, id);
+        lg->joined_at = ts * 1'000'000 + 123'456;
+        lg->mute_until = ts;
+        REQUIRE(user_groups_set_free_legacy_group(conf, lg));
+        auto* lg2 = user_groups_get_legacy_group(conf, id);
+        REQUIRE(lg2);
+        CHECK(lg2->joined_at == ts);
+        CHECK(lg2->mute_until == ts);
+        ugroups_legacy_group_free(lg2);
     }
 
     {
-        auto gr = c.get_or_construct_group(
-                "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
-        int64_t joined_at = get_timestamp_ms();
-        int64_t mute_until = get_timestamp_us();
-        gr.joined_at = joined_at;
-        gr.mute_until = mute_until;
-        c.set(gr);
-        auto gr2 = c.get_or_construct_group(
-                "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
-        CHECK(gr2.joined_at == joined_at / 1'000);        // joined_at was given in milliseconds
-        CHECK(gr2.mute_until == mute_until / 1'000'000);  // mute_until was given in microseconds
-        c.erase_group("031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
+        constexpr auto id = "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        ugroups_group_info gr;
+        REQUIRE(user_groups_get_or_construct_group(conf, &gr, id));
+        gr.joined_at = ts * 1'000 + 520;
+        gr.mute_until = ts * 1'000'000 + 520'780;
+        REQUIRE(user_groups_set_group(conf, &gr));
+        ugroups_group_info gr2;
+        REQUIRE(user_groups_get_group(conf, &gr2, id));
+        CHECK(gr2.joined_at == ts);
+        CHECK(gr2.mute_until == ts);
     }
 
     {
@@ -851,19 +843,41 @@ TEST_CASE("User groups mute_until & joined_at are always seconds", "[config][gro
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_hex_b;
         const auto url = "http://example.org:5678";
         const auto room = "sudoku_room";
-        auto comm = c.get_or_construct_community(url, room, community_pubkey);
-        int64_t joined_at = get_timestamp_ms();
-        int64_t mute_until = get_timestamp_ms();
-        comm.joined_at = joined_at;
-        comm.mute_until = mute_until;
-        c.set(comm);
-        auto comm2 = c.get_or_construct_community(url, room, community_pubkey);
-        CHECK(comm2.joined_at == joined_at / 1'000);    // joined_at was given in milliseconds
-        CHECK(comm2.mute_until == mute_until / 1'000);  // mute_until was given in milliseconds
-        c.erase_community(url, room);
+        ugroups_community_info comm;
+        REQUIRE(user_groups_get_or_construct_community(
+                conf, &comm, url, room, to_unsigned(community_pubkey.data())));
+        comm.joined_at = ts * 1'000;
+        comm.mute_until = ts * 1'000;
+        user_groups_set_community(conf, &comm);
+        ugroups_community_info comm2;
+        REQUIRE(user_groups_get_community(conf, &comm2, url, room));
+        CHECK(comm2.joined_at == ts);
+        CHECK(comm2.mute_until == ts);
     }
+
+    config_free(conf);
+
     {
-        // this dump has:
+        constexpr auto id = "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        session::config::UserGroups groups{seed, std::nullopt};
+        groups.set(groups.get_or_construct_group(id));
+        auto info = groups.data["g"][oxenc::from_hex(id)];
+        info["j"] = ts * 1'000;
+        info["!"] = ts * 1'000'000;
+        auto [seqno, to_push, obs] = groups.push();
+        groups.confirm_pushed(seqno, {"fakehash1"});
+        auto dump = groups.dump();
+
+        session::config::UserGroups loaded{seed, dump};
+        check_loaded_clean(loaded, dump);
+        auto gr = loaded.get_group(id);
+        REQUIRE(gr);
+        CHECK(gr->joined_at == std::chrono::sys_seconds{std::chrono::seconds{ts}});
+        CHECK(gr->mute_until == std::chrono::sys_seconds{std::chrono::seconds{ts}});
+    }
+
+    {
+        // this dump (taken before it was pushed, and so dirty) has:
         // - an invalid joined_at (1'733'979'503'520) and
         // - an invalid mute_until (1'733'979'503'520'780) values
         const auto dump_with_not_seconds =
@@ -883,8 +897,8 @@ TEST_CASE("User groups mute_until & joined_at are always seconds", "[config][gro
         auto gr = c2.get_or_construct_group(
                 "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef");
 
-        CHECK(gr.joined_at == 1'733'979'503'520 / 1'000);
-        CHECK(gr.mute_until == 1'733'979'503'520'780 / 1'000'000);
+        CHECK(gr.joined_at == std::chrono::sys_seconds{std::chrono::seconds{ts}});
+        CHECK(gr.mute_until == std::chrono::sys_seconds{std::chrono::seconds{ts}});
     }
 }
 

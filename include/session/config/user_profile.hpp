@@ -568,6 +568,14 @@ class UserProfile : public ConfigBase {
     std::optional<std::chrono::sys_seconds> pro_renewal_target(std::chrono::sys_seconds now) const;
 
   private:
+    // True if the `t` profile timestamp is at least as new as the re-upload one, `T`: the newer of
+    // the two decides which profile picture (`p`/`q` or `P`/`Q`) is current, and is the one a
+    // profile change stamps.
+    bool primary_profile_is_newer() const;
+
+    // Stamps the newer of `t`/`T` with the current time, to record that the profile changed.
+    void stamp_profile_updated();
+
     // Enables/disables a single profile feature flag in the synced "f" set. The set stores feature
     // *bit positions*, so `flag` must be a single-bit ProProfileFlags value (deflated here to its
     // position via countr_zero).

@@ -2038,7 +2038,7 @@ void Core::_handle_direct_messages(std::span<const SwarmMessage> messages) {
         } else {
             // Version 1: protobuf WebSocketMessage → Envelope wire format.
             try {
-                auto decoded = decode_dm_envelope(ed_sec, data, pro_backend::PUBKEY);
+                auto decoded = decode_dm_v1(ed_sec, data, pro_backend::PUBKEY);
 
                 ReceivedMessage out;
                 out.hash = msg.hash;
@@ -2048,9 +2048,8 @@ void Core::_handle_direct_messages(std::span<const SwarmMessage> messages) {
                 // Reconstruct the 33-byte (0x05-prefixed) session ID from the x25519 pubkey.
                 out.sender_session_id[0] = std::byte{0x05};
                 std::ranges::copy(decoded.sender_x25519_pubkey, out.sender_session_id.begin() + 1);
-                out.content = std::move(decoded.content_plaintext);
-                if (decoded.envelope.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG)
-                    out.pro_signature = decoded.envelope.pro_sig;
+                out.content = std::move(decoded.content);
+                out.pro_signature = decoded.pro_sig;
                 fire_received(std::move(out));
             } catch (const std::exception& e) {
                 log::warning(cat, "v1 direct message decryption error: {}", e.what());

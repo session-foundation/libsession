@@ -351,14 +351,6 @@ std::u16string_view utf16_truncate(std::u16string_view in, size_t max_codepoints
 /// Returns the number of unicode codepoints in a utf-16 encoded string.
 size_t utf16_count(std::u16string_view utf16_string);
 
-// Helper function to transform a timestamp provided in seconds, milliseconds or microseconds to
-// seconds
-inline int64_t to_epoch_seconds(int64_t timestamp) {
-    return timestamp > 9'000'000'000'000 ? timestamp / 1'000'000
-         : timestamp > 9'000'000'000     ? timestamp / 1'000
-                                         : timestamp;
-}
-
 // Takes a timestamp as unix epoch seconds (not ms, µs) and wraps it in a sys_seconds containing it.
 inline std::chrono::sys_seconds as_sys_seconds(int64_t timestamp) {
     return std::chrono::sys_seconds{std::chrono::seconds{timestamp}};

@@ -117,8 +117,9 @@ LIBSESSION_EXPORT bool session_blind25_sign(
 /// Computes a verifiable version-blinded signature that validates with the version-blinded pubkey
 /// that would be returned from blind_version_key_pair.
 ///
-/// Takes the Ed25519 secret key (64 bytes), unix timestamp, method, path, and optional body.
-/// Returns a version-blinded signature.
+/// Takes the Ed25519 secret key (64 bytes), unix timestamp (seconds, signed exactly as given, so it
+/// must be the same number the request carries), method, path, and optional body.  Returns a
+/// version-blinded signature.
 LIBSESSION_EXPORT bool session_blind_version_sign_request(
         const unsigned char* ed25519_seckey, /* 64 bytes */
         uint64_t timestamp,
@@ -131,8 +132,8 @@ LIBSESSION_EXPORT bool session_blind_version_sign_request(
 /// Computes a verifiable version-blinded signature that validates with the version-blinded pubkey
 /// that would be returned from blind_version_key_pair.
 ///
-/// Takes the Ed25519 secret key (64 bytes), platform and unix timestamp.  Returns a version-blinded
-/// signature.
+/// Takes the Ed25519 secret key (64 bytes), platform and unix timestamp (seconds, signed exactly as
+/// given).  Returns a version-blinded signature.
 LIBSESSION_EXPORT bool session_blind_version_sign(
         const unsigned char* ed25519_seckey, /* 64 bytes */
         CLIENT_PLATFORM platform,

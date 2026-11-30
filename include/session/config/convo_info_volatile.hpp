@@ -32,7 +32,7 @@ class val_loader;
 ///
 /// 1 - dict of one-to-one conversations.  Each key is the Session ID of the contact (in hex).
 ///     Values are dicts with keys:
-///     e - contacts pro expiry unix timestamp (in milliseconds)
+///     e - contacts pro expiry unix timestamp (in seconds)
 ///     g - contacts pro revocation_tag
 ///     r - the unix timestamp (in integer milliseconds) of the last-read message.  Always
 ///         included, but will be 0 if no messages are read.
@@ -62,7 +62,7 @@ class val_loader;
 ///
 /// b - outgoing blinded message request conversations.  The key is the blinded Session ID without
 ///     the prefix.  Values are dicts with keys:
-///     e - contacts pro expiry unix timestamp (in milliseconds)
+///     e - contacts pro expiry unix timestamp (in seconds)
 ///     g - contacts pro revocation_tag
 ///     r - the unix timestamp (integer milliseconds) of the last-read message.  Always included,
 ///         but will be 0 if no messages are read.
@@ -72,7 +72,7 @@ class val_loader;
 namespace convo {
 
     struct base {
-        int64_t last_read = 0;
+        sys_ms last_read{};  // When the conversation was last read up to; the epoch if never.
         bool unread = false;
 
         virtual ~base() = default;
@@ -83,7 +83,7 @@ namespace convo {
         friend class session::config::ConvoInfoVolatile;
 
         base() = default;
-        base(int64_t last_read, bool unread) : last_read(last_read), unread(unread) {}
+        base(sys_ms last_read, bool unread) : last_read(last_read), unread(unread) {}
     };
 
     struct pro_base : base {
@@ -479,7 +479,7 @@ class ConvoInfoVolatile : public ConfigBase {
     ///
     /// ```cpp
     ///     auto info = conversations.get_or_construct_1to1(some_session_id);
-    ///     info.last_read = new_unix_timestamp;
+    ///     info.last_read = session::clock_now_ms();
     ///     conversations.set(info);
     /// ```
     ///

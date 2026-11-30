@@ -3010,7 +3010,7 @@ bool Client::_update_profile(
         const std::optional<std::string_view>& name,
         const std::optional<std::string_view>& pic_url,
         const std::optional<std::span<const std::byte>>& pic_key,
-        int64_t updated,
+        std::chrono::sys_seconds updated,
         ProfileSource source) {
 
     auto was = c.prepared_maybe_get<std::string>(
@@ -3028,7 +3028,7 @@ WHERE id = ?1
                                                              name,
                                                              pic_url,
                                                              pic_key,
-                                                             updated) > 0
+                                                             epoch_seconds(updated)) > 0
                                                    : c.prepared_exec(
                                                              R"(
 UPDATE accounts
@@ -3047,7 +3047,7 @@ UPDATE accounts
                                                              name,
                                                              pic_url,
                                                              pic_key,
-                                                             updated) > 0;
+                                                             epoch_seconds(updated)) > 0;
 
     // Read back rather than compared against the argument: under `message` a null url leaves the
     // old one in place, so what the account now points at is not what was passed in.
@@ -3198,9 +3198,9 @@ void Client::_reconcile_contacts() {
             // Only when the config's stamp is at least as new as ours: a name observed from a
             // message that arrived late must not displace a newer one.
             bool renamed = false;
-            if (epoch_seconds(entry.profile_updated) >=
-                c.prepared_get<int64_t>(
-                        "SELECT profile_updated FROM accounts WHERE id = ?", account))
+            if (entry.profile_updated >=
+                from_epoch_s(c.prepared_get<int64_t>(
+                        "SELECT profile_updated FROM accounts WHERE id = ?", account)))
                 renamed = _update_profile(
                         c,
                         account,
@@ -3208,7 +3208,7 @@ void Client::_reconcile_contacts() {
                                            : std::optional<std::string_view>{entry.name},
                         pic_url,
                         pic_key,
-                        epoch_seconds(entry.profile_updated),
+                        entry.profile_updated,
                         ProfileSource::config);
 
             // Pro flags are the profile's claim about itself, so they follow the profile.
@@ -3252,30 +3252,30 @@ WHERE (nickname, approved, approved_me, blocked)
             // The config saying a contact exists is what brings the conversation into being -- a
             // conversation is not defined by having messages in it, or emptying one would lose it.
             auto convo = find_conversation(c, id);
+            auto began = entry.created > std::chrono::sys_seconds{} ? sys_ms{entry.created}
+                                                                    : clock_now_ms();
             bool created = false;
             if (!convo) {
-                auto row = ensure_conversation(
-                        c, id, entry.created > 0 ? from_epoch_s(entry.created) : clock_now_ms());
+                auto row = ensure_conversation(c, id, began);
                 convo = row.id;
                 created = row.created;
             }
 
-            auto settings_changed =
-                    c.prepared_exec(
-                            R"(
+            auto settings_changed = c.prepared_exec(
+                                            R"(
 UPDATE conversations SET priority = ?2, notifications = ?3, mute_until = ?4, exp_mode = ?5,
                          exp_timer = ?6, created = min(created, ?7)
 WHERE id = ?1
   AND (priority, notifications, mute_until, exp_mode, exp_timer, created)
    IS NOT (?2, ?3, ?4, ?5, ?6, min(created, ?7))
 )",
-                            *convo,
-                            entry.priority,
-                            static_cast<int>(entry.notifications),
-                            entry.mute_until,
-                            static_cast<int>(entry.exp_mode),
-                            static_cast<int64_t>(entry.exp_timer.count()),
-                            entry.created > 0 ? entry.created : epoch_seconds(clock_now_ms())) > 0;
+                                            *convo,
+                                            entry.priority,
+                                            static_cast<int>(entry.notifications),
+                                            epoch_seconds(entry.mute_until),
+                                            static_cast<int>(entry.exp_mode),
+                                            static_cast<int64_t>(entry.exp_timer.count()),
+                                            epoch_seconds(began)) > 0;
 
             // Retroactive by definition: what a delete-before instruction is about is the history
             // that was there when someone chose to destroy it, so it is applied to what we hold and
@@ -3423,7 +3423,7 @@ SET last_read = ?2,
 WHERE id = ?1 AND last_read < ?2
 )"_format(UNREAD),
                                         *convo,
-                                        entry.last_read) > 0;
+                                        epoch_ms(entry.last_read)) > 0;
 
             // The flag is an ordinary setting, though: someone marking a conversation unread on
             // another device is telling us to, and there is no ordering to preserve.
@@ -3485,7 +3485,7 @@ void Client::_sync_convo_volatile(const ConversationId& id) {
 
     // Forwards only here too, and for the same reason as the merge: our value can be the stale one,
     // and publishing it would tell every other device to unread what it has read.
-    entry.last_read = std::max(entry.last_read, last_read);
+    entry.last_read = std::max(entry.last_read, from_epoch_ms(last_read));
     entry.unread = marked_unread != 0;
     volatiles.set(entry);
 }
@@ -3586,12 +3586,14 @@ void Client::_sync_contact(const ConversationId& id) {
         auto [priority, notifications, mute_until, exp_mode, exp_timer, created] = *convo;
         entry.priority = priority;
         entry.notifications = static_cast<config::notify_mode>(notifications);
-        entry.mute_until = mute_until;
+        entry.mute_until = from_epoch_s(mute_until);
         entry.exp_mode = static_cast<config::expiration_mode>(exp_mode);
         entry.exp_timer = std::chrono::seconds{exp_timer};
         // The earliest anyone knows about wins, so that two devices disagreeing about when a
         // conversation began settle on the earlier rather than alternating.
-        entry.created = entry.created > 0 ? std::min(entry.created, created) : created;
+        auto since = from_epoch_s(created);
+        entry.created =
+                entry.created > std::chrono::sys_seconds{} ? std::min(entry.created, since) : since;
     }
 
     contacts.set(entry);
@@ -3651,7 +3653,7 @@ void Client::_reconcile_user_profile() {
                 name ? std::optional<std::string_view>{*name} : std::nullopt,
                 pic_url,
                 pic_key,
-                epoch_seconds(profile.get_profile_updated()),
+                profile.get_profile_updated(),
                 ProfileSource::config);
 
         // The config is what says a conversation exists -- a conversation is not defined by having
@@ -6243,12 +6245,12 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         pic_key = std::as_bytes(std::span{data.profilekey()});
     }
 
-    // Zero when they did not say, which only a client old enough to predate the field does.  That
-    // then loses to anything we have already been told, which is the right way round: a client that
-    // cannot say when its profile changed has no claim to overwrite one we know the date of.
-    int64_t profile_stamp = 0;
+    // The epoch when they did not say, which only a client old enough to predate the field does.
+    // That then loses to anything we have already been told, which is the right way round: a client
+    // that cannot say when its profile changed has no claim to overwrite one we know the date of.
+    std::chrono::sys_seconds profile_stamp{};
     if (data.has_profile() && data.profile().has_lastupdateseconds())
-        profile_stamp = static_cast<int64_t>(data.profile().lastupdateseconds());
+        profile_stamp = from_epoch_s(static_cast<int64_t>(data.profile().lastupdateseconds()));
 
     auto msgid = msgid_of(content);
 
@@ -6380,8 +6382,8 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
         // Contacts config reconcile makes and against the same column: a message that took a week
         // to arrive must not undo a profile change made since.
         if (!outgoing && data.has_profile() &&
-            profile_stamp >= c.prepared_get<int64_t>(
-                                     "SELECT profile_updated FROM accounts WHERE id = ?", sender))
+            profile_stamp >= from_epoch_s(c.prepared_get<int64_t>(
+                                     "SELECT profile_updated FROM accounts WHERE id = ?", sender)))
             renamed = _update_profile(
                     c, sender, name, pic_url, pic_key, profile_stamp, ProfileSource::message);
 

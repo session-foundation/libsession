@@ -1070,7 +1070,7 @@ class Client {
             const std::optional<std::string_view>& name,
             const std::optional<std::string_view>& pic_url,
             const std::optional<std::span<const std::byte>>& pic_key,
-            int64_t updated,
+            std::chrono::sys_seconds updated,
             ProfileSource source);
 
     // Unlinks a cached profile picture unless some account still names that url.  Unlike an

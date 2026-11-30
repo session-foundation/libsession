@@ -147,8 +147,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
         message, which they can decrypt with the group secret key.
     */
     for (auto& a : admins) {
-        a.keys.load_key_message(
-                "keyhash1", new_keys_config1, get_timestamp_ms(), a.info, a.members);
+        a.keys.load_key_message("keyhash1", new_keys_config1, clock_now_ms(), a.info, a.members);
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"fakehash1"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"fakehash1"s}});
         CHECK(a.members.size() == 1);
@@ -159,8 +158,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
         will be able to decrypt the new info/member configs using the updated keys
     */
     for (auto& m : members) {
-        m.keys.load_key_message(
-                "keyhash1", new_keys_config1, get_timestamp_ms(), m.info, m.members);
+        m.keys.load_key_message("keyhash1", new_keys_config1, clock_now_ms(), m.info, m.members);
         CHECK_THROWS(m.info.merge(info_configs));
         CHECK_THROWS(m.members.merge(mem_configs));
         CHECK(m.members.size() == 0);
@@ -194,8 +192,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     mem_configs.emplace_back("fakehash2", new_mem_config2[0]);
 
     for (auto& a : admins) {
-        a.keys.load_key_message(
-                "keyhash2", new_keys_config2, get_timestamp_ms(), a.info, a.members);
+        a.keys.load_key_message("keyhash2", new_keys_config2, clock_now_ms(), a.info, a.members);
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"fakehash2"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"fakehash2"s}});
         CHECK(a.members.size() == 5);
@@ -203,8 +200,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     }
 
     for (auto& m : members) {
-        m.keys.load_key_message(
-                "keyhash2", new_keys_config2, get_timestamp_ms(), m.info, m.members);
+        m.keys.load_key_message("keyhash2", new_keys_config2, clock_now_ms(), m.info, m.members);
         CHECK(m.info.merge(info_configs) == std::unordered_set{{"fakehash2"s}});
         CHECK(m.members.merge(mem_configs) == std::unordered_set{{"fakehash2"s}});
         CHECK(m.members.size() == 5);
@@ -234,8 +230,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     mem_configs.emplace_back("fakehash3", new_mem_config3[0]);
 
     for (auto& a : admins) {
-        a.keys.load_key_message(
-                "keyhash3", new_keys_config3, get_timestamp_ms(), a.info, a.members);
+        a.keys.load_key_message("keyhash3", new_keys_config3, clock_now_ms(), a.info, a.members);
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"fakehash3"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"fakehash3"s}});
         CHECK(a.info.get_name() == "tomatosauce"s);
@@ -246,8 +241,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     }
 
     for (auto& m : members) {
-        m.keys.load_key_message(
-                "keyhash3", new_keys_config3, get_timestamp_ms(), m.info, m.members);
+        m.keys.load_key_message("keyhash3", new_keys_config3, clock_now_ms(), m.info, m.members);
         CHECK(m.info.merge(info_configs) == std::unordered_set{{"fakehash3"s}});
         CHECK(m.members.merge(mem_configs) == std::unordered_set{{"fakehash3"s}});
         CHECK(m.info.get_name() == "tomatosauce"s);
@@ -285,7 +279,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
 
     for (auto& a : admins) {
         CHECK(a.keys.load_key_message(
-                "keyhash4", new_keys_config4, get_timestamp_ms(), a.info, a.members));
+                "keyhash4", new_keys_config4, clock_now_ms(), a.info, a.members));
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"fakehash4"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"fakehash4"s}});
         CHECK(a.members.size() == 3);
@@ -296,7 +290,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     for (size_t i = 0; i < members.size(); i++) {
         auto& m = members[i];
         bool found_key = m.keys.load_key_message(
-                "keyhash4", new_keys_config4, get_timestamp_ms(), m.info, m.members);
+                "keyhash4", new_keys_config4, clock_now_ms(), m.info, m.members);
 
         CHECK(m.keys.active_hashes() ==
               std::unordered_set{{"keyhash2"s, "keyhash3"s, "keyhash4"s}});
@@ -367,14 +361,13 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     info_configs.emplace_back("fakehash4", new_info_config4[0]);
 
     for (auto& a : admins) {
-        CHECK_FALSE(
-                a.keys.load_key_message("keyhash5", supp, get_timestamp_ms(), a.info, a.members));
+        CHECK_FALSE(a.keys.load_key_message("keyhash5", supp, clock_now_ms(), a.info, a.members));
     }
 
     for (size_t i = 0; i < members.size(); i++) {
         auto& m = members[i];
         bool found_key =
-                m.keys.load_key_message("keyhash5", supp, get_timestamp_ms(), m.info, m.members);
+                m.keys.load_key_message("keyhash5", supp, clock_now_ms(), m.info, m.members);
 
         if (i < 1) {
             // This supp key wasn't for us
@@ -453,11 +446,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
 
     for (auto& a : admins) {
         CHECK(a.keys.load_key_message(
-                "keyhash6",
-                new_keys_config6,
-                get_timestamp_ms() + 10LL * 86400 * 1000,
-                a.info,
-                a.members));
+                "keyhash6", new_keys_config6, clock_now_ms() + 10 * 24h, a.info, a.members));
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"ifakehash6"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"mfakehash6"s}});
         CHECK(a.members.size() == 5);
@@ -489,11 +478,7 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
 
     for (auto& a : admins) {
         CHECK(a.keys.load_key_message(
-                "keyhash7",
-                new_keys_config7,
-                get_timestamp_ms() + 71LL * 86400 * 1000,
-                a.info,
-                a.members));
+                "keyhash7", new_keys_config7, clock_now_ms() + 71 * 24h, a.info, a.members));
         CHECK(a.info.merge(info_configs) == std::unordered_set{{"ifakehash6"s, "ifakehash7"s}});
         CHECK(a.members.merge(mem_configs) == std::unordered_set{{"mfakehash6"s, "mfakehash7"s}});
         CHECK(a.members.size() == 5);
@@ -503,17 +488,9 @@ TEST_CASE("Group Keys - C++ API", "[config][groups][keys][cpp]") {
     for (size_t i = 0; i < members.size(); i++) {
         auto& m = members[i];
         CHECK(m.keys.load_key_message(
-                "keyhash6",
-                new_keys_config6,
-                get_timestamp_ms() + 10LL * 86400 * 1000,
-                m.info,
-                m.members));
+                "keyhash6", new_keys_config6, clock_now_ms() + 10 * 24h, m.info, m.members));
         CHECK(m.keys.load_key_message(
-                "keyhash7",
-                new_keys_config7,
-                get_timestamp_ms() + 71LL * 86400 * 1000,
-                m.info,
-                m.members));
+                "keyhash7", new_keys_config7, clock_now_ms() + 71 * 24h, m.info, m.members));
         CHECK(m.info.merge(info_configs) == std::unordered_set{{"ifakehash6"s, "ifakehash7"s}});
         CHECK(m.members.merge(mem_configs) == std::unordered_set{{"mfakehash6"s, "mfakehash7"s}});
         CHECK(m.members.size() == 5);
@@ -953,22 +930,14 @@ TEST_CASE("Group Keys promotion", "[config][groups][keys][promotion]") {
 
     REQUIRE(admin.keys.pending_config());
     member.keys.load_key_message(
-            "keyhash1",
-            *admin.keys.pending_config(),
-            get_timestamp_ms(),
-            member.info,
-            member.members);
+            "keyhash1", *admin.keys.pending_config(), clock_now_ms(), member.info, member.members);
     admin.keys.load_key_message(
-            "keyhash1",
-            *admin.keys.pending_config(),
-            get_timestamp_ms(),
-            member.info,
-            member.members);
+            "keyhash1", *admin.keys.pending_config(), clock_now_ms(), member.info, member.members);
 
     member.keys.load_key_message(
             "keyhash2",
             admin.keys.key_supplement(member.session_id),
-            get_timestamp_ms(),
+            clock_now_ms(),
             member.info,
             member.members);
 
