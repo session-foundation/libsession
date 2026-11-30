@@ -436,10 +436,10 @@ static DecodedPro parse_pro_message(const SessionProtos::ProMessage& pro_msg) {
     return pro;
 }
 
-// Shared helper 2: parses Content protobuf from result.content_plaintext (which must already be
+// Shared helper 2: parses Content protobuf from result.content (which must already be
 // set) and extracts pro metadata/verification.
 static void parse_content_and_pro(
-        DecodedEnvelope& result,
+        DecodedMessage& result,
         const SessionProtos::Envelope& envelope,
         std::span<const std::byte, 32> pro_backend_pubkey) {
 
@@ -449,9 +449,9 @@ static void parse_content_and_pro(
     // the interface simple and avoid leaking protobuf implementation detail into the libsession
     // interface.
     SessionProtos::Content content = {};
-    if (!content.ParseFromArray(result.content_plaintext.data(), result.content_plaintext.size()))
-        throw std::runtime_error{fmt::format(
-                "Parse content from envelope failed: {}b", result.content_plaintext.size())};
+    if (!content.ParseFromArray(result.content.data(), result.content.size()))
+        throw std::runtime_error{
+                fmt::format("Parse content from envelope failed: {}b", result.content.size())};
 
     // A signature must always be present on the envelope. This is to make a pro and non-pro
     // envelope indistinguishable. If the message does not have pro then this signature must still
@@ -476,7 +476,7 @@ static void parse_content_and_pro(
                 throw std::runtime_error{fmt::format(
                         "Content does not have signature timestamp set, pro proof expiry is "
                         "unverifiable (content was {}b)",
-                        result.content_plaintext.size())};
+                        result.content.size())};
 
             // Only here is it a signature the caller can use; without Pro data it is a placeholder.
             std::memcpy(result.pro_sig.emplace().data(), pro_sig.data(), pro_sig.size());
@@ -503,18 +503,18 @@ static void parse_content_and_pro(
     }
 }
 
-DecodedEnvelope decode_dm_envelope(
+DecodedMessage decode_dm_v1(
         const ed25519::PrivKeySpan& ed25519_privkey,
-        std::span<const std::byte> envelope_payload,
+        std::span<const std::byte> websocket_message,
         std::span<const std::byte, 32> pro_backend_pubkey) {
-    DecodedEnvelope result = {};
+    DecodedMessage result = {};
 
     // 1-on-1/sync messages are wrapped in a WebSocket message protobuf
     WebSocketProtos::WebSocketMessage ws_msg;
-    if (!ws_msg.ParseFromArray(envelope_payload.data(), envelope_payload.size()))
+    if (!ws_msg.ParseFromArray(websocket_message.data(), websocket_message.size()))
         throw std::runtime_error{fmt::format(
                 "Parse websocket wrapped envelope from payload failed: {}",
-                envelope_payload.size())};
+                websocket_message.size())};
     if (!ws_msg.has_request())
         throw std::runtime_error{"Parse websocket wrapped envelope failed, missing request"};
     if (!ws_msg.request().has_body())
@@ -530,13 +530,13 @@ DecodedEnvelope decode_dm_envelope(
         throw std::runtime_error{"Parse decrypted message failed, missing content"};
 
     // The inner content is encrypted with Session protocol (Ed25519 DH)
-    auto [content_plaintext, sender_ed25519_pubkey] =
+    auto [content, sender_ed25519_pubkey] =
             session::decrypt_incoming(ed25519_privkey, to_span(envelope.content()));
 
     // Strip padding from content
-    auto unpadded = unpad_message(content_plaintext);
-    content_plaintext.resize(unpadded.size());
-    result.content_plaintext = std::move(content_plaintext);
+    auto unpadded = unpad_message(content);
+    content.resize(unpadded.size());
+    result.content = std::move(content);
 
     result.sender_ed25519_pubkey = sender_ed25519_pubkey;
     result.sender_x25519_pubkey = ed25519::pk_to_x25519(sender_ed25519_pubkey);
@@ -545,16 +545,16 @@ DecodedEnvelope decode_dm_envelope(
     return result;
 }
 
-DecodedEnvelope decode_group_envelope(
+DecodedMessage decode_for_group(
         std::span<std::span<const std::byte, 32>> group_keys,
         std::span<const std::byte, 32> group_ed25519_pubkey,
-        std::span<const std::byte> envelope_payload,
+        std::span<const std::byte> encrypted_message,
         std::span<const std::byte, 32> pro_backend_pubkey) {
-    DecodedEnvelope result = {};
+    DecodedMessage result = {};
 
     // Groups v2: the entire envelope payload is encrypted with a group symmetric key
     DecryptGroupMessage decrypt =
-            decrypt_group_message(group_keys, group_ed25519_pubkey, envelope_payload);
+            decrypt_group_message(group_keys, group_ed25519_pubkey, encrypted_message);
 
     if (decrypt.session_id.size() != 66)
         throw std::runtime_error{fmt::format(
@@ -577,7 +577,7 @@ DecodedEnvelope decode_group_envelope(
         throw std::runtime_error{"Parse decrypted message failed, missing content"};
 
     // Group content is plaintext (the envelope itself was the encrypted layer)
-    result.content_plaintext = to_vector(envelope.content());
+    result.content = to_vector(envelope.content());
 
     parse_content_and_pro(result, envelope, pro_backend_pubkey);
     return result;
@@ -622,7 +622,7 @@ static DecodedCommunityBlob decode_community_blob(
 
         if (envelope_parsed) {
             blob.was_envelope = true;
-            result.content_plaintext = to_vector(pb_envelope.content());
+            result.content = to_vector(pb_envelope.content());
 
             // Parse pro signature (optional)
             if (pb_envelope.has_prosig()) {
@@ -631,13 +631,13 @@ static DecodedCommunityBlob decode_community_blob(
             }
         } else {
             // TODO: Do wasteful copy in the interim whilst transitioning protocol
-            result.content_plaintext = std::vector<std::byte>(
+            result.content = std::vector<std::byte>(
                     content_or_envelope_payload.begin(), content_or_envelope_payload.end());
         }
     }
 
     // Parse the content blob
-    std::span<const std::byte> unpadded_content = unpad_message(result.content_plaintext);
+    std::span<const std::byte> unpadded_content = unpad_message(result.content);
     SessionProtos::Content content = {};
     if (!content.ParseFromArray(unpadded_content.data(), unpadded_content.size()))
         throw std::runtime_error{
@@ -684,7 +684,7 @@ static DecodedCommunityBlob decode_community_blob(
                 // pro signature.
                 assert(blob.pro_sig_in_envelope);
                 pro.status = pro.proof.status(
-                        pro_backend_pubkey, unix_ts, *result.pro_sig, result.content_plaintext);
+                        pro_backend_pubkey, unix_ts, *result.pro_sig, result.content);
             } else {
                 SessionProtos::Content content_copy_without_sig = content;
                 assert(content_copy_without_sig.has_prosigforcommunitymessageonly());
@@ -712,7 +712,7 @@ static DecodedCommunityBlob decode_community_blob(
     //
     // After that verification is complete then we can remove the padding here and return it to the
     // caller without padding as we no longer have a need for it.
-    result.content_plaintext.resize(unpadded_content.size());
+    result.content.resize(unpadded_content.size());
 
     return blob;
 }
@@ -985,7 +985,7 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
     std::span<const std::byte> payload{
             static_cast<const std::byte*>(envelope_plaintext), envelope_plaintext_len};
 
-    DecodedEnvelope result_cpp = {};
+    DecodedMessage result_cpp = {};
     if (keys->group_ed25519_pubkey.size == 32) {
         // Groups v2 path: decrypt with group symmetric keys
         auto group_pk = to_byte_span<32>(keys->group_ed25519_pubkey.data);
@@ -1001,8 +1001,7 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
         }
 
         try {
-            result_cpp =
-                    decode_group_envelope(group_keys, group_pk, payload, *pro_backend_pubkey_cpp);
+            result_cpp = decode_for_group(group_keys, group_pk, payload, *pro_backend_pubkey_cpp);
             result.success = true;
         } catch (const std::exception& e) {
             result.error_len_incl_null_terminator = format_c_str(error, error_len, "{}", e.what());
@@ -1020,7 +1019,7 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
             try {
                 ed25519::PrivKeySpan privkey{
                         keys->decrypt_keys[index].data, keys->decrypt_keys[index].size};
-                result_cpp = decode_dm_envelope(privkey, payload, *pro_backend_pubkey_cpp);
+                result_cpp = decode_dm_v1(privkey, payload, *pro_backend_pubkey_cpp);
                 result.success = true;
                 break;
             } catch (const std::exception& e) {
@@ -1038,7 +1037,7 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
     // Marshall into c type
     try {
         result.content_plaintext = session::span_u8_copy_or_throw(
-                result_cpp.content_plaintext.data(), result_cpp.content_plaintext.size());
+                result_cpp.content.data(), result_cpp.content.size());
     } catch (const std::exception& e) {
         result.success = false;
         result.error_len_incl_null_terminator = copy_c_str(error, error_len, e.what());
@@ -1112,8 +1111,8 @@ session_protocol_decoded_community_message session_protocol_decode_for_community
         if (blob.was_envelope)
             result.envelope = envelope_from_cpp(
                     std::nullopt, blob.pro_sig_in_envelope ? decoded.pro_sig : std::nullopt);
-        result.content_plaintext = session::span_u8_copy_or_throw(
-                decoded.content_plaintext.data(), decoded.content_plaintext.size());
+        result.content_plaintext =
+                session::span_u8_copy_or_throw(decoded.content.data(), decoded.content.size());
         result.has_pro = decoded.pro.has_value();
         if (decoded.pro_sig)
             std::memcpy(result.pro_sig.data, decoded.pro_sig->data(), decoded.pro_sig->max_size());

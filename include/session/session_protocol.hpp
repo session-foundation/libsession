@@ -321,13 +321,13 @@ struct DecodedPro {
     ProProfileFlags profile_flags;
 };
 
-struct DecodedEnvelope {
+struct DecodedMessage {
     // When the sender says it sent the message.  Every message has one: the field is required, and
     // a message without it fails to decode.
     sys_ms sent_timestamp;
 
     // The protobuf-encoded `Content` of the message, decrypted and with its padding removed.
-    std::vector<std::byte> content_plaintext;
+    std::vector<std::byte> content;
 
     // The sender's Ed25519 pubkey, for a one-to-one message: its encrypted content carries the key
     // it was signed with.  Always nullopt for a groups v2 message, which carries only the sender's
@@ -350,7 +350,7 @@ struct DecodedEnvelope {
 
 struct DecodedCommunityMessage {
     // The protobuf-encoded `Content` of the message, with its padding removed.
-    std::vector<std::byte> content_plaintext;
+    std::vector<std::byte> content;
 
     // The sender's Session Pro signature, if the message has one: from the envelope for a message
     // sent as one, otherwise from the community-only signature field of the `Content`.
@@ -503,16 +503,17 @@ std::vector<std::byte> encode_for_group(
         std::span<const std::byte, 32> group_enc_key,
         const ed25519::OptionalPrivKeySpan& pro_rotating_ed25519_privkey);
 
-/// API: session_protocol/decode_dm_envelope
+/// API: session_protocol/decode_dm_v1
 ///
-/// Decode a 1-on-1 (or legacy group) envelope: a WebSocket-wrapped protobuf `Envelope` whose inner
-/// `Content` is encrypted with the Session protocol (Ed25519 DH). Parse the envelope, decrypt the
-/// content, and return the plaintext along with any Session Pro metadata. (Groups v2 envelopes,
-/// where the envelope itself is encrypted with a group key, are handled by decode_group_envelope.)
+/// Decodes a one-to-one (or legacy group) message: the counterpart of `encode_dm_v1`.  The message
+/// is a WebSocket message wrapping a protobuf `Envelope`, whose `Content` is encrypted with the
+/// Session protocol (Ed25519 DH).  Unwraps it, decrypts the content and returns it along with any
+/// Session Pro data.  (Groups v2 messages, where the whole envelope is encrypted with a group key,
+/// are decoded by `decode_for_group`.)
 ///
-/// If the message does not use Session Pro features, the `pro` object will be set to nil. Otherwise
-/// the pro fields will be populated with data about the Session Pro proof embedded in the envelope
-/// including the features used and if the proof was valid/expired e.t.c.
+/// If the message does not use Session Pro features, `pro` is nullopt.  Otherwise it holds the
+/// Session Pro proof embedded in the message, the features used, and whether the proof was
+/// valid/expired etc.
 ///
 /// The sent timestamp of the protobuf encoded content is the timestamp that the Session Pro proof
 /// is checked against to ensure that it was not expired at the time the message was constructed.
@@ -526,45 +527,57 @@ std::vector<std::byte> encode_for_group(
 /// field to verify if the Session Pro was present and/or valid or invalid.
 ///
 /// Inputs:
-/// - `ed25519_privkey` -- the receiver's Ed25519 private key used to decrypt the envelope content;
+/// - `ed25519_privkey` -- the receiver's Ed25519 private key used to decrypt the message content;
 ///   a libsodium-style 64-byte secret key, or a 32-byte seed.
-/// - `envelope_payload` -- the WebSocket-wrapped envelope payload (the inner content is encrypted).
+/// - `websocket_message` -- the message as stored: a WebSocket message wrapping an `Envelope`
+///   whose content is encrypted.
 /// - `pro_backend_pubkey` -- the Session Pro backend public key to verify the signature embedded in
 ///   the proof, validating whether or not the attached proof was indeed issued by an authorised
 ///   issuer
 ///
 /// Outputs:
-/// - `sent_timestamp` -- When the sender says it sent the message.
-/// - `content_plaintext` -- Decrypted contents of the envelope structure. This is the protobuf
-///   encoded stream that can be parsed into a protobuf `Content` structure.
-/// - `sender_ed25519_pubkey` -- The sender's ed25519 public key embedded in the encrypted payload
-///   (always set by this function).
-/// - `sender_x25519_pubkey` -- The sender's x25519 public key, derived from the sender's ed25519
-///   key.
-/// - `pro_sig` -- The sender's Session Pro signature, if the message carries Pro data.
-/// - `pro` -- Optional object that is set if there was pro metadata associated with the envelope,
-///   if any. The `status` field in the decoded pro object should be used to determine whether or
-///   not the caller can respect the contents of the `proof` and `features`.
-///
-///   If the `status` is set to valid the caller can proceed with entitling the envelope with
-///   access to pro features if it's using any.
-DecodedEnvelope decode_dm_envelope(
+/// - `DecodedMessage`, with:
+///   - `sent_timestamp` -- When the sender says it sent the message.
+///   - `content` -- The decrypted, unpadded protobuf encoded `Content` of the message.
+///   - `sender_ed25519_pubkey` -- The sender's ed25519 public key embedded in the encrypted
+///     content (always set by this function).
+///   - `sender_x25519_pubkey` -- The sender's x25519 public key, derived from the sender's ed25519
+///     key.
+///   - `pro_sig` -- The sender's Session Pro signature, if the message carries Pro data.
+///   - `pro` -- Set if the message carries Pro data.  The `status` field in the decoded pro object
+///     should be used to determine whether or not the caller can respect the contents of the
+///     `proof` and `features`.  If the `status` is set to valid the caller can proceed with
+///     entitling the message with access to pro features if it's using any.
+DecodedMessage decode_dm_v1(
         const ed25519::PrivKeySpan& ed25519_privkey,
-        std::span<const std::byte> envelope_payload,
+        std::span<const std::byte> websocket_message,
         std::span<const std::byte, 32> pro_backend_pubkey);
 
-/// Decodes a groups v2 envelope.  The envelope payload is encrypted with a group symmetric key
-/// and decrypted via `decrypt_group_message`.  The inner content is plaintext.
+/// API: session_protocol/decode_for_group
 ///
-/// `group_keys` is a list of recent symmetric group encryption keys to try; multiple keys are
-/// needed because the key rotates periodically, and retrieved messages may still be encrypted
-/// with a pre-rotation key if they were sent before the rotation occurred.
+/// Decodes a groups v2 message: the counterpart of `encode_for_group`.  The whole `Envelope` is
+/// encrypted with a group symmetric key (decrypted via `decrypt_group_message`), and the `Content`
+/// inside it is not encrypted again.
 ///
-/// Throws on parse or decryption failure.
-DecodedEnvelope decode_group_envelope(
+/// Throws on parse or decryption failure.  As with `decode_dm_v1`, a Session Pro proof that fails
+/// to verify does not throw: check the pro status.
+///
+/// Inputs:
+/// - `group_keys` -- recent symmetric group encryption keys to try; multiple keys are needed
+///   because the key rotates periodically, and retrieved messages may still be encrypted with a
+///   pre-rotation key if they were sent before the rotation occurred.
+/// - `group_ed25519_pubkey` -- the group's Ed25519 public key (without the 03 prefix).
+/// - `encrypted_message` -- the message as stored, encrypted with one of the group keys.
+/// - `pro_backend_pubkey` -- the Session Pro backend public key to verify the signature embedded in
+///   the proof.
+///
+/// Outputs:
+/// - `DecodedMessage`, as for `decode_dm_v1` except that `sender_ed25519_pubkey` is always nullopt
+///   and `sender_x25519_pubkey` comes from the sender's Session ID inside the decrypted message.
+DecodedMessage decode_for_group(
         std::span<std::span<const std::byte, 32>> group_keys,
         std::span<const std::byte, 32> group_ed25519_pubkey,
-        std::span<const std::byte> envelope_payload,
+        std::span<const std::byte> encrypted_message,
         std::span<const std::byte, 32> pro_backend_pubkey);
 
 /// API: session_protocol/decode_for_community
@@ -583,16 +596,15 @@ DecodedEnvelope decode_group_envelope(
 ///   issuer
 ///
 /// Outputs:
-/// - `content_plaintext` -- The protobuf encoded stream that can be parsed into a protobuf
-///   `Content` structure that was extracted from the `content_or_envelope_payload`
-/// - `pro_sig` -- Optional pro signature if there was one located in the
-///   `content_or_envelope_payload`, in the envelope or in the content.
-/// - `pro` -- Optional object that is set if there was pro metadata associatd with the envelope, if
-///   any. The `status` field in the decrypted pro object should be used to determine whether or not
-///   the caller can respect the contents of the `proof` and `features`.
-///
-///   If the `status` is set to valid the the caller can proceed with entitling the envelope with
-///   access to pro features if it's using any.
+/// - `DecodedCommunityMessage`, with:
+///   - `content` -- The unpadded protobuf encoded `Content` extracted from the
+///     `content_or_envelope_payload`.
+///   - `pro_sig` -- Optional pro signature if there was one located in the
+///     `content_or_envelope_payload`, in the envelope or in the content.
+///   - `pro` -- Set if the message carries Pro data.  The `status` field in the decoded pro object
+///     should be used to determine whether or not the caller can respect the contents of the
+///     `proof` and `features`.  If the `status` is set to valid the caller can proceed with
+///     entitling the message with access to pro features if it's using any.
 DecodedCommunityMessage decode_for_community(
         std::span<const std::byte> content_or_envelope_payload,
         std::chrono::sys_seconds unix_ts,

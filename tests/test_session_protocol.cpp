@@ -1087,7 +1087,7 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
         auto plaintext = content.SerializeAsString();
         auto encoded = encode_dm_v1(to_span(plaintext), sender_sk, ts, recip_sid, std::nullopt);
 
-        auto decoded = decode_dm_envelope(recip_sk, encoded, pro_backend::PUBKEY);
+        auto decoded = decode_dm_v1(recip_sk, encoded, pro_backend::PUBKEY);
         CHECK(decoded.sent_timestamp == ts);
         CHECK(decoded.sender_ed25519_pubkey == sender_pk);
         CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
@@ -1131,7 +1131,7 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
                 to_span(plaintext), sender_sk, ts, group_id, group_key, std::nullopt);
 
         std::array<std::span<const std::byte, 32>, 1> keys{group_key};
-        auto decoded = decode_group_envelope(keys, group_pk, encoded, pro_backend::PUBKEY);
+        auto decoded = decode_for_group(keys, group_pk, encoded, pro_backend::PUBKEY);
         CHECK(decoded.sent_timestamp == ts);
         CHECK_FALSE(decoded.sender_ed25519_pubkey);
         CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
