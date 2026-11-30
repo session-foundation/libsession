@@ -909,7 +909,11 @@ TEST_CASE(
 
     CHECK(bodies() == std::vector<std::string>{"one"});
     CHECK(TestHelper::namespace_last_hash(c->core, dm_ns, node) == "h1");
-    CHECK(net->sent_requests.size() == 1);
+    // Counted by endpoint because a config push may go out meanwhile: the new account's profile is
+    // still unpublished, and its debounce can lapse while the store waits out the lock.
+    CHECK(std::ranges::count_if(net->sent_requests, [](const auto& r) {
+              return r.request.endpoint == "batch" || r.request.endpoint == "monitor";
+          }) == 1);
 
     // Once the lock is released, the next retrieve brings in the rest, and the stored first message
     // dedupes.
