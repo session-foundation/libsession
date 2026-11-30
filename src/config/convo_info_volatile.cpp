@@ -31,7 +31,7 @@ namespace convo {
         check_session_id(session_id);
     }
     one_to_one::one_to_one(const convo_info_volatile_1to1& c) :
-            pro_base(c.last_read, c.unread), session_id{c.session_id, 66} {
+            pro_base(from_epoch_ms(c.last_read), c.unread), session_id{c.session_id, 66} {
         if (c.has_pro_revocation_tag) {
             pro_revocation_tag.emplace();
             std::memcpy(
@@ -44,7 +44,7 @@ namespace convo {
 
     void one_to_one::into(convo_info_volatile_1to1& c) const {
         std::memcpy(c.session_id, session_id.data(), 67);
-        c.last_read = last_read;
+        c.last_read = epoch_ms(last_read);
         c.unread = unread;
 
         if (pro_revocation_tag) {
@@ -63,7 +63,7 @@ namespace convo {
 
     community::community(const convo_info_volatile_community& c) :
             config::community{c.base_url, c.room, std::as_bytes(std::span{c.pubkey})},
-            base(c.last_read, c.unread) {}
+            base(from_epoch_ms(c.last_read), c.unread) {}
 
     void community::into(convo_info_volatile_community& c) const {
         static_assert(sizeof(c.base_url) == BASE_URL_MAX_LENGTH + 1);
@@ -71,7 +71,7 @@ namespace convo {
         copy_c_str(c.base_url, base_url());
         copy_c_str(c.room, room_norm());
         std::memcpy(c.pubkey, pubkey().data(), 32);
-        c.last_read = last_read;
+        c.last_read = epoch_ms(last_read);
         c.unread = unread;
     }
 
@@ -82,11 +82,11 @@ namespace convo {
         check_session_id(id, "03");
     }
     group::group(const convo_info_volatile_group& c) :
-            base(c.last_read, c.unread), id{c.group_id, 66} {}
+            base(from_epoch_ms(c.last_read), c.unread), id{c.group_id, 66} {}
 
     void group::into(convo_info_volatile_group& c) const {
         std::memcpy(c.group_id, id.c_str(), 67);
-        c.last_read = last_read;
+        c.last_read = epoch_ms(last_read);
         c.unread = unread;
     }
 
@@ -97,11 +97,11 @@ namespace convo {
         check_session_id(id);
     }
     legacy_group::legacy_group(const convo_info_volatile_legacy_group& c) :
-            base(c.last_read, c.unread), id{c.group_id, 66} {}
+            base(from_epoch_ms(c.last_read), c.unread), id{c.group_id, 66} {}
 
     void legacy_group::into(convo_info_volatile_legacy_group& c) const {
         std::memcpy(c.group_id, id.data(), 67);
-        c.last_read = last_read;
+        c.last_read = epoch_ms(last_read);
         c.unread = unread;
     }
 
@@ -124,7 +124,7 @@ namespace convo {
                     "Invalid blinded ID: Expected '15' or '25' prefix; got " + blinded_session_id};
     }
     blinded_one_to_one::blinded_one_to_one(const convo_info_volatile_blinded_1to1& c) :
-            pro_base(c.last_read, c.unread),
+            pro_base(from_epoch_ms(c.last_read), c.unread),
             blinded_session_id{c.blinded_session_id, 66},
             legacy_blinding{c.legacy_blinding} {
         if (c.has_pro_revocation_tag) {
@@ -139,7 +139,7 @@ namespace convo {
 
     void blinded_one_to_one::into(convo_info_volatile_blinded_1to1& c) const {
         std::memcpy(c.blinded_session_id, blinded_session_id.data(), 67);
-        c.last_read = last_read;
+        c.last_read = epoch_ms(last_read);
         c.unread = unread;
         c.legacy_blinding = legacy_blinding;
 
@@ -169,7 +169,7 @@ namespace convo {
     }
 
     void base::load(const dict& info_dict) {
-        last_read = int_or_0(info_dict, "r");
+        last_read = from_epoch_ms(int_or_0(info_dict, "r"));
         unread = (bool)int_or_0(info_dict, "u");
     }
 
@@ -344,13 +344,9 @@ void ConvoInfoVolatile::set_base(const convo::base& c, DictFieldProxy& info) {
 
     // If we're making the last_read value *older* for some reason then ignore the prune cutoff
     // (because we might be intentionally resetting the value after a deletion, for instance).
-    if (auto* val = r.integer(); val && c.last_read < *val)
-        r = c.last_read;
-    else {
-        std::chrono::system_clock::time_point last_read{std::chrono::milliseconds{c.last_read}};
-        if (last_read > clock_now() - PRUNE_LOW)
-            info["r"] = c.last_read;
-    }
+    if (auto* val = r.integer();
+        (val && c.last_read < from_epoch_ms(*val)) || c.last_read > clock_now() - PRUNE_LOW)
+        r = epoch_ms(c.last_read);
 
     set_flag(info["u"], c.unread);
 }
@@ -362,7 +358,7 @@ static bool is_stale(const C& c, std::chrono::system_clock::time_point cutoff) {
     if constexpr (std::derived_from<C, convo::pro_base>)
         if (c.pro_revocation_tag.has_value() && c.pro_expiry_at >= cutoff)
             return false;
-    return sys_ms{std::chrono::milliseconds{c.last_read}} < cutoff;
+    return c.last_read < cutoff;
 }
 
 void ConvoInfoVolatile::prune_stale(std::chrono::milliseconds prune) {

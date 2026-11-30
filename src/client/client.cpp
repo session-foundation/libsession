@@ -3423,7 +3423,7 @@ SET last_read = ?2,
 WHERE id = ?1 AND last_read < ?2
 )"_format(UNREAD),
                                         *convo,
-                                        entry.last_read) > 0;
+                                        epoch_ms(entry.last_read)) > 0;
 
             // The flag is an ordinary setting, though: someone marking a conversation unread on
             // another device is telling us to, and there is no ordering to preserve.
@@ -3485,7 +3485,7 @@ void Client::_sync_convo_volatile(const ConversationId& id) {
 
     // Forwards only here too, and for the same reason as the merge: our value can be the stale one,
     // and publishing it would tell every other device to unread what it has read.
-    entry.last_read = std::max(entry.last_read, last_read);
+    entry.last_read = std::max(entry.last_read, from_epoch_ms(last_read));
     entry.unread = marked_unread != 0;
     volatiles.set(entry);
 }

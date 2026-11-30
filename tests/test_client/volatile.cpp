@@ -23,7 +23,7 @@ TEST_CASE("Client: reading a conversation publishes the watermark", "[client][vo
     CHECK(c->conversation(id, await)->unread() == 0);
     auto entry = in_configs(*c, [&](auto& cfg) { return cfg.convo_info_volatile().get_1to1(hex); });
     REQUIRE(entry);
-    CHECK(entry->last_read == newest.time_since_epoch().count());
+    CHECK(entry->last_read == newest);
 }
 
 TEST_CASE("Client: a watermark from another device applies", "[client][volatile]") {
@@ -41,7 +41,7 @@ TEST_CASE("Client: a watermark from another device applies", "[client][volatile]
     // Read up to the first message on another device.
     auto read = volatile_from_another_device(*c.client, [&](config::ConvoInfoVolatile& theirs) {
         auto e = theirs.get_or_construct_1to1(hex);
-        e.last_read = older.time_since_epoch().count();
+        e.last_read = older;
         theirs.set(e);
     });
     merge_volatile(*c.client, read);
@@ -68,7 +68,7 @@ TEST_CASE("Client: a stale watermark cannot unread what we have read", "[client]
     // really can arrive, and applying it would make read messages unread again.
     auto stale = volatile_from_another_device(*c.client, [&](config::ConvoInfoVolatile& theirs) {
         auto e = theirs.get_or_construct_1to1(hex);
-        e.last_read = older.time_since_epoch().count();
+        e.last_read = older;
         theirs.set(e);
     });
     merge_volatile(*c.client, stale);
@@ -79,7 +79,7 @@ TEST_CASE("Client: a stale watermark cannot unread what we have read", "[client]
     TestHelper::sync_convo_volatile(*c.client, id);
     auto entry = in_configs(*c, [&](auto& cfg) { return cfg.convo_info_volatile().get_1to1(hex); });
     REQUIRE(entry);
-    CHECK(entry->last_read == newest.time_since_epoch().count());
+    CHECK(entry->last_read == newest);
 }
 
 TEST_CASE("Client: marking unread syncs, and reading clears it", "[client][volatile]") {
@@ -119,7 +119,7 @@ TEST_CASE("Client: read state for a conversation we do not have is ignored", "[c
     // device deleted.
     auto orphan = volatile_from_another_device(*c.client, [&](config::ConvoInfoVolatile& theirs) {
         auto e = theirs.get_or_construct_1to1(them);
-        e.last_read = clock_now_ms().time_since_epoch().count();
+        e.last_read = clock_now_ms();
         theirs.set(e);
     });
     merge_volatile(*c.client, orphan);
