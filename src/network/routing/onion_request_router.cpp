@@ -1777,63 +1777,61 @@ void OnionRequestRouter::_send_on_path(
         return;
     }
 
-    auto decryption_callback = [weak_self = weak_from_this(),
-                                this,
-                                parser = std::move(parser),
-                                path_id = path.id,
-                                sent_at,
-                                original_request = std::move(request),
-                                cb = std::move(callback)](
-                                       bool success,
-                                       bool timeout,
-                                       int16_t status,
-                                       auto headers,
-                                       auto response) {
-        auto self = weak_self.lock();
-        if (!self)
-            return;
+    auto decryption_callback =
+            [weak_self = weak_from_this(),
+             this,
+             parser = std::move(parser),
+             path_id = path.id,
+             sent_at,
+             original_request = std::move(request),
+             cb = std::move(callback)](
+                    bool success, bool timeout, int16_t status, auto headers, auto response) {
+                auto self = weak_self.lock();
+                if (!self)
+                    return;
 
-        // Any answer is a round trip, an error status included; a failure to send is neither. A
-        // file transfer's would time the file as much as the path, so it is left out.
-        auto category = to_path_category(original_request.category);
-        if (auto* p = category == PathCategory::file ? nullptr : _path_by_id(path_id, category)) {
-            if (timeout)
-                p->record_round_trip(std::nullopt);
-            else if (success)
-                p->record_round_trip(std::chrono::steady_clock::now() - sent_at);
-        }
+                // Any answer is a round trip, error statuses included; a failed send is not.
+                // A file transfer's would time the file as much as the path, so it is left out.
+                auto category = to_path_category(original_request.category);
+                if (auto* p = category == PathCategory::file ? nullptr
+                                                             : _path_by_id(path_id, category)) {
+                    if (timeout)
+                        p->record_round_trip(std::nullopt);
+                    else if (success)
+                        p->record_round_trip(std::chrono::steady_clock::now() - sent_at);
+                }
 
-        try {
-            if (!success)
-                throw std::runtime_error{response.value_or("Unknown request failure")};
-            if (timeout)
-                throw std::runtime_error{response.value_or("Timed out")};
-            if (!response)
-                throw std::runtime_error{"Unexpected empty response"};
+                try {
+                    if (!success)
+                        throw std::runtime_error{response.value_or("Unknown request failure")};
+                    if (timeout)
+                        throw std::runtime_error{response.value_or("Timed out")};
+                    if (!response)
+                        throw std::runtime_error{"Unexpected empty response"};
 
-            onionreq::DecryptedResponse decrypted = parser->decrypted_response(*response);
-            _handle_transport_response(
-                    path_id,
-                    std::move(original_request),
-                    true,
-                    false,
-                    decrypted.status_code,
-                    std::move(decrypted.headers),
-                    std::move(decrypted.body),
-                    std::move(cb));
-        } catch (const std::exception& e) {
-            _handle_transport_response(
-                    path_id,
-                    std::move(original_request),
-                    false,
-                    timeout,
-                    response::undecrypted_status(status),
-                    std::move(headers),
-                    "Failed to handle onion response (status {}) due to error: {}"_format(
-                            status, e.what()),
-                    std::move(cb));
-        }
-    };
+                    onionreq::DecryptedResponse decrypted = parser->decrypted_response(*response);
+                    _handle_transport_response(
+                            path_id,
+                            std::move(original_request),
+                            true,
+                            false,
+                            decrypted.status_code,
+                            std::move(decrypted.headers),
+                            std::move(decrypted.body),
+                            std::move(cb));
+                } catch (const std::exception& e) {
+                    _handle_transport_response(
+                            path_id,
+                            std::move(original_request),
+                            false,
+                            timeout,
+                            response::undecrypted_status(status),
+                            std::move(headers),
+                            "Failed to handle onion response (status {}) due to error: {}"_format(
+                                    status, e.what()),
+                            std::move(cb));
+                }
+            };
 
     transport->send_request(std::move(onion_request), std::move(decryption_callback));
 }
