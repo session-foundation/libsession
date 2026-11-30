@@ -218,9 +218,9 @@ class Info : public ConfigBase {
     /// not already set.
     ///
     /// Inputs:
-    /// - `session_id` -- hex string of the session id
-    /// - `timestamp` -- standard unix timestamp when the group was created
-    void set_created(int64_t timestamp);
+    /// - `timestamp` -- when the group was created.  Pass the epoch (or earlier) to clear it.  (To
+    ///   convert a raw s/ms/µs integer value, use session::to_sys_seconds).
+    void set_created(std::chrono::sys_seconds timestamp);
 
     /// API: groups/Info::get_created
     ///
@@ -229,65 +229,57 @@ class Info : public ConfigBase {
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `std::optional<int64_t>` -- the unix timestamp when the group was created, or nullopt if
+    /// - `std::optional<std::chrono::sys_seconds>` -- when the group was created, or nullopt if
     ///   the creation timestamp is not set.
-    std::optional<int64_t> get_created() const;
+    std::optional<std::chrono::sys_seconds> get_created() const;
 
     /// API: groups/Info::set_delete_before
     ///
-    /// Sets a "delete before" unix timestamp: this instructs clients to delete all messages from
-    /// the group history with a timestamp earlier than this value.  Returns nullopt if no
-    /// delete-before timestamp is set.
-    ///
-    /// The given value is checked for sanity (e.g. if you pass milliseconds it will be
-    /// interpreted as such)
+    /// Sets a "delete before" timestamp: this instructs clients to delete all messages from the
+    /// group history with a timestamp earlier than this value.
     ///
     /// Inputs:
-    /// - `timestamp` -- the new unix timestamp before which clients should delete messages.  Pass 0
-    ///   (or negative) to disable the delete-before timestamp.
-    void set_delete_before(int64_t timestamp);
+    /// - `timestamp` -- the new time before which clients should delete messages.  Pass the epoch
+    ///   (or earlier) to disable the delete-before timestamp.  (To convert a raw s/ms/µs integer
+    ///   value, use session::to_sys_seconds).
+    void set_delete_before(std::chrono::sys_seconds timestamp);
 
     /// API: groups/Info::get_delete_before
     ///
-    /// Returns the delete-before unix timestamp (seconds) for the group; clients should delete all
-    /// messages from the group with timestamps earlier than this value, if set.
-    ///
-    /// Returns std::nullopt if no delete-before timestamp is set.
+    /// Returns the delete-before timestamp for the group; clients should delete all messages from
+    /// the group with timestamps earlier than this value, if set.
     ///
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `int64_t` -- the unix timestamp for which all older messages shall be delete
-    std::optional<int64_t> get_delete_before() const;
+    /// - `std::optional<std::chrono::sys_seconds>` -- the time before which all messages shall be
+    ///   deleted, or nullopt if no delete-before timestamp is set.
+    std::optional<std::chrono::sys_seconds> get_delete_before() const;
 
     /// API: groups/Info::set_delete_attach_before
     ///
-    /// Sets a "delete attachments before" unix timestamp: this instructs clients to drop the
+    /// Sets a "delete attachments before" timestamp: this instructs clients to drop the
     /// attachments (though not necessarily the messages themselves; see `get_delete_before` for
-    /// that) from any messages older than the given timestamp.  Returns nullopt if no
-    /// delete-attachments-before timestamp is set.
-    ///
-    /// The given value is checked for sanity (e.g. if you pass milliseconds it will be
-    /// interpreted as such)
+    /// that) from any messages older than the given timestamp.
     ///
     /// Inputs:
-    /// - `timestamp` -- the new unix timestamp before which clients should delete attachments. Pass
-    /// 0
-    ///   (or negative) to disable the delete-attachment-before timestamp.
-    void set_delete_attach_before(int64_t timestamp);
+    /// - `timestamp` -- the new time before which clients should delete attachments.  Pass the
+    ///   epoch (or earlier) to disable the delete-attachment-before timestamp.  (To convert a raw
+    ///   s/ms/µs integer value, use session::to_sys_seconds).
+    void set_delete_attach_before(std::chrono::sys_seconds timestamp);
 
     /// API: groups/Info::get_delete_attach_before
     ///
-    /// Returns the delete-attachments-before unix timestamp (seconds) for the group; clients should
-    /// delete all messages from the group with timestamps earlier than this value, if set.
-    ///
-    /// Returns std::nullopt if no delete-attachments-before timestamp is set.
+    /// Returns the delete-attachments-before timestamp for the group; clients should drop the
+    /// attachments from all messages from the group with timestamps earlier than this value, if
+    /// set.
     ///
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `int64_t` -- the unix timestamp for which all older message attachments shall be deleted
-    std::optional<int64_t> get_delete_attach_before() const;
+    /// - `std::optional<std::chrono::sys_seconds>` -- the time before which all message
+    ///   attachments shall be deleted, or nullopt if no delete-attachments-before timestamp is set.
+    std::optional<std::chrono::sys_seconds> get_delete_attach_before() const;
 
     /// API: groups/Info::destroy_group
     ///

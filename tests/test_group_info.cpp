@@ -1,6 +1,7 @@
 #include <oxenc/endian.h>
 #include <oxenc/hex.h>
 #include <session/config/contacts.h>
+#include <session/config/groups/info.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -9,6 +10,7 @@
 #include <session/util.hpp>
 #include <string_view>
 
+#include "config_utils.hpp"
 #include "utils.hpp"
 
 using namespace std::literals;
@@ -76,10 +78,10 @@ TEST_CASE("Group Info settings", "[config][groups][info]") {
             "http://example.com/12345",
             "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"_hex_b);
     ginfo2.set_expiry_timer(1h);
-    constexpr int64_t create_time{1682529839};
+    constexpr std::chrono::sys_seconds create_time{1682529839s};
     ginfo2.set_created(create_time);
-    ginfo2.set_delete_before((create_time + 50 * 86400) * 1'000'000);     // as microseconds
-    ginfo2.set_delete_attach_before((create_time + 70 * 86400) * 1'000);  // as milliseconds
+    ginfo2.set_delete_before(create_time + 50 * 24h);
+    ginfo2.set_delete_attach_before(create_time + 70 * 24h);
     ginfo2.destroy_group();
 
     auto [s2, p2, o2] = ginfo2.push();
@@ -114,8 +116,8 @@ TEST_CASE("Group Info settings", "[config][groups][info]") {
             "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"_hex_b));
     CHECK(ginfo1.get_expiry_timer() == 1h);
     CHECK(ginfo1.get_created() == create_time);
-    CHECK(ginfo1.get_delete_before() == create_time + 50 * 86400);
-    CHECK(ginfo1.get_delete_attach_before() == create_time + 70 * 86400);
+    CHECK(ginfo1.get_delete_before() == create_time + 50 * 24h);
+    CHECK(ginfo1.get_delete_attach_before() == create_time + 70 * 24h);
     CHECK(ginfo1.is_destroyed());
 
     ginfo1.confirm_pushed(s3, {"fakehash3"});
@@ -130,8 +132,8 @@ TEST_CASE("Group Info settings", "[config][groups][info]") {
             "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"_hex_b));
     CHECK(ginfo2.get_expiry_timer() == 1h);
     CHECK(ginfo2.get_created() == create_time);
-    CHECK(ginfo2.get_delete_before() == create_time + 50 * 86400);
-    CHECK(ginfo2.get_delete_attach_before() == create_time + 70 * 86400);
+    CHECK(ginfo2.get_delete_before() == create_time + 50 * 24h);
+    CHECK(ginfo2.get_delete_attach_before() == create_time + 70 * 24h);
     CHECK(ginfo2.is_destroyed());
 
     CHECK_THROWS(
@@ -239,7 +241,7 @@ TEST_CASE("Verify-only Group Info", "[config][groups][verify-only]") {
 
     // Now let's get more complicated: we will have *two* valid signers who submit competing updates
     ginfo_rw2.set_name("Super Group 2");
-    ginfo_rw2.set_created(12345);
+    ginfo_rw2.set_created(std::chrono::sys_seconds{12345s});
     ginfo_rw.set_name("Super Group 3");
     ginfo_rw.set_expiry_timer(365 * 24h);
 
@@ -293,7 +295,7 @@ TEST_CASE("Verify-only Group Info", "[config][groups][verify-only]") {
         CHECK(*n == "Super Group 2");
         auto c = g.get_created();
         REQUIRE(c);
-        CHECK(*c == 12345);
+        CHECK(*c == std::chrono::sys_seconds{12345s});
         auto et = g.get_expiry_timer();
         REQUIRE(et);
         CHECK(*et == 365 * 24h);
@@ -362,4 +364,49 @@ TEST_CASE("Verify-only Group Info", "[config][groups][verify-only]") {
     CHECK(pic.url == "http://example.com/12345");
     CHECK(std::ranges::equal(
             pic.key, "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd"_hex_b));
+}
+
+TEST_CASE("Group Info timestamps stored in ms or µs", "[config][groups][info][timestamps]") {
+    const auto seed = "0123456789abcdef0123456789abcdeffedcba9876543210fedcba9876543210"_hex_b;
+    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
+    constexpr std::chrono::sys_seconds t{1'700'000'000s};
+
+    groups::Info ginfo{ed_pk, ed_sk, std::nullopt};
+    ginfo.add_key("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_hex_b);
+    ginfo.set_name("Planet Express");
+
+    // The right times in the wrong units, as some old clients wrote them:
+    ginfo.data["c"] = epoch_seconds(t) * 1'000;
+    ginfo.data["d"] = epoch_seconds(t + 1s) * 1'000'000;
+    ginfo.data["D"] = epoch_seconds(t + 2s) * 1'000;
+
+    auto [seqno, to_push, obs] = ginfo.push();
+    ginfo.confirm_pushed(seqno, {"fakehash1"});
+    auto dump = ginfo.dump();
+
+    groups::Info loaded{ed_pk, ed_sk, dump};
+    check_loaded_clean(loaded, dump);
+    CHECK(loaded.get_created() == t);
+    CHECK(loaded.get_delete_before() == t + 1s);
+    CHECK(loaded.get_delete_attach_before() == t + 2s);
+
+    // The C API still takes raw integers, and so still has to work out their unit:
+    config_object* conf;
+    REQUIRE(groups_info_init(
+                    &conf,
+                    to_unsigned(ed_pk.data()),
+                    to_unsigned(ed_sk.data()),
+                    nullptr,
+                    0,
+                    nullptr) == 0);
+    CHECK(groups_info_get_created(conf) == 0);
+    groups_info_set_created(conf, epoch_seconds(t) * 1'000);
+    groups_info_set_delete_before(conf, epoch_seconds(t + 1s) * 1'000'000);
+    groups_info_set_attach_delete_before(conf, epoch_seconds(t + 2s));
+    CHECK(groups_info_get_created(conf) == epoch_seconds(t));
+    CHECK(groups_info_get_delete_before(conf) == epoch_seconds(t + 1s));
+    CHECK(groups_info_get_attach_delete_before(conf) == epoch_seconds(t + 2s));
+    groups_info_set_delete_before(conf, -1);
+    CHECK(groups_info_get_delete_before(conf) == 0);
+    config_free(conf);
 }
