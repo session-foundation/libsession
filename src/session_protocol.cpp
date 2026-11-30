@@ -77,12 +77,10 @@ static std::optional<session::b32> maybe_uc32_from_ptr(const void* ptr, size_t l
 }
 
 static session_protocol_envelope envelope_from_cpp(
-        std::optional<session::sys_ms> sent_timestamp, const std::optional<session::b64>& pro_sig) {
+        session::sys_ms sent_timestamp, const std::optional<session::b64>& pro_sig) {
     session_protocol_envelope result = {};
-    if (sent_timestamp) {
-        result.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP;
-        result.timestamp_ms = static_cast<uint64_t>(session::epoch_ms(*sent_timestamp));
-    }
+    result.flags = SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP;
+    result.timestamp_ms = static_cast<uint64_t>(session::epoch_ms(sent_timestamp));
     if (pro_sig) {
         result.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG;
         std::memcpy(result.pro_sig.data, pro_sig->data(), sizeof(result.pro_sig.data));
