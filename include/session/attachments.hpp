@@ -2,8 +2,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <span>
+#include <variant>
 #include <vector>
 
 #include "session/sodium_array.hpp"
@@ -447,14 +449,81 @@ class PushEncryptor {
     void finalize();
 };
 
+/// API: crypto/attachment::SeekableDecryptor
+///
+/// Random-access reader over an encrypted attachment file on disk: provides `read()`, `seek()`, and
+/// `tell()` in plaintext offsets, decrypting only the 32kiB chunks that are actually needed rather
+/// than the whole file.  This is intended for consumers that want a file-like source, such as an
+/// image decoder that needs only part of the file, or reads it incrementally.
+///
+/// The stream cipher cannot start at an arbitrary chunk: each chunk's decryption state depends on
+/// every chunk before it.  The reader therefore keeps a copy of the (52-byte) state at each chunk
+/// boundary that it has reached so far: sequential reads and seeks backwards cost at most one chunk
+/// decryption, while a seek forward past anything read so far decrypts every chunk in between.
+///
+/// Construction decrypts the leading padding chunk(s) (typically just one) to find where the data
+/// begins and so determine the exact plaintext size.
+///
+/// Truncation is detected only upon reaching the end: data read before that is authenticated, but a
+/// file cut off at a chunk boundary is not known to be cut off until a read reaches the last
+/// available chunk and finds that it is not marked as the final one, at which point that `read()`
+/// throws.  A caller who needs to know that it had the complete file must read through to the end.
+///
+/// Reads and seeks throw std::runtime_error if decryption fails; the object is left in a consistent
+/// state (retrying the same read will simply fail again).
+class SeekableDecryptor {
+    std::ifstream in;
+    uint64_t enc_size;
+    uint64_t chunks;
+    // Checkpoint `i` is the secretstream state (crypto_secretstream_xchacha20poly1305_state) before
+    // decrypting chunk `i`; it is filled in as far as we have decrypted so far.
+    cleared_vector<std::array<std::byte, 52>> checkpoints;
+    std::vector<std::byte> buf;
+    uint64_t buf_chunk;
+    // Offset of plaintext position 0 within the decrypted stream (i.e. the padding length):
+    uint64_t data_start;
+    uint64_t size_;
+    uint64_t pos = 0;
+
+    // Decrypts stream chunk `i` into `buf`, advancing through (and checkpointing) any chunks in
+    // between if `i` is beyond what we have decrypted so far.
+    void load_chunk(uint64_t i);
+
+    // Decrypts chunk `i` (which must already have a checkpoint) into `buf`.
+    void decrypt_chunk(uint64_t i);
+
+  public:
+    /// Opens the encrypted file at `file` for decryption with the given key.
+    ///
+    /// Throws std::runtime_error if the file is not a validly sized encrypted attachment, if the
+    /// key is wrong (or the initial data is corrupted), or if the file cannot be opened or read.
+    SeekableDecryptor(
+            const std::filesystem::path& file, std::span<const std::byte, ENCRYPT_KEY_SIZE> key);
+
+    /// The exact size of the decrypted data.
+    uint64_t size() const { return size_; }
+
+    /// The current plaintext read position.
+    uint64_t tell() const { return pos; }
+
+    /// Sets the plaintext read position.  Seeking to or beyond `size()` is permitted, and results
+    /// in subsequent reads returning 0 bytes.  No decryption happens until the next `read()`.
+    void seek(uint64_t position) { pos = position; }
+
+    /// Reads decrypted data from the current position into `out` and advances the position.
+    /// Returns the number of bytes read, which is less than `out.size()` only when the end of the
+    /// data is reached.
+    size_t read(std::span<std::byte> out);
+};
+
 /// API: crypto/attachment::Encryptor
 ///
-/// Streaming two-phase encryptor for attachments.  Encryption is deterministic: the same seed and
-/// data always produce the same key, nonce, and ciphertext, which allows the file server to
-/// deduplicate identical uploads.
+/// Streaming two-phase encryptor for attachments.  With the seed-based constructor encryption is
+/// deterministic: the same seed and data always produce the same key, nonce, and ciphertext, which
+/// allows the file server to deduplicate identical uploads.
 ///
-/// **Phase 1 (key derivation):** Construct the object and call `update()` with the plaintext data
-/// (in any number of pieces).  This hashes the data to derive the encryption key and nonce.
+/// **Phase 1 (key derivation):** Construct the object and call `update_key()` with the plaintext
+/// data (in any number of pieces).  This hashes the data to derive the encryption key and nonce.
 /// Normally this is the file contents itself (so that the same file always produces the same
 /// encryption key); however, feeding different data (e.g. random bytes) is permitted for
 /// non-deterministic encryption where deduplication is not desired.  No encrypted output is
@@ -469,6 +538,12 @@ class PushEncryptor {
 /// phase 1, seeks back, and returns an Encryptor ready for `next()` calls with the file as the
 /// data source.
 class Encryptor {
+  public:
+    /// How phase 2 reads data that is not in memory: it is called with a buffer to fill and must
+    /// fill it completely; returning fewer bytes than requested signals the end of the data.
+    using read_callback = std::function<size_t(std::span<std::byte> buffer)>;
+
+  private:
     alignas(64) std::byte hash_st_data[384];  // crypto_generichash_blake2b_state
     cleared_array<std::byte, ENCRYPT_HEADER + ENCRYPT_KEY_SIZE> nonce_key;
     std::byte ss_st_data[52];  // crypto_secretstream_xchacha20poly1305_state
@@ -481,7 +556,8 @@ class Encryptor {
     bool key_given = false;
 
     // Phase 2 state
-    std::function<size_t(std::span<std::byte> buffer)> source;
+    // Where phase 2 reads from: a caller's read callback, or what is left of in-memory data.
+    std::variant<read_callback, std::span<const std::byte>> source;
     size_t encrypt_size = 0;
     size_t encrypted_so_far = 0;
     size_t padding = 0;
@@ -497,7 +573,20 @@ class Encryptor {
     // Produces the next chunk of encrypted output into out_buf.  Returns false when done.
     bool produce_next();
 
+    // Fills `buf` from `source`, returning how much it wrote.
+    size_t pull(std::span<std::byte> buf);
+
+    // Everything start_encryption() does apart from storing where the data comes from.
+    cleared_b32 begin_encryption(bool allow_large, std::optional<size_t> encrypt_size);
+
   public:
+    // Not copyable: a copy would share a file source's read position with the original, and
+    // duplicate the key material.
+    Encryptor(const Encryptor&) = delete;
+    Encryptor& operator=(const Encryptor&) = delete;
+    Encryptor(Encryptor&&) = default;
+    Encryptor& operator=(Encryptor&&) = default;
+
     /// Returns the data size: during phase 1 this is the number of bytes fed to update_key();
     /// after start_encryption() this is the target plaintext size for phase 2 (either the
     /// phase 1 total, or the override if one was given to start_encryption()).
@@ -542,17 +631,23 @@ class Encryptor {
     /// `allow_large` permits data larger than MAX_REGULAR_SIZE.
     ///
     /// `encrypt_size` overrides the expected plaintext size for phase 2.  If omitted, the size
-    /// from phase 1 (sum of update() calls) is used.
+    /// from phase 1 (sum of update_key() calls) is used.
     ///
-    /// `source` is a pull-based data source for phase 2: it is called with a buffer to fill and
-    /// must fill it completely; returning fewer bytes than requested signals the end of data.
-    /// Phase 2 is then driven by next() calls which pull from this source.
+    /// `source` supplies the plaintext for phase 2, which is then driven by next() calls that pull
+    /// from it.
     ///
-    /// Returns the decryption key (in a cleared buffer).
+    /// Returns the decryption key (in a cleared buffer).  If this throws, the encryptor is
+    /// unchanged, so one still in phase 1 can be started again.
     cleared_b32 start_encryption(
-            std::function<size_t(std::span<std::byte> buffer)> source,
+            read_callback source,
             bool allow_large = false,
             std::optional<size_t> encrypt_size = std::nullopt);
+
+    /// Transition from phase 1 to phase 2, encrypting `data` from memory.  `data` is not copied:
+    /// it must stay valid until next() has returned the last chunk.  Its size is the plaintext
+    /// size, whatever phase 1 was fed.  If this throws, the encryptor is unchanged, so one still in
+    /// phase 1 can be started again.
+    cleared_b32 start_encryption(std::span<const std::byte> data, bool allow_large = false);
 
     /// Pull the next chunk of encrypted output.  Returns a non-owning span that is valid until
     /// the next call to next().  Returns an empty span when all data has been encrypted.
@@ -572,7 +667,7 @@ class Encryptor {
             bool allow_large = false,
             std::function<void(int64_t bytes_read, int64_t total_size)> progress = nullptr);
 
-    /// Factory: constructs an Encryptor, runs load_from_file, and returns the ready Encryptor
+    /// Factory: constructs an Encryptor, runs load_key_from_file, and returns the ready Encryptor
     /// along with the decryption key.
     static std::pair<Encryptor, cleared_b32> from_file(
             std::span<const std::byte> seed,

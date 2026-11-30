@@ -67,6 +67,9 @@ struct MessagePreview {
 
     /// True if there is at least one attachment and every one of them is an image, so a row can say
     /// "3 images" where it would otherwise say "3 files".  False when there are none at all.
+    ///
+    /// "Image" means a content type Session displays as one (image::displayable_image_types), the
+    /// same rule as Message::gallery_viewable: an SVG or TIFF counts as a file.
     bool all_images = false;
 };
 
@@ -227,13 +230,14 @@ class Conversation {
     /// **This can bring a message back.** A message deleted only here is still in our swarm, and
     /// that row's swarm hash is the only thing that recognises it if it is delivered again — which
     /// a storage server makes likely rather than hypothetical, since it stops honouring a
-    /// `last_hash` once that has expired and answers the next poll with the whole retention window.
+    /// `last_hash` once that has expired and answers the next retrieve with the whole retention
+    /// window.
     /// Removing the row removes the memory of it, and the message returns looking new.
     ///
     /// The alternative — deleting our swarm copy too, so there is nothing to come back — is worse
-    /// and is deliberately not done: that copy is what our *other devices* poll, so destroying it
-    /// would turn "delete for me" into "delete on every device I own", including devices that have
-    /// never seen the message and then never would.
+    /// and is deliberately not done: that copy is what our *other devices* receive, so destroying
+    /// it would turn "delete for me" into "delete on every device I own", including devices that
+    /// have never seen the message and then never would.
     ///
     /// Messages we sent and deleted everywhere are not exposed to this: their swarm copy is already
     /// gone, so there is nothing left to return.
@@ -343,9 +347,9 @@ class Conversation {
     ///
     /// Progress fires as often as the transfer reports, which on a fast upload is often; coalescing
     /// is the caller's to do, since dropping intermediate values loses nothing.  Like the
-    /// `callbacks` handlers it runs on Core's event loop, so it must not block or throw — and note
-    /// it can fire before this function returns, so it must not depend on anything the caller sets
-    /// up afterwards.
+    /// `callbacks` handlers it is delivered through the Client's dispatcher, or run on Core's event
+    /// loop when there is none, so it must not block or throw — and note it can fire before this
+    /// function returns, so it must not depend on anything the caller sets up afterwards.
     ///
     /// The files are read at this point, not when they were attached, so they must still exist.
     /// Nothing about them is stored: what persists is the message, whose content names the uploaded
