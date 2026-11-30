@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -197,12 +198,13 @@ b64 blind25_sign(
 /// Computes a verifiable version-blinded signature that validates with the version-blinded pubkey
 /// that would be returned from blind_version_key_pair.
 ///
-/// Takes the Ed25519 secret key (64 bytes, or 32-byte seed), unix timestamp, method, path, and
-/// optional body.
+/// Takes the Ed25519 secret key (64 bytes, or 32-byte seed), the request's timestamp, method, path,
+/// and optional body.  The timestamp is signed as its decimal count of seconds since the epoch,
+/// which is what the request must carry alongside the signature.
 /// Returns the version-blinded signature.
 b64 blind_version_sign_request(
         const ed25519::PrivKeySpan& ed25519_sk,
-        uint64_t timestamp,
+        std::chrono::sys_seconds timestamp,
         std::string_view method,
         std::string_view path,
         std::optional<std::span<const std::byte>> body);
@@ -210,10 +212,13 @@ b64 blind_version_sign_request(
 /// Computes a verifiable version-blinded signature that validates with the version-blinded pubkey
 /// that would be returned from blind_version_key_pair.
 ///
-/// Takes the Ed25519 secret key (64 bytes, or 32-byte seed), current platform and unix timestamp.
+/// Takes the Ed25519 secret key (64 bytes, or 32-byte seed), current platform and the request's
+/// timestamp (signed as by `blind_version_sign_request`).
 /// Returns the version-blinded signature.
 b64 blind_version_sign(
-        const ed25519::PrivKeySpan& ed25519_sk, Platform platform, uint64_t timestamp);
+        const ed25519::PrivKeySpan& ed25519_sk,
+        Platform platform,
+        std::chrono::sys_seconds timestamp);
 
 /// Takes in a standard session_id and returns a flag indicating whether it matches the given
 /// blinded_id for a given server_pk.

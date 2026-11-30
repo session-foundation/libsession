@@ -425,14 +425,14 @@ Request get_client_version(
     // Generate the auth signature
     auto sk = ed25519::PrivKeySpan::from(to_span(seckey.view()));
     auto blinded_keys = blind_version_key_pair(sk);
-    auto timestamp = epoch_seconds(clock_now_s());
+    auto timestamp = clock_now_s();
     auto signature = blind_version_sign(sk, platform, timestamp);
     auto pubkey = compute_x25519_pubkey(ed25519_pubkey::from_hex(DEFAULT_CONFIG.pubkey_hex));
     auto blinded_pk_hex = "07{:x}"_format(blinded_keys.first);
 
     auto headers = std::vector<std::pair<std::string, std::string>>{};
     headers.emplace_back(HEADER_PUBKEY, blinded_pk_hex);
-    headers.emplace_back(HEADER_TIMESTAMP, "{}"_format(timestamp));
+    headers.emplace_back(HEADER_TIMESTAMP, "{}"_format(epoch_seconds(timestamp)));
     headers.emplace_back(HEADER_SIGNATURE, oxenc::to_base64(signature));
 
     return Request{
