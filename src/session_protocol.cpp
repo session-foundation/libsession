@@ -76,14 +76,19 @@ static std::optional<session::b32> maybe_uc32_from_ptr(const void* ptr, size_t l
     return out;
 }
 
-static session_protocol_envelope envelope_from_cpp(const session::Envelope& cpp) {
+static session_protocol_envelope envelope_from_cpp(
+        std::optional<session::sys_ms> sent_timestamp, const std::optional<session::b64>& pro_sig) {
     session_protocol_envelope result = {};
-    result.flags = cpp.flags;
-    result.timestamp_ms = static_cast<uint64_t>(cpp.timestamp.count());
-    std::memcpy(result.source.data, cpp.source.data(), sizeof(result.source.data));
-    result.server_timestamp = cpp.server_timestamp;
-    result.source_device = cpp.source_device;
-    std::memcpy(result.pro_sig.data, cpp.pro_sig.data(), sizeof(result.pro_sig.data));
+    if (sent_timestamp) {
+        result.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP;
+        result.timestamp_ms = static_cast<uint64_t>(session::epoch_ms(*sent_timestamp));
+    }
+    if (pro_sig) {
+        result.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG;
+        std::memcpy(result.pro_sig.data, pro_sig->data(), sizeof(result.pro_sig.data));
+    }
+    // source, source_device and server_timestamp stay zero with their flags unset: no client ever
+    // read them, and they remain in the C struct only until its unused fields are removed.
     return result;
 }
 
@@ -374,65 +379,16 @@ std::vector<std::byte> encode_for_group(
             /*padding*/ 256);
 }
 
-// Parses the optional envelope metadata fields that are encoded identically for every message type
-// (source device and server timestamp) into an Envelope.
-static void parse_common_envelope_fields(Envelope& env, const SessionProtos::Envelope& pb) {
-    if (pb.has_sourcedevice()) {
-        env.source_device = pb.sourcedevice();
-        env.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE_DEVICE;
-    }
-    if (pb.has_servertimestamp()) {
-        env.server_timestamp = pb.servertimestamp();
-        env.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SERVER_TIMESTAMP;
-    }
-}
-
-// Shared helper 1: parses envelope metadata fields (timestamp, source, etc.) from an
-// already-parsed Envelope protobuf.
-static void parse_envelope_fields(
-        DecodedEnvelope& result, const SessionProtos::Envelope& envelope) {
-
-    // TODO: We do not parse the envelope type anymore, we infer the type from the namespace.
-    // Deciding whether or not we decrypt the envelope vs the content depends on the function
-    // called (dm vs group) so we don't care about the type anymore.  When the type is removed
-    // from the schema, we can remove this TODO.
-
-    // Parse timestamp
-    if (envelope.has_timestamp()) {
-        result.envelope.timestamp = std::chrono::milliseconds(envelope.timestamp());
-        result.envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP;
-    }
-
-    // Parse source (optional)
-    if (envelope.has_source()) {
-        // Libsession is now responsible for creating the envelope. The only data that we send in
-        // the source is a Session public key (see: encode_for_destination)
-
-        // TODO: For backwards compatibility, iOS and Android does not set the source sender's
-        // public key for 1o1s but marks the field as present. So we accept either a 0 sized string
-        // or a 32 byte public key.
-        //
-        //  iOS
-        //    https://github.com/session-foundation/session-ios/blob/7dc430ed548ce844f10f9a28c69fb8ccac13d8c3/SessionMessagingKit/Sending%20%26%20Receiving/MessageSender.swift#L472
-        //    https://github.com/session-foundation/session-ios/blob/7dc430ed548ce844f10f9a28c69fb8ccac13d8c3/SessionMessagingKit/Utilities/MessageWrapper.swift#L56
-        //
-        //  Android
-        //    https://github.com/session-foundation/session-android/blob/403c5f6b0e402279f25d55c0d492bdcf006608e5/app/src/main/java/org/session/libsession/messaging/sending_receiving/MessageSender.kt#L147
-        //    https://github.com/session-foundation/session-android/blob/403c5f6b0e402279f25d55c0d492bdcf006608e5/app/src/main/java/org/session/libsession/messaging/utilities/MessageWrapper.kt#L40
-        //
-        // This can be removed after a while once we want to stop supporting old clients.
-        const std::string& source = envelope.source();
-        if (source.size() != 0 && source.size() != (result.envelope.source.max_size() * 2) /*hex*/)
-            throw std::runtime_error(fmt::format(
-                    "Parse envelope failed, source had unexpected size ({} bytes)", source.size()));
-
-        if (source.size()) {
-            oxenc::from_hex(source.begin(), source.end(), result.envelope.source.data());
-            result.envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE;
-        }
-    }
-
-    parse_common_envelope_fields(result.envelope, envelope);
+// The time a one-to-one or group envelope says its message was sent: of the envelope's own fields,
+// only this and the Pro signature (which each decoder handles itself) are used.
+//
+// TODO: We do not parse the envelope type anymore, we infer the type from the namespace.
+// Deciding whether or not we decrypt the envelope vs the content depends on the function
+// called (dm vs group) so we don't care about the type anymore.  When the type is removed
+// from the schema, we can remove this TODO.
+static sys_ms envelope_timestamp(const SessionProtos::Envelope& pb) {
+    // Required, so a successful ParseFromArray guarantees it is there.
+    return from_epoch_ms(static_cast<int64_t>(pb.timestamp()));
 }
 
 // Parses the proof and feature flags embedded in a protobuf ProMessage into a DecodedPro. A proof
@@ -510,12 +466,10 @@ static void parse_content_and_pro(
     //
     // This should be deprecated in about 1-2yrs from this message. 2025-08-18 doyle
     if (envelope.has_prosig()) {
-        // Copy (maybe dummy) pro signature into our result struct
+        // Checked even when it is only a placeholder.
         const std::string& pro_sig = envelope.prosig();
-        if (pro_sig.size() != 64)
+        if (pro_sig.size() != std::tuple_size_v<b64>)
             throw std::runtime_error("Parse envelope failed, pro signature has wrong size");
-        static_assert(sizeof(result.envelope.pro_sig) == 64);
-        std::memcpy(result.envelope.pro_sig.data(), pro_sig.data(), pro_sig.size());
 
         if (content.has_promessage()) {
             if (!content.sigtimestamp())
@@ -524,8 +478,8 @@ static void parse_content_and_pro(
                         "unverifiable (content was {}b)",
                         result.content_plaintext.size())};
 
-            // Mark the envelope as having a pro signature that the caller can use.
-            result.envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG;
+            // Only here is it a signature the caller can use; without Pro data it is a placeholder.
+            std::memcpy(result.pro_sig.emplace().data(), pro_sig.data(), pro_sig.size());
             DecodedPro& pro = result.pro.emplace(parse_pro_message(content.promessage()));
 
             // A proof we couldn't read is already flagged ProStatus::Invalid, with no proof to
@@ -570,7 +524,7 @@ DecodedEnvelope decode_dm_envelope(
     if (!envelope.ParseFromArray(ws_msg.request().body().data(), ws_msg.request().body().size()))
         throw std::runtime_error{"Parse envelope from plaintext failed"};
 
-    parse_envelope_fields(result, envelope);
+    result.sent_timestamp = envelope_timestamp(envelope);
 
     if (!envelope.has_content())
         throw std::runtime_error{"Parse decrypted message failed, missing content"};
@@ -617,7 +571,7 @@ DecodedEnvelope decode_group_envelope(
     if (!envelope.ParseFromArray(decrypt.plaintext.data(), decrypt.plaintext.size()))
         throw std::runtime_error{"Parse envelope from decrypted group data failed"};
 
-    parse_envelope_fields(result, envelope);
+    result.sent_timestamp = envelope_timestamp(envelope);
 
     if (!envelope.has_content())
         throw std::runtime_error{"Parse decrypted message failed, missing content"};
@@ -629,7 +583,17 @@ DecodedEnvelope decode_group_envelope(
     return result;
 }
 
-DecodedCommunityMessage decode_for_community(
+namespace {
+    // What decode_for_community finds, plus what the C API still reports and the C++ result does
+    // not: whether the blob was an Envelope, and whether the signature came from that envelope.
+    struct DecodedCommunityBlob {
+        DecodedCommunityMessage message;
+        bool was_envelope = false;
+        bool pro_sig_in_envelope = false;
+    };
+}  // namespace
+
+static DecodedCommunityBlob decode_community_blob(
         std::span<const std::byte> content_or_envelope_payload,
         std::chrono::sys_seconds unix_ts,
         std::span<const std::byte, 32> pro_backend_pubkey) {
@@ -646,7 +610,8 @@ DecodedCommunityMessage decode_for_community(
     // similar but different to the normal path that it's less friction to write some custom
     // code to handle those bits than try and re-purpose the general purpose decrypt envelope
     // function.
-    DecodedCommunityMessage result = {};
+    DecodedCommunityBlob blob;
+    DecodedCommunityMessage& result = blob.message;
 
     // Attempt to parse the blob as an envelope
     std::optional<std::span<const std::byte>> pro_sig;
@@ -656,29 +621,12 @@ DecodedCommunityMessage decode_for_community(
                 content_or_envelope_payload.data(), content_or_envelope_payload.size());
 
         if (envelope_parsed) {
-            // Create the envelope
-            Envelope& envelope = result.envelope.emplace();
+            blob.was_envelope = true;
             result.content_plaintext = to_vector(pb_envelope.content());
-
-            // Extract the envelope into our type
-            // Parse source (optional)
-            if (pb_envelope.has_source()) {
-                // Libsession is now responsible for creating the envelope. The only data that we
-                // send in the source is a Session public key (see: encode_for_destination)
-                const std::string& source = pb_envelope.source();
-                if (source.size() != envelope.source.max_size())
-                    throw std::runtime_error(fmt::format(
-                            "Parse envelope failed, source had unexpected size ({} bytes)",
-                            source.size()));
-                std::memcpy(envelope.source.data(), source.data(), source.size());
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE;
-            }
-
-            parse_common_envelope_fields(envelope, pb_envelope);
 
             // Parse pro signature (optional)
             if (pb_envelope.has_prosig()) {
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG;
+                blob.pro_sig_in_envelope = true;
                 pro_sig = to_span(pb_envelope.prosig());
             }
         } else {
@@ -700,7 +648,7 @@ DecodedCommunityMessage decode_for_community(
     if (content.has_prosigforcommunitymessageonly()) {
         // Signature must be in the envelope if it existed or the content. Specifying both is
         // not allowed.
-        if (result.envelope && result.envelope->flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG) {
+        if (blob.pro_sig_in_envelope) {
             throw std::runtime_error(
                     "Decoding community message failed, envelope and content both had a pro "
                     "signature specified");
@@ -715,14 +663,7 @@ DecodedCommunityMessage decode_for_community(
             throw std::runtime_error(
                     "Decoding community message failed, pro signature has wrong size");
 
-        // Signature was the correct size, copy it into the envelope if there was one and copy it
-        // into the root structure
-        if (result.envelope)
-            std::memcpy(result.envelope->pro_sig.data(), pro_sig->data(), pro_sig->size());
-
-        // Set it into the signature sitting in result
-        result.pro_sig.emplace();
-        std::memcpy(result.pro_sig->data(), pro_sig->data(), pro_sig->size());
+        std::memcpy(result.pro_sig.emplace().data(), pro_sig->data(), pro_sig->size());
     }
 
     if (result.pro_sig && content.has_promessage()) {
@@ -738,10 +679,10 @@ DecodedCommunityMessage decode_for_community(
             // signature inside the payload itself that we had to sign. But we originally signed the
             // payload without a signature set in it. This is only the case if we're dealing with a
             // `Content` message that had the signature inside the content instead of the envelope.
-            if (result.envelope) {
-                // Entering the `pro_sig` and `result.envelope` branch means that the envelope must
-                // have a pro signature.
-                assert(result.envelope->flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG);
+            if (blob.was_envelope) {
+                // Entering the `pro_sig` and envelope branch means that the envelope must have a
+                // pro signature.
+                assert(blob.pro_sig_in_envelope);
                 pro.status = pro.proof.status(
                         pro_backend_pubkey, unix_ts, *result.pro_sig, result.content_plaintext);
             } else {
@@ -773,7 +714,15 @@ DecodedCommunityMessage decode_for_community(
     // caller without padding as we no longer have a need for it.
     result.content_plaintext.resize(unpadded_content.size());
 
-    return result;
+    return blob;
+}
+
+DecodedCommunityMessage decode_for_community(
+        std::span<const std::byte> content_or_envelope_payload,
+        std::chrono::sys_seconds unix_ts,
+        std::span<const std::byte, 32> pro_backend_pubkey) {
+    return std::move(decode_community_blob(content_or_envelope_payload, unix_ts, pro_backend_pubkey)
+                             .message);
 }
 
 }  // namespace session
@@ -1095,7 +1044,8 @@ session_protocol_decoded_envelope session_protocol_decode_envelope(
         result.error_len_incl_null_terminator = copy_c_str(error, error_len, e.what());
     }
 
-    result.envelope = envelope_from_cpp(result_cpp.envelope);
+    if (result.success)
+        result.envelope = envelope_from_cpp(result_cpp.sent_timestamp, result_cpp.pro_sig);
     if (result_cpp.pro) {
         result.pro = decoded_pro_from_cpp(*result_cpp.pro);
     }
@@ -1151,11 +1101,15 @@ session_protocol_decoded_community_message session_protocol_decode_for_community
     }
 
     try {
-        DecodedCommunityMessage decoded = decode_for_community(
+        auto blob = decode_community_blob(
                 content_or_envelope_payload_span, unix_ts, *pro_backend_pubkey_cpp);
-        result.has_envelope = decoded.envelope.has_value();
-        if (result.has_envelope)
-            result.envelope = envelope_from_cpp(*decoded.envelope);
+        auto& decoded = blob.message;
+        result.has_envelope = blob.was_envelope;
+        // A community envelope's own timestamp has never been reported: the time a community
+        // message was sent is the server's, not the message's.
+        if (blob.was_envelope)
+            result.envelope = envelope_from_cpp(
+                    std::nullopt, blob.pro_sig_in_envelope ? decoded.pro_sig : std::nullopt);
         result.content_plaintext = session::span_u8_copy_or_throw(
                 decoded.content_plaintext.data(), decoded.content_plaintext.size());
         result.has_pro = decoded.pro.has_value();

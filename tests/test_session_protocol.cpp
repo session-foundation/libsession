@@ -768,6 +768,11 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
             REQUIRE(!decrypt_result.success);
             REQUIRE(decrypt_result.error_len_incl_null_terminator > 0);
             REQUIRE(decrypt_result.error_len_incl_null_terminator <= sizeof(error));
+            // A failed decode reports no envelope fields at all.
+            CHECK(decrypt_result.envelope.flags == 0);
+            CHECK(decrypt_result.envelope.timestamp_ms == 0);
+            CHECK(std::ranges::equal(
+                    decrypt_result.envelope.pro_sig.data, std::array<unsigned char, 64>{}));
             session_protocol_decode_envelope_free(&decrypt_result);
         }
 
@@ -788,6 +793,10 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
             REQUIRE(decrypt_result.success);
             REQUIRE(decrypt_result.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
             REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
+            // Only the successful attempt's values, not anything from the failed one before it.
+            CHECK(decrypt_result.envelope.flags == (SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP |
+                                                    SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG));
+            CHECK(decrypt_result.envelope.timestamp_ms == base_sent_timestamp_ms);
             session_protocol_decode_envelope_free(&decrypt_result);
         }
         session_protocol_encode_for_destination_free(&encrypt_result);
@@ -969,4 +978,135 @@ TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     // Idempotent within a rotation period (any ts in the same 7-day window), distinct across them.
     CHECK(seed_hex(1700000000 + 3600) == seed_hex(1700000000));
     CHECK(seed_hex(1700604800) != seed_hex(1700000000));
+}
+
+// What a C envelope must hold: the timestamp exactly when there is one to report, the Pro signature
+// exactly when given one (and zero otherwise), and nothing at all in the fields no C++ result
+// carries, whatever the protobuf envelope held.
+static void check_c_envelope(
+        std::optional<sys_ms> sent_timestamp,
+        const std::optional<b64>& pro_sig,
+        const session_protocol_envelope& c) {
+    CHECK(bool(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP) == sent_timestamp.has_value());
+    CHECK(c.timestamp_ms == static_cast<uint64_t>(epoch_ms(sent_timestamp.value_or(sys_ms{}))));
+
+    CHECK(bool(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG) == pro_sig.has_value());
+    CHECK(std::ranges::equal(std::as_bytes(std::span{c.pro_sig.data}), pro_sig.value_or(b64{})));
+
+    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE);
+    CHECK(std::ranges::equal(c.source.data, std::array<unsigned char, 33>{}));
+    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE_DEVICE);
+    CHECK(c.source_device == 0);
+    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SERVER_TIMESTAMP);
+    CHECK(c.server_timestamp == 0);
+}
+
+TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelope]") {
+    SessionProtos::Content content;
+    content.mutable_datamessage()->set_body("Good news, everyone!");
+    auto padded = pad_message(to_span(content.SerializeAsString()));
+
+    constexpr sys_ms ts{1'700'000'000'123ms};
+    b64 sig;
+    sig.fill(std::byte{0x42});
+
+    // Decodes a community blob through both APIs.  `envelope_sig` is the signature the C API's
+    // envelope should report: one that came from the envelope, not one from the Content.
+    auto decode_community = [&](std::string_view bytes,
+                                bool is_envelope,
+                                const std::optional<b64>& expected_sig,
+                                const std::optional<b64>& envelope_sig) {
+        auto decoded = decode_for_community(
+                to_span(bytes), floor<std::chrono::seconds>(ts), pro_backend::PUBKEY);
+        CHECK(decoded.pro_sig == expected_sig);
+
+        auto c = session_protocol_decode_for_community(
+                bytes.data(),
+                bytes.size(),
+                epoch_seconds(floor<std::chrono::seconds>(ts)),
+                pro_backend::PUBKEY.data(),
+                pro_backend::PUBKEY.size(),
+                nullptr,
+                0);
+        scope_exit c_free{[&]() { session_protocol_decode_for_community_free(&c); }};
+        REQUIRE(c.success);
+        CHECK(std::ranges::equal(
+                std::as_bytes(std::span{c.pro_sig.data}), expected_sig.value_or(b64{})));
+        CHECK(c.has_envelope == is_envelope);
+        // A community envelope's timestamp is never reported: the server's says when it was sent.
+        if (is_envelope)
+            check_c_envelope(std::nullopt, envelope_sig, c.envelope);
+    };
+
+    SECTION("Community envelope with every protobuf field") {
+        SessionProtos::Envelope env;
+        env.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
+        env.set_timestamp(epoch_ms(ts));
+        // Nothing reads the source, so what it holds, even something of the wrong size for a
+        // Session ID, does not matter.
+        env.set_source("not a Session ID");
+        env.set_sourcedevice(7);
+        env.set_servertimestamp(1'234'567);
+        env.set_prosig(std::string{to_string_view(sig)});
+        env.set_content(std::string{to_string_view(padded)});
+
+        decode_community(env.SerializeAsString(), true, sig, sig);
+    }
+
+    SECTION("Community envelope with only the required fields") {
+        SessionProtos::Envelope env;
+        env.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
+        env.set_timestamp(epoch_ms(ts));
+        env.set_content(std::string{to_string_view(padded)});
+
+        decode_community(env.SerializeAsString(), true, std::nullopt, std::nullopt);
+    }
+
+    SECTION("Community message sent as a bare Content") {
+        decode_community(to_string_view(padded), false, std::nullopt, std::nullopt);
+    }
+
+    SECTION("Community Content carrying its own signature") {
+        SessionProtos::Content signed_content = content;
+        signed_content.set_prosigforcommunitymessageonly(std::string{to_string_view(sig)});
+        auto signed_padded = pad_message(to_span(signed_content.SerializeAsString()));
+        decode_community(to_string_view(signed_padded), false, sig, std::nullopt);
+    }
+
+    SECTION("One-to-one with only a placeholder Pro signature") {
+        auto sender_seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+        auto recip_seed = "0123456789abcdef0123456789abcdef11111111111111111111111111111111"_hex_b;
+        auto [sender_pk, sender_sk] = ed25519::keypair(sender_seed);
+        auto [recip_pk, recip_sk] = ed25519::keypair(recip_seed);
+        b33 recip_sid;
+        recip_sid[0] = std::byte{0x05};
+        auto recip_x = ed25519::pk_to_x25519(recip_pk);
+        std::ranges::copy(recip_x, recip_sid.begin() + 1);
+
+        content.set_sigtimestamp(epoch_ms(ts));
+        auto plaintext = content.SerializeAsString();
+        auto encoded = encode_dm_v1(to_span(plaintext), sender_sk, ts, recip_sid, std::nullopt);
+
+        auto decoded = decode_dm_envelope(recip_sk, encoded, pro_backend::PUBKEY);
+        CHECK(decoded.sent_timestamp == ts);
+        CHECK_FALSE(decoded.pro_sig);
+        CHECK_FALSE(decoded.pro);
+
+        span_u8 key{to_unsigned(recip_sk.data()), recip_sk.size()};
+        session_protocol_decode_envelope_keys keys{};
+        keys.decrypt_keys = &key;
+        keys.decrypt_keys_len = 1;
+        auto c = session_protocol_decode_envelope(
+                &keys,
+                encoded.data(),
+                encoded.size(),
+                pro_backend::PUBKEY.data(),
+                pro_backend::PUBKEY.size(),
+                nullptr,
+                0);
+        scope_exit c_free{[&]() { session_protocol_decode_envelope_free(&c); }};
+        REQUIRE(c.success);
+        CHECK_FALSE(c.envelope.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG);
+        check_c_envelope(decoded.sent_timestamp, decoded.pro_sig, c.envelope);
+    }
 }

@@ -2049,8 +2049,7 @@ void Core::_handle_direct_messages(std::span<const SwarmMessage> messages) {
                 out.sender_session_id[0] = std::byte{0x05};
                 std::ranges::copy(decoded.sender_x25519_pubkey, out.sender_session_id.begin() + 1);
                 out.content = std::move(decoded.content_plaintext);
-                if (decoded.envelope.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG)
-                    out.pro_signature = decoded.envelope.pro_sig;
+                out.pro_signature = decoded.pro_sig;
                 fire_received(std::move(out));
             } catch (const std::exception& e) {
                 log::warning(cat, "v1 direct message decryption error: {}", e.what());

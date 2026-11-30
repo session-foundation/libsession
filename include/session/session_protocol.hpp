@@ -312,21 +312,6 @@ struct ProFeaturesForMsg {
     ProMessageFlags flags;
 };
 
-struct Envelope {
-    SESSION_PROTOCOL_ENVELOPE_FLAGS flags;
-    std::chrono::milliseconds timestamp;
-
-    // Optional fields. These fields are set if the appropriate flag has been set in `flags`
-    // otherwise the corresponding values are to be ignored and those fields will be
-    // zero-initialised.
-    b33 source;
-    uint32_t source_device;
-    uint64_t server_timestamp;
-
-    // Signature by the sending client's rotating key
-    b64 pro_sig;
-};
-
 struct DecodedPro {
     ProStatus status;  // Validity of the proof embedded in the envelope
     // Session Pro proof that was embedded in the envelope, this is always populated irrespective of
@@ -337,10 +322,11 @@ struct DecodedPro {
 };
 
 struct DecodedEnvelope {
-    // The envelope parsed from the plaintext
-    Envelope envelope;
+    // When the sender says it sent the message.  Every message has one: the field is required, and
+    // a message without it fails to decode.
+    sys_ms sent_timestamp;
 
-    // Decoded envelope content into plaintext with padding stripped
+    // The protobuf-encoded `Content` of the message, decrypted and with its padding removed.
     std::vector<std::byte> content_plaintext;
 
     // Sender public key extracted from the encrypted content payload. This is not set if the
@@ -352,30 +338,26 @@ struct DecodedEnvelope {
     // a Groups v2 envelope or it's re-derived from the Ed25519 pubkey.
     b32 sender_x25519_pubkey;
 
-    // Set if the envelope included a pro payload. The caller must check the status to determine if
-    // the embedded pro data/proof was valid, invalid or whether or not the proof has expired.
+    // The sender's Session Pro signature, set when the message carries Pro data for it to be
+    // checked against.  (Every message carries a signature, so that Pro and non-Pro messages look
+    // alike; one without Pro data is only a placeholder.)
+    std::optional<b64> pro_sig;
+
+    // Set if the message carries Pro data. The caller must check the status to determine if the
+    // embedded pro data/proof was valid, invalid or whether or not the proof has expired.
     std::optional<DecodedPro> pro;
 };
 
 struct DecodedCommunityMessage {
-    // The envelope parsed from the plaintext. Set if the plaintext was originally an envelope blob.
-    // This is optional because the protocol is undergoing a migration period to start sending
-    // community messages as an `Envelope` instead of `Content` so we will receive one or the other
-    // kind of blob on the wire during that period.
-    std::optional<Envelope> envelope;
-
-    // The protobuf encoded `Content` with padding stripped
+    // The protobuf-encoded `Content` of the message, with its padding removed.
     std::vector<std::byte> content_plaintext;
 
-    // The signature if it was present in the payload. If the envelope is set and the envelope has
-    // the pro signature flag set, then this signature was extracted from the envelope. When the
-    // signature is sourced from the envelope, the envelope's `pro_sig` field is also set to the
-    // same signature as this instance for consistency. Otherwise the signature, if set was
-    // extracted from the community-exclusive pro signature field in the content message.
+    // The sender's Session Pro signature, if the message has one: from the envelope for a message
+    // sent as one, otherwise from the community-only signature field of the `Content`.
     std::optional<b64> pro_sig;
 
-    // Set if the envelope included a pro payload. The caller must check the status to determine if
-    // the embedded pro data/proof was valid, invalid or whether or not the proof has expired.
+    // Set if the message carries Pro data. The caller must check the status to determine if the
+    // embedded pro data/proof was valid, invalid or whether or not the proof has expired.
     std::optional<DecodedPro> pro;
 };
 
@@ -552,16 +534,16 @@ std::vector<std::byte> encode_for_group(
 ///   issuer
 ///
 /// Outputs:
-/// - `envelope` -- Envelope structure that was parsed from the payload
+/// - `sent_timestamp` -- When the sender says it sent the message.
 /// - `content_plaintext` -- Decrypted contents of the envelope structure. This is the protobuf
 ///   encoded stream that can be parsed into a protobuf `Content` structure.
 /// - `sender_ed25519_pubkey` -- The sender's ed25519 public key embedded in the encrypted payload.
 /// - `sender_x25519_pubkey` -- The sender's x25519 public key, derived from the sender's ed25519
 ///   key.
+/// - `pro_sig` -- The sender's Session Pro signature, if the message carries Pro data.
 /// - `pro` -- Optional object that is set if there was pro metadata associated with the envelope,
-/// if
-///   any. The `status` field in the decoded pro object should be used to determine whether or not
-///   the caller can respect the contents of the `proof` and `features`.
+///   if any. The `status` field in the decoded pro object should be used to determine whether or
+///   not the caller can respect the contents of the `proof` and `features`.
 ///
 ///   If the `status` is set to valid the caller can proceed with entitling the envelope with
 ///   access to pro features if it's using any.
@@ -600,13 +582,10 @@ DecodedEnvelope decode_group_envelope(
 ///   issuer
 ///
 /// Outputs:
-/// - `envelope` -- Envelope structure that was parsed from the `content_or_envelope_payload` if the
-///   payload was an envelope. Nil otherwise.
 /// - `content_plaintext` -- The protobuf encoded stream that can be parsed into a protobuf
 ///   `Content` structure that was extracted from the `content_or_envelope_payload`
 /// - `pro_sig` -- Optional pro signature if there was one located in the
-///   `content_or_envelope_payload`. This is the same signature as the one located in the `envelope`
-///   object if the original payload was an envelope.
+///   `content_or_envelope_payload`, in the envelope or in the content.
 /// - `pro` -- Optional object that is set if there was pro metadata associatd with the envelope, if
 ///   any. The `status` field in the decrypted pro object should be used to determine whether or not
 ///   the caller can respect the contents of the `proof` and `features`.
