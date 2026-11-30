@@ -48,8 +48,8 @@ inline constexpr int STANDARD_CHARACTER_LIMIT = 2000;
 inline constexpr int PRO_HIGHER_CHARACTER_LIMIT = 10000;
 /// Number of conversations a user without Session Pro can pin.
 inline constexpr int STANDARD_PINNED_CONVERSATION_LIMIT = 5;
-/// Byte multiple a community or 1o1 message `Content` is padded up to before wrapping in an
-/// envelope.
+/// Byte multiple a community or 1o1 message `Content` is padded up to: before it is posted, for a
+/// community message, and before it is encrypted, for a 1o1 one.
 inline constexpr int COMMUNITY_OR_1O1_MSG_PADDING = 160;
 
 /// Rotation window for the Session Pro rotating key: ProProof::rotating_seed yields the same seed

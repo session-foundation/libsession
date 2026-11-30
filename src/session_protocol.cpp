@@ -263,14 +263,8 @@ std::vector<std::byte> encode_for_community(
     if (!pro_rotating_ed25519_privkey)
         return pad_message(plaintext);
 
-    // TODO: Sub-optimal, but we parse the content again to make sure it's valid. Sign
-    // the blob then, fill in the signature in-place as part of the transitioning of
-    // open groups messages to envelopes. As part of that, libsession is going to take
-    // responsibility of constructing community messages so that eventually all
-    // platforms switch over to envelopes and we can change the implementation across
-    // all platforms in one swoop and remove this.
-    //
-    // Parse the content blob
+    // Parsed rather than signed as given, because the signature goes inside the Content, in a
+    // field the caller must not have set.
     SessionProtos::Content content_w_sig;
     if (!content_w_sig.ParseFromArray(plaintext.data(), plaintext.size()))
         throw std::runtime_error{"Parsing community message failed"};
@@ -280,13 +274,14 @@ std::vector<std::byte> encode_for_community(
                 "Pro signature for community message must not be set. Libsession's "
                 "responsible for generating the signature and setting it"};
 
-    // We need to sign the padded content, so we pad the `Content` then sign it
+    // The signature is over the padded Content without the signature field: that is what the
+    // receiver verifies it against, by clearing the field from what it receives and serialising and
+    // padding the rest again.
     std::vector<std::byte> padded = pad_message(plaintext);
     auto pro_sig = ed25519::sign(*pro_rotating_ed25519_privkey, padded);
 
-    // Now assign the community specific pro signature field, reserialize it and we have
-    // to, yes, pad it again. This is all temporary wasted work whilst transitioning
-    // open groups.
+    // Only then is the signature set into the Content, which is serialised and padded again to be
+    // sent.
     content_w_sig.set_prosigforcommunitymessageonly(
             reinterpret_cast<const char*>(pro_sig.data()), pro_sig.size());
     std::vector<std::byte> reserialized(content_w_sig.ByteSizeLong());
