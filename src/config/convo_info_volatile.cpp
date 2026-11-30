@@ -24,6 +24,33 @@ namespace session::config {
 
 namespace convo {
 
+    // The C structs of the conversation types that carry Pro data share these field names.
+    template <typename C>
+    static void pro_from_c(pro_base& self, const C& c) {
+        if (c.has_pro_revocation_tag) {
+            self.pro_revocation_tag.emplace();
+            std::memcpy(
+                    self.pro_revocation_tag->data(),
+                    c.pro_revocation_tag.data,
+                    self.pro_revocation_tag->size());
+            self.pro_expiry_at = to_sys_seconds(c.pro_expiry_ts);
+        }
+    }
+
+    template <typename C>
+    static void pro_into_c(const pro_base& self, C& c) {
+        c.has_pro_revocation_tag = self.pro_revocation_tag.has_value();
+        if (self.pro_revocation_tag) {
+            std::memcpy(
+                    c.pro_revocation_tag.data,
+                    self.pro_revocation_tag->data(),
+                    self.pro_revocation_tag->size());
+            c.pro_expiry_ts = epoch_seconds(self.pro_expiry_at);
+        } else {
+            c.pro_expiry_ts = 0;
+        }
+    }
+
     one_to_one::one_to_one(std::string&& sid) : session_id{std::move(sid)} {
         check_session_id(session_id);
     }
@@ -32,33 +59,14 @@ namespace convo {
     }
     one_to_one::one_to_one(const convo_info_volatile_1to1& c) :
             pro_base(from_epoch_ms(c.last_read), c.unread), session_id{c.session_id, 66} {
-        if (c.has_pro_revocation_tag) {
-            pro_revocation_tag.emplace();
-            std::memcpy(
-                    pro_revocation_tag->data(),
-                    c.pro_revocation_tag.data,
-                    pro_revocation_tag->size());
-            pro_expiry_at = as_sys_seconds(c.pro_expiry_ts);
-        }
+        pro_from_c(*this, c);
     }
 
     void one_to_one::into(convo_info_volatile_1to1& c) const {
         std::memcpy(c.session_id, session_id.data(), 67);
         c.last_read = epoch_ms(last_read);
         c.unread = unread;
-
-        if (pro_revocation_tag) {
-            c.has_pro_revocation_tag = true;
-            std::memcpy(
-                    c.pro_revocation_tag.data,
-                    pro_revocation_tag->data(),
-                    pro_revocation_tag->size());
-
-            c.pro_expiry_ts = epoch_seconds(pro_expiry_at);
-        } else {
-            c.has_pro_revocation_tag = false;
-            c.pro_expiry_ts = 0;
-        }
+        pro_into_c(*this, c);
     }
 
     community::community(const convo_info_volatile_community& c) :
@@ -127,14 +135,7 @@ namespace convo {
             pro_base(from_epoch_ms(c.last_read), c.unread),
             blinded_session_id{c.blinded_session_id, 66},
             legacy_blinding{c.legacy_blinding} {
-        if (c.has_pro_revocation_tag) {
-            pro_revocation_tag.emplace();
-            std::memcpy(
-                    pro_revocation_tag->data(),
-                    c.pro_revocation_tag.data,
-                    pro_revocation_tag->size());
-            pro_expiry_at = as_sys_seconds(c.pro_expiry_ts);
-        }
+        pro_from_c(*this, c);
     }
 
     void blinded_one_to_one::into(convo_info_volatile_blinded_1to1& c) const {
@@ -142,18 +143,7 @@ namespace convo {
         c.last_read = epoch_ms(last_read);
         c.unread = unread;
         c.legacy_blinding = legacy_blinding;
-
-        if (pro_revocation_tag) {
-            c.has_pro_revocation_tag = true;
-            std::memcpy(
-                    c.pro_revocation_tag.data,
-                    pro_revocation_tag->data(),
-                    pro_revocation_tag->size());
-            c.pro_expiry_ts = epoch_seconds(pro_expiry_at);
-        } else {
-            c.has_pro_revocation_tag = false;
-            c.pro_expiry_ts = 0;
-        }
+        pro_into_c(*this, c);
     }
 
     void pro_base::load(const dict& info_dict) {

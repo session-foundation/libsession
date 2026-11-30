@@ -8,6 +8,7 @@
 #include <string_view>
 #include <variant>
 
+#include "../src/config/internal.hpp"
 #include "config_utils.hpp"
 #include "utils.hpp"
 
@@ -874,4 +875,53 @@ TEST_CASE("Conversation timestamps load as stored", "[config][conversations][tim
     REQUIRE(l);
     CHECK(l->last_read == read);
     CHECK(l->pro_expiry_at == pro_expiry);
+}
+
+TEST_CASE("Conversation pro expiry from the C API", "[config][conversations][pro][c]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
+
+    config_object* conf;
+    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), nullptr, 0, nullptr));
+
+    const auto now_ms = session::clock_now_ms();
+    const auto expiry = std::chrono::floor<std::chrono::seconds>(now_ms) + 7 * 24h;
+
+    // The C API takes raw integers, so it has to work out their unit as it does for every other
+    // incoming timestamp.
+    constexpr auto sid = "05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    convo_info_volatile_1to1 c;
+    REQUIRE(convo_info_volatile_get_or_construct_1to1(conf, &c, sid));
+    c.last_read = epoch_ms(now_ms);
+    c.has_pro_revocation_tag = true;
+    std::fill(std::begin(c.pro_revocation_tag.data), std::end(c.pro_revocation_tag.data), 1);
+    c.pro_expiry_ts = epoch_seconds(expiry) * 1'000;
+    REQUIRE(convo_info_volatile_set_1to1(conf, &c));
+
+    constexpr auto bid = "25bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    convo_info_volatile_blinded_1to1 b;
+    REQUIRE(convo_info_volatile_get_or_construct_blinded_1to1(conf, &b, bid));
+    b.last_read = epoch_ms(now_ms);
+    b.has_pro_revocation_tag = true;
+    std::fill(std::begin(b.pro_revocation_tag.data), std::end(b.pro_revocation_tag.data), 2);
+    b.pro_expiry_ts = epoch_seconds(expiry) * 1'000'000;
+    REQUIRE(convo_info_volatile_set_blinded_1to1(conf, &b));
+
+    // What is stored is what has to be in seconds: reading back would hide a wrong unit, since
+    // loading a stored value makes the same guess.
+    auto& convos = *session::config::unbox<session::config::ConvoInfoVolatile>(conf);
+    CHECK(convos.data["1"][oxenc::from_hex(sid)]["e"].integer_or(0) == epoch_seconds(expiry));
+    CHECK(convos.data["b"][oxenc::from_hex(bid)]["e"].integer_or(0) == epoch_seconds(expiry));
+
+    convo_info_volatile_1to1 c2;
+    REQUIRE(convo_info_volatile_get_1to1(conf, &c2, sid));
+    CHECK(c2.has_pro_revocation_tag);
+    CHECK(c2.pro_expiry_ts == epoch_seconds(expiry));
+
+    convo_info_volatile_blinded_1to1 b2;
+    REQUIRE(convo_info_volatile_get_blinded_1to1(conf, &b2, bid));
+    CHECK(b2.has_pro_revocation_tag);
+    CHECK(b2.pro_expiry_ts == epoch_seconds(expiry));
+
+    config_free(conf);
 }
