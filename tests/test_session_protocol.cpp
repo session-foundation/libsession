@@ -959,6 +959,85 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
     }
 }
 
+TEST_CASE("Community message Pro signature", "[session-protocol][community][pro]") {
+    TestKeys keys = get_deterministic_test_keys();
+    const array_uc32& backend_pk = keys.ed_pk1;
+    const std::chrono::sys_seconds now{std::chrono::seconds{1'754'971'101}};
+
+    const auto user_pro_seed =
+            "0123456789abcdef0123456789abcdeff00baa00000000000000000000000000"_hexbytes;
+    array_uc32 user_pro_pk;
+    array_uc64 user_pro_sk;
+    crypto_sign_ed25519_seed_keypair(user_pro_pk.data(), user_pro_sk.data(), user_pro_seed.data());
+    auto protobuf_content = build_protobuf_content_with_session_pro(
+            "hello",
+            user_pro_sk,
+            /*pro_backend_privkey*/ keys.ed_sk1,
+            /*content_at*/ now,
+            /*pro_expiry_at*/ now,
+            /*msg_bitset*/ {},
+            /*profile_bitset*/ {});
+    auto plaintext = to_span(protobuf_content.plaintext);
+
+    auto body_of = [](std::span<const uint8_t> content) {
+        SessionProtos::Content parsed;
+        REQUIRE(parsed.ParseFromArray(content.data(), content.size()));
+        return parsed.datamessage().body();
+    };
+
+    SECTION("Signed with the proof's rotating key") {
+        auto encoded = encode_for_community(plaintext, to_span(user_pro_sk));
+        auto decoded = decode_for_community(encoded, now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "hello");
+        REQUIRE(decoded.pro_sig);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
+        CHECK(decoded.pro->proof.rotating_pubkey == protobuf_content.proof.rotating_pubkey);
+
+        CHECK(decode_for_community(encoded, now + std::chrono::seconds{1}, backend_pk)
+                      .pro->status == ProStatus::Expired);
+
+        CHECK(decode_for_community(encoded, now, keys.ed_pk0).pro->status ==
+              ProStatus::InvalidProBackendSig);
+    }
+
+    SECTION("Signed with a key other than the proof's") {
+        auto encoded = encode_for_community(plaintext, to_span(keys.ed_sk0));
+        auto decoded = decode_for_community(encoded, now, backend_pk);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::InvalidUserSig);
+    }
+
+    SECTION("Altered after signing") {
+        auto encoded = encode_for_community(plaintext, to_span(user_pro_sk));
+        auto signed_content = decode_for_community(encoded, now, backend_pk).content_plaintext;
+        SessionProtos::Content altered;
+        REQUIRE(altered.ParseFromArray(signed_content.data(), signed_content.size()));
+        altered.mutable_datamessage()->set_body("goodbye");
+        auto decoded = decode_for_community(
+                pad_message(to_span(altered.SerializeAsString())), now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "goodbye");
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::InvalidUserSig);
+    }
+
+    SECTION("Not signed") {
+        auto decoded = decode_for_community(
+                encode_for_community(plaintext, std::nullopt), now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "hello");
+        CHECK_FALSE(decoded.pro_sig);
+        CHECK_FALSE(decoded.pro);
+    }
+
+    SECTION("A signature of the wrong size") {
+        SessionProtos::Content content;
+        REQUIRE(content.ParseFromArray(plaintext.data(), plaintext.size()));
+        content.set_prosigforcommunitymessageonly(std::string(63, 'x'));
+        CHECK_THROWS(decode_for_community(
+                pad_message(to_span(content.SerializeAsString())), now, backend_pk));
+    }
+}
+
 TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     // Deterministic BLAKE2b of the Pro master seed and the floored rotation period, so every device
     // derives the same seed for the same period. Vectors computed independently (Python
