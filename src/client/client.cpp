@@ -3252,30 +3252,30 @@ WHERE (nickname, approved, approved_me, blocked)
             // The config saying a contact exists is what brings the conversation into being -- a
             // conversation is not defined by having messages in it, or emptying one would lose it.
             auto convo = find_conversation(c, id);
+            auto began = entry.created > std::chrono::sys_seconds{} ? sys_ms{entry.created}
+                                                                    : clock_now_ms();
             bool created = false;
             if (!convo) {
-                auto row = ensure_conversation(
-                        c, id, entry.created > 0 ? from_epoch_s(entry.created) : clock_now_ms());
+                auto row = ensure_conversation(c, id, began);
                 convo = row.id;
                 created = row.created;
             }
 
-            auto settings_changed =
-                    c.prepared_exec(
-                            R"(
+            auto settings_changed = c.prepared_exec(
+                                            R"(
 UPDATE conversations SET priority = ?2, notifications = ?3, mute_until = ?4, exp_mode = ?5,
                          exp_timer = ?6, created = min(created, ?7)
 WHERE id = ?1
   AND (priority, notifications, mute_until, exp_mode, exp_timer, created)
    IS NOT (?2, ?3, ?4, ?5, ?6, min(created, ?7))
 )",
-                            *convo,
-                            entry.priority,
-                            static_cast<int>(entry.notifications),
-                            entry.mute_until,
-                            static_cast<int>(entry.exp_mode),
-                            static_cast<int64_t>(entry.exp_timer.count()),
-                            entry.created > 0 ? entry.created : epoch_seconds(clock_now_ms())) > 0;
+                                            *convo,
+                                            entry.priority,
+                                            static_cast<int>(entry.notifications),
+                                            epoch_seconds(entry.mute_until),
+                                            static_cast<int>(entry.exp_mode),
+                                            static_cast<int64_t>(entry.exp_timer.count()),
+                                            epoch_seconds(began)) > 0;
 
             // Retroactive by definition: what a delete-before instruction is about is the history
             // that was there when someone chose to destroy it, so it is applied to what we hold and
@@ -3586,12 +3586,14 @@ void Client::_sync_contact(const ConversationId& id) {
         auto [priority, notifications, mute_until, exp_mode, exp_timer, created] = *convo;
         entry.priority = priority;
         entry.notifications = static_cast<config::notify_mode>(notifications);
-        entry.mute_until = mute_until;
+        entry.mute_until = from_epoch_s(mute_until);
         entry.exp_mode = static_cast<config::expiration_mode>(exp_mode);
         entry.exp_timer = std::chrono::seconds{exp_timer};
         // The earliest anyone knows about wins, so that two devices disagreeing about when a
         // conversation began settle on the earlier rather than alternating.
-        entry.created = entry.created > 0 ? std::min(entry.created, created) : created;
+        auto since = from_epoch_s(created);
+        entry.created =
+                entry.created > std::chrono::sys_seconds{} ? std::min(entry.created, since) : since;
     }
 
     contacts.set(entry);

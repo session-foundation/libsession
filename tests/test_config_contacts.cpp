@@ -14,7 +14,7 @@
 #include "config_utils.hpp"
 #include "utils.hpp"
 
-static constexpr int64_t created_ts = 1680064059;
+static constexpr std::chrono::sys_seconds created_ts{1680064059s};
 
 using namespace session;
 
@@ -36,9 +36,7 @@ TEST_CASE("Contacts", "[config][contacts]") {
     constexpr auto definitely_real_id =
             "050000000000000000000000000000000000000000000000000000000000000000"sv;
 
-    int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+    const auto now = std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
 
     CHECK_FALSE(contacts.get(definitely_real_id));
 
@@ -54,11 +52,11 @@ TEST_CASE("Contacts", "[config][contacts]") {
     CHECK_FALSE(c.approved_me);
     CHECK_FALSE(c.blocked);
     CHECK_FALSE(c.profile_picture);
-    CHECK(c.created == 0);
+    CHECK(c.created == std::chrono::sys_seconds{});
     CHECK(c.notifications == session::config::notify_mode::defaulted);
     CHECK(c.delete_before == std::chrono::sys_seconds{});
     CHECK(c.delete_attach_before == std::chrono::sys_seconds{});
-    CHECK(c.mute_until == 0);
+    CHECK(c.mute_until == std::chrono::sys_seconds{});
 
     CHECK_FALSE(contacts.needs_push());
     CHECK_FALSE(contacts.needs_dump());
@@ -69,11 +67,11 @@ TEST_CASE("Contacts", "[config][contacts]") {
     c.profile_updated = std::chrono::sys_seconds{1s};
     c.approved = true;
     c.approved_me = true;
-    c.created = created_ts * 1'000;
+    c.created = created_ts;
     c.notifications = session::config::notify_mode::all;
-    c.mute_until = (now + 1800) * 1'000'000;
-    c.delete_before = std::chrono::sys_seconds{std::chrono::seconds{now - 100}};
-    c.delete_attach_before = std::chrono::sys_seconds{std::chrono::seconds{now - 50}};
+    c.mute_until = now + 1800s;
+    c.delete_before = now - 100s;
+    c.delete_attach_before = now - 50s;
 
     contacts.set(c);
 
@@ -86,10 +84,8 @@ TEST_CASE("Contacts", "[config][contacts]") {
     CHECK(contacts.get(definitely_real_id)->approved_me);
     CHECK_FALSE(contacts.get(definitely_real_id)->profile_picture);
     CHECK_FALSE(contacts.get(definitely_real_id)->blocked);
-    CHECK(contacts.get(definitely_real_id)->delete_before.time_since_epoch() ==
-          std::chrono::seconds{now - 100});
-    CHECK(contacts.get(definitely_real_id)->delete_attach_before.time_since_epoch() ==
-          std::chrono::seconds{now - 50});
+    CHECK(contacts.get(definitely_real_id)->delete_before == now - 100s);
+    CHECK(contacts.get(definitely_real_id)->delete_attach_before == now - 50s);
     CHECK(contacts.get(definitely_real_id)->session_id == definitely_real_id);
 
     CHECK(contacts.needs_push());
@@ -125,7 +121,7 @@ TEST_CASE("Contacts", "[config][contacts]") {
     CHECK_FALSE(x->blocked);
     CHECK(x->created == created_ts);
     CHECK(x->notifications == session::config::notify_mode::all);
-    CHECK(x->mute_until == now + 1800);
+    CHECK(x->mute_until == now + 1800s);
 
     auto another_id = "051111111111111111111111111111111111111111111111111111111111111111"sv;
     auto c2 = contacts2.get_or_construct(another_id);
@@ -310,7 +306,7 @@ TEST_CASE("Contacts (C API)", "[config][contacts][c]") {
     c.profile_updated = 1;
     c.approved = true;
     c.approved_me = true;
-    c.created = created_ts;
+    c.created = epoch_seconds(created_ts) * 1'000;  // C callers' ms are still accepted
 
     contacts_set(conf, &c);
 
@@ -360,7 +356,7 @@ TEST_CASE("Contacts (C API)", "[config][contacts][c]") {
     CHECK(c3.approved_me);
     CHECK_FALSE(c3.blocked);
     CHECK(strlen(c3.profile_pic.url) == 0);
-    CHECK(c3.created == created_ts);
+    CHECK(c3.created == epoch_seconds(created_ts));
 
     auto another_id = "051111111111111111111111111111111111111111111111111111111111111111";
     REQUIRE(contacts_get_or_construct(conf, &c3, another_id));
@@ -922,7 +918,7 @@ TEST_CASE("Contacts", "[config][blinded_contacts]") {
 
     c.set_name("Joe");
     c.profile_updated = std::chrono::sys_seconds{1s};
-    c.created = session::to_sys_seconds(created_ts * 1'000);
+    c.created = created_ts;
     c.priority = 1;
     contacts.set_blinded(c);
 
@@ -962,7 +958,7 @@ TEST_CASE("Contacts", "[config][blinded_contacts]") {
     CHECK_FALSE(x->profile_picture);
     CHECK(x->profile_updated.time_since_epoch() == 1s);
     CHECK(x->priority == 1);
-    CHECK(x->created.time_since_epoch() == created_ts * 1s);
+    CHECK(x->created == created_ts);
     CHECK(x->legacy_blinding == true);
 
     auto another_id = "251111111111111111111111111111111111111111111111111111111111111111"sv;
@@ -1201,6 +1197,8 @@ TEST_CASE("Contacts timestamps stored in ms or µs", "[config][contacts][timesta
     info["t"] = epoch_seconds(t) * 1'000;
     info["d"] = epoch_seconds(t + 1s) * 1'000'000;
     info["D"] = epoch_seconds(t + 2s) * 1'000;
+    info["!"] = epoch_seconds(t + 3s) * 1'000'000;
+    info["j"] = epoch_seconds(t + 4s) * 1'000;
 
     auto [seqno, to_push, obs] = contacts.push();
     contacts.confirm_pushed(seqno, {"fakehash1"});
@@ -1213,6 +1211,8 @@ TEST_CASE("Contacts timestamps stored in ms or µs", "[config][contacts][timesta
     CHECK(l->profile_updated == t);
     CHECK(l->delete_before == t + 1s);
     CHECK(l->delete_attach_before == t + 2s);
+    CHECK(l->mute_until == t + 3s);
+    CHECK(l->created == t + 4s);
 
     session::config::Contacts merged{seed, std::nullopt};
     merged.merge(std::vector<std::pair<std::string, std::span<const std::byte>>>{
@@ -1223,4 +1223,6 @@ TEST_CASE("Contacts timestamps stored in ms or µs", "[config][contacts][timesta
     CHECK(m->profile_updated == t);
     CHECK(m->delete_before == t + 1s);
     CHECK(m->delete_attach_before == t + 2s);
+    CHECK(m->mute_until == t + 3s);
+    CHECK(m->created == t + 4s);
 }
