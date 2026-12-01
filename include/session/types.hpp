@@ -5,8 +5,6 @@
 #include <type_traits>
 #include <version>
 
-#include "types.h"
-
 namespace session {
 
 template <typename T, typename... U>
@@ -48,14 +46,4 @@ enum class SessionIDPrefix {
 namespace config {
     using seqno_t = std::int64_t;
 }
-
-/// Create a span of bytes that owns the `size` bytes of memory requested. If allocation fails, this
-/// function throws a runtime exception. The `data` pointer is span must be freed once the span
-/// is no longer needed.
-span_u8 span_u8_alloc_or_throw(size_t size);
-
-/// Create a span of bytes that copies the payload at `data` for `size` bytes. If allocation fails
-/// this function throws a runtime exception. The `data` pointer is span must be freed once the span
-/// is no longer needed.
-span_u8 span_u8_copy_or_throw(const void* data, size_t size);
 }  // namespace session

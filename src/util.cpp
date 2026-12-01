@@ -1,6 +1,5 @@
 #include <assert.h>
 #include <fmt/format.h>
-#include <session/util.h>
 #include <simdutf.h>
 #include <zstd.h>
 
@@ -228,19 +227,6 @@ size_t utf16_count(std::u16string_view utf16_string) {
 }
 
 }  // namespace session
-
-LIBSESSION_C_API size_t utf16_count_truncated_to_codepoints(
-        const uint16_t* utf16_string, size_t utf16_string_len, size_t codepoint_len) {
-    return session::utf16_truncate(
-                   {reinterpret_cast<const char16_t*>(utf16_string), utf16_string_len},
-                   codepoint_len)
-            .size();
-}
-
-LIBSESSION_C_API size_t utf16_count(const uint16_t* utf16_string, size_t utf16_string_len) {
-    return session::utf16_count(
-            {reinterpret_cast<const char16_t*>(utf16_string), utf16_string_len});
-}
 
 #ifndef _WIN32
 std::pair<rlim_t, rlim_t> set_rlimit_nofile(rlim_t nfiles) {
