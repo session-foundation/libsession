@@ -8,10 +8,7 @@
 #include <session/format.hpp>
 #include <stdexcept>
 
-#include "session/ed25519.h"
-#include "session/export.h"
 #include "session/hash.hpp"
-#include "session/pro_backend.hpp"
 #include "session/sodium_array.hpp"
 #include "session/util.hpp"
 
@@ -251,78 +248,3 @@ std::pair<b32, cleared_b64> derive_subkey(
 }
 
 }  // namespace session::ed25519
-
-using namespace session;
-
-LIBSESSION_C_API bool session_ed25519_key_pair(
-        unsigned char* ed25519_pk_out, unsigned char* ed25519_sk_out) {
-    try {
-        auto [ed_pk, ed_sk] = session::ed25519::keypair();
-        std::memcpy(ed25519_pk_out, ed_pk.data(), ed_pk.size());
-        std::memcpy(ed25519_sk_out, ed_sk.data(), ed_sk.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-LIBSESSION_C_API bool session_ed25519_key_pair_seed(
-        const unsigned char* ed25519_seed,
-        unsigned char* ed25519_pk_out,
-        unsigned char* ed25519_sk_out) {
-    try {
-        auto [ed_pk, ed_sk] = session::ed25519::keypair(to_byte_span<32>(ed25519_seed));
-        std::memcpy(ed25519_pk_out, ed_pk.data(), ed_pk.size());
-        std::memcpy(ed25519_sk_out, ed_sk.data(), ed_sk.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-LIBSESSION_C_API bool session_seed_for_ed_privkey(
-        const unsigned char* ed25519_privkey, unsigned char* ed25519_seed_out) {
-    try {
-        auto result = session::ed25519::extract_seed(to_byte_span<64>(ed25519_privkey));
-        std::memcpy(ed25519_seed_out, result.data(), result.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-LIBSESSION_C_API bool session_ed25519_sign(
-        const unsigned char* ed25519_privkey,
-        const unsigned char* msg,
-        size_t msg_len,
-        unsigned char* ed25519_sig_out) {
-    try {
-        auto result = session::ed25519::sign(
-                to_byte_span<64>(ed25519_privkey), to_byte_span(msg, msg_len));
-        std::memcpy(ed25519_sig_out, result.data(), result.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-LIBSESSION_C_API bool session_ed25519_verify(
-        const unsigned char* sig,
-        const unsigned char* pubkey,
-        const unsigned char* msg,
-        size_t msg_len) {
-    return session::ed25519::verify(
-            to_byte_span<64>(sig), to_byte_span<32>(pubkey), to_byte_span(msg, msg_len));
-}
-
-LIBSESSION_C_API bool session_ed25519_pro_privkey_for_ed25519_seed(
-        const unsigned char* ed25519_seed, unsigned char* ed25519_sk_out) {
-    try {
-        auto [pub, sk] = session::ed25519::derive_subkey(
-                to_byte_span<32>(ed25519_seed), session::pro_backend::pro_subkey_domain);
-        std::memcpy(ed25519_sk_out, sk.data(), sk.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}

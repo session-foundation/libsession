@@ -60,7 +60,6 @@ add_libsession_util_library(crypto
     blinding.cpp
     crypto/ed25519.cpp
     crypto/x25519.cpp
-    curve25519.cpp
     encrypt.cpp
     hash.cpp
     multi_encrypt.cpp

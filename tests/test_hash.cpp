@@ -2,7 +2,6 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include "session/hash.h"
 #include "session/hash.hpp"
 #include "session/util.hpp"
 #include "utils.hpp"

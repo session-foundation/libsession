@@ -9,8 +9,6 @@
 
 #include <stdexcept>
 
-#include "session/export.h"
-#include "session/hash.h"
 #include "session/util.hpp"
 
 namespace {
@@ -174,30 +172,3 @@ void argon2(
 }
 
 }  // namespace session::hash::detail
-
-extern "C" {
-
-LIBSESSION_C_API bool session_hash(
-        size_t size,
-        const unsigned char* msg_in,
-        size_t msg_len,
-        const unsigned char* key_in,
-        size_t key_len,
-        unsigned char* hash_out) {
-    try {
-        std::optional<std::span<const std::byte>> key;
-
-        if (key_in && key_len)
-            key = std::span{reinterpret_cast<const std::byte*>(key_in), key_len};
-
-        hash_impl(
-                std::span{reinterpret_cast<std::byte*>(hash_out), size},
-                std::span{reinterpret_cast<const std::byte*>(msg_in), msg_len},
-                key);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-}  // extern "C"

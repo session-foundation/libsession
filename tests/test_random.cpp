@@ -2,7 +2,6 @@
 #include <cstdint>
 #include <limits>
 
-#include "session/random.h"
 #include "session/random.hpp"
 #include "utils.hpp"
 

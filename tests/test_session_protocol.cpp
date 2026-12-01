@@ -1,5 +1,4 @@
 #include <oxenc/hex.h>
-#include <session/blinding.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -851,20 +850,20 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
         cbytes32 session_blind15_sk0 = {};
         cbytes33 session_blind15_pk0 = {};
         session_blind15_pk0.data[0] = 0x15;
-        session_blind15_key_pair(
-                keys.ed_sk0.data(),
-                to_unsigned(community_pk.data()),
-                session_blind15_pk0.data + 1,
-                session_blind15_sk0.data);
+        {
+            auto [pk, sk] = session::blind15_key_pair(keys.ed_sk0, community_pk);
+            std::memcpy(session_blind15_pk0.data + 1, pk.data(), pk.size());
+            std::memcpy(session_blind15_sk0.data, sk.data(), sk.size());
+        }
 
         cbytes32 session_blind15_sk1 = {};
         cbytes33 session_blind15_pk1 = {};
         session_blind15_pk1.data[0] = 0x15;
-        session_blind15_key_pair(
-                keys.ed_sk1.data(),
-                to_unsigned(community_pk.data()),
-                session_blind15_pk1.data + 1,
-                session_blind15_sk1.data);
+        {
+            auto [pk, sk] = session::blind15_key_pair(keys.ed_sk1, community_pk);
+            std::memcpy(session_blind15_pk1.data + 1, pk.data(), pk.size());
+            std::memcpy(session_blind15_sk1.data, sk.data(), sk.size());
+        }
 
         cbytes33 recipient_pubkey = session_blind15_pk1;
         cbytes32 community_pubkey = {};
