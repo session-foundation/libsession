@@ -88,7 +88,8 @@ std::string nickname(Client& c, std::string_view sid) {
 std::string stored_nickname(Client& c, const std::string& sid) {
     return on(c, [&] {
         std::vector<std::byte> dump;
-        for (auto data : c.core.database().conn().prepared_results<sqlite::blob>(
+        auto conn = c.core.database().conn();
+        for (auto data : conn.prepared_results<sqlite::blob>(
                      "SELECT data FROM config_dumps WHERE pubkey = ? AND type = 'Contacts'",
                      c.core.globals.session_id()))
             dump.assign(data.begin(), data.end());
