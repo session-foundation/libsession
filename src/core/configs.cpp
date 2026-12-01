@@ -203,8 +203,22 @@ void Configs::_take_up(
     }
     log::info(cat, "Took up {} as another process wrote it", type);
     _set_known(key, {stored.begin(), stored.end()});
-    if (changed && std::ranges::find(_changed, ours.storage_namespace()) == _changed.end())
-        _changed.push_back(ours.storage_namespace());
+    if (changed) {
+        ++_take_ups[&ours];
+        if (std::ranges::find(_changed, ours.storage_namespace()) == _changed.end())
+            _changed.push_back(ours.storage_namespace());
+    }
+}
+
+void Configs::_confirm(const Pending& p, std::unordered_set<std::string> hashes) {
+    if (_take_ups[p.conf] != p.take_ups) {
+        log::info(
+                cat,
+                "Config push: {} took up another process's state while out, so it goes again",
+                p.conf->encryption_domain());
+        return;
+    }
+    p.conf->confirm_pushed(p.seqno, std::move(hashes));
 }
 
 void Configs::_refresh() {
@@ -575,7 +589,7 @@ void Configs::_send_push() {
         auto ns_val = static_cast<int16_t>(conf->storage_namespace());
         auto [seqno, messages, superseded] = conf->push();
 
-        pending.push_back({conf, seqno, requests.size(), messages.size()});
+        pending.push_back({conf, seqno, _take_ups[conf], requests.size(), messages.size()});
 
         for (const auto& msg : messages) {
             nlohmann::json params = {
@@ -685,7 +699,7 @@ void Configs::_send_push() {
                                     p.conf->encryption_domain());
                             continue;
                         }
-                        p.conf->confirm_pushed(p.seqno, std::move(hashes));
+                        _confirm(p, std::move(hashes));
                     }
                 } catch (const std::exception& e) {
                     log::warning(cat, "Could not read config push response: {}", e.what());
@@ -760,7 +774,7 @@ void Configs::_handle_push_response(
                         p.conf->encryption_domain());
                 continue;
             }
-            p.conf->confirm_pushed(p.seqno, std::move(hashes));
+            _confirm(p, std::move(hashes));
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Could not read config push response: {}", e.what());

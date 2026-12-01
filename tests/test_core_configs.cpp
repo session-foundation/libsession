@@ -81,7 +81,8 @@ struct PushableCore {
     TempCore core;
     MockNetwork* net = nullptr;
 
-    PushableCore() {
+    template <typename... Opts>
+    explicit PushableCore(Opts&&... opts) : core{std::forward<Opts>(opts)...} {
         net = attach_mock_network(*core);
         net->current_node.remote_pubkey[0] = std::byte{0x01};
         net->sent_requests.clear();
@@ -822,6 +823,50 @@ TEST_CASE("Configs: pushing can be switched off entirely", "[core][configs][push
         c->configs.push_enabled = true;
         c->configs.push_now();
         CHECK(c.net->sent_requests.size() == 1);
+    });
+}
+
+TEST_CASE(
+        "Configs: a push answered after taking up the other process's whole state is not confirmed",
+        "[core][configs][push][shared-db]") {
+    PushableCore a{core::shared_database{}};
+    TestHelper::on_loop(*a.core, [&] { settle_new_account(a.core); });
+    auto b = std::make_unique<core::Core>(a.core.path, core::shared_database{});
+
+    TestHelper::on_loop(*b, [&] {
+        // The other process changes the profile; the change stays in memory until its settle...
+        b->configs.user_profile().set_nts_priority(3);
+        // ...while this one also changes it, at the same seqno, then writes and pushes it...
+        TestHelper::on_loop(*a.core, [&] {
+            a->configs.user_profile().set_name("Leia");
+            a->configs.store_dumps();
+            a->configs.push_now();
+        });
+        // ...and when the other process writes, it takes that up underneath its own change, still
+        // at the same seqno, and pushes both.
+        b->configs.store_dumps();
+        b->configs.user_profile().push();
+        b->configs.store_dumps();
+    });
+
+    TestHelper::on_loop(*a.core, [&] {
+        // This process takes up the other's state whole: nothing of ours is pending, and theirs is
+        // not dirty.
+        CHECK(a->configs.user_profile().get_nts_priority() == 3);
+        CHECK(a->configs.user_profile().get_name() == "Leia");
+    });
+
+    TestHelper::on_loop(*a.core, [&] {
+        // The answer is for the message that carried only the name, which this process no longer
+        // holds.
+        a.answer({"leia-only"});
+        CHECK(a->configs.user_profile().needs_push());
+
+        // So the config is pushed again, as the message it now holds.
+        a->configs.push_now();
+        auto subs = a.subrequests();
+        REQUIRE(subs.size() == 1);
+        CHECK(subs[0]["params"]["namespace"] == 2);
     });
 }
 

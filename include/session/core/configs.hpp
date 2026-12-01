@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "component.hpp"
@@ -110,9 +111,22 @@ class Configs : public detail::CoreComponent {
     struct Pending {
         config::ConfigBase* conf;
         config::seqno_t seqno;
+        // The value of `_take_ups` for `conf` when the push was sent.
+        uint64_t take_ups;
         size_t first;
         size_t count;
     };
+
+    // How many times each config has changed by taking up another process's dump.  If a config
+    // takes up the other process's whole state while a push of ours is out, it then holds the
+    // other's message at the same seqno as ours.  State and seqno alone then cannot tell whether an
+    // answer is for the message the config now holds; this count can.
+    std::unordered_map<const config::ConfigBase*, uint64_t> _take_ups;
+
+    // Confirms `p`'s push with the hashes the swarm returned for it, unless its config has taken up
+    // another process's dump since.  In that case the message we pushed is no longer the one the
+    // config holds, so the config stays marked as needing a push, to push the message it does hold.
+    void _confirm(const Pending& p, std::unordered_set<std::string> hashes);
 
     // Queues a flush for the next turn of the loop, once however many times it is called before
     // then.  Every accessor that hands out a config calls this; see the note above them.
