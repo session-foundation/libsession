@@ -104,32 +104,27 @@ std::vector<config::ConfigBase*> Configs::all() {
 // `needs_push` is five state reads.
 
 config::UserProfile& Configs::user_profile() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_user_profile;
 }
 
 config::Contacts& Configs::contacts() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_contacts;
 }
 
 config::ConvoInfoVolatile& Configs::convo_info_volatile() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_convo_info_volatile;
 }
 
 config::UserGroups& Configs::user_groups() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_user_groups;
 }
 
 config::Local& Configs::local() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_local;
 }
 
@@ -158,91 +153,72 @@ void Configs::_slot(std::string_view type, F&& f) {
         f(_local);
 }
 
-// A stand-in storage hash for a state another process holds but has not pushed.  The config merge
-// only accepts messages, and each message needs a hash, so this placeholder fills that role.  It
-// must never be sent to a storage server, nor be mistaken for the hash of a stored message.
-static constexpr std::string_view UNPUBLISHED = "unpublished-dump:";
+std::optional<std::vector<std::byte>> Configs::_changed_dump(std::string_view type) {
+    std::optional<std::vector<std::byte>> stored;
+    auto c = conn();
+    for (auto data : c.prepared_results<sqlite::blob>(
+                 "SELECT data FROM config_dumps WHERE pubkey = ? AND type = ?",
+                 core.globals.session_id(),
+                 type))
+        stored.emplace(data.begin(), data.end());
+    auto known = _known_dumps.find(std::string{type});
+    if (!stored || (known != _known_dumps.end() && known->second == *stored))
+        return std::nullopt;
+    return stored;
+}
 
-static bool unpublished(std::string_view hash) {
-    return hash.starts_with(UNPUBLISHED);
+config::ConfigBase& Configs::_rebase(
+        std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored) {
+    auto seed = core.globals.account_seed();
+    auto known = _known_dumps.find(std::string{type});
+    std::optional<std::span<const std::byte>> base_dump;
+    if (known != _known_dumps.end())
+        base_dump = known->second;
+
+    config::ConfigBase* out = &ours;
+    try {
+        _slot(type, [&]<typename T>(std::unique_ptr<T>& slot) {
+            auto theirs = std::make_unique<T>(seed.ed25519_secret(), stored);
+            T base{seed.ed25519_secret(), base_dump};
+            bool applied = theirs->apply_changes(base, ours);
+            log::info(
+                    cat,
+                    "Took {} as another process wrote it{}",
+                    type,
+                    applied ? ", with this process's changes since on top" : "");
+            slot = std::move(theirs);  // destroys `ours`
+            out = slot.get();
+        });
+    } catch (const std::exception& e) {
+        log::warning(
+                cat, "Overwriting unreadable {} dump from another process: {}", type, e.what());
+        return ours;
+    }
+    _known_dumps[std::string{type}].assign(stored.begin(), stored.end());
+    if (std::ranges::find(_changed, out->storage_namespace()) == _changed.end())
+        _changed.push_back(out->storage_namespace());
+    return *out;
+}
+
+void Configs::_refresh() {
+    for (auto* conf : all()) {
+        std::string type{conf->encryption_domain()};
+        if (auto stored = _changed_dump(type))
+            _rebase(type, *conf, *stored);
+    }
 }
 
 void Configs::_store(config::ConfigBase& conf) {
     if (!conf.needs_dump())
         return;
 
-    auto c = conn();
     std::string type{conf.encryption_domain()};
-    std::optional<std::vector<std::byte>> now;
-    for (auto data : c.prepared_results<sqlite::blob>(
-                 "SELECT data FROM config_dumps WHERE pubkey = ? AND type = ?",
-                 core.globals.session_id(),
-                 type))
-        now.emplace(data.begin(), data.end());
-    auto known = _known_dumps.find(type);
     auto* out = &conf;
-    if (now && (known == _known_dumps.end() || known->second != *now)) {
-        // Turn their dump into the messages it would push.  If they pushed it and the push was
-        // confirmed, those messages have their real hashes.  Otherwise the state exists only in the
-        // dump, and placeholder hashes stand in for them.
-        auto seed = core.globals.account_seed();
-        std::span<const std::byte> stored{*now};
-        std::unique_ptr<config::ConfigBase> theirs;
-        try {
-            _slot(type, [&]<typename T>(std::unique_ptr<T>&) {
-                theirs = std::make_unique<T>(seed.ed25519_secret(), stored);
-            });
-        } catch (const std::exception& e) {
-            log::warning(
-                    cat, "Overwriting unreadable {} dump from another process: {}", type, e.what());
-        }
-        auto hashes = theirs ? theirs->curr_hashes() : std::unordered_set<std::string>{};
-        bool published = theirs && theirs->is_clean();
-        std::vector<std::pair<std::string, std::vector<std::byte>>> incoming;
-        if (theirs) {
-            auto [seqno, msgs, obsolete] = theirs->push();
-            published = published && hashes.size() == msgs.size();
-            auto h = hashes.begin();
-            for (auto& msg : msgs)
-                incoming.emplace_back(
-                        published ? *h++ : "{}{}"_format(UNPUBLISHED, incoming.size()),
-                        std::move(msg));
-        }
+    if (auto stored = _changed_dump(type))
+        out = &_rebase(type, conf, *stored);
 
-        auto before = conf.seqno();
-        if (!incoming.empty()) {
-            conf.merge(incoming);
-            log::info(cat, "Merged {} written by another process before writing ours", type);
-        } else if (theirs) {
-            log::warning(cat, "Overwriting {} written by another process: it cannot merge", type);
-        }
-
-        // If their state already contained everything in ours, the merge adopts it as if it were
-        // stored on the swarm, which an unpushed state is not.  Their dump records what it really
-        // is, so load that instead.
-        bool rebuilt = std::ranges::any_of(conf.curr_hashes(), unpublished);
-        if (rebuilt)  // destroys `conf`
-            _slot(type, [&]<typename T>(std::unique_ptr<T>& slot) {
-                slot = std::make_unique<T>(seed.ed25519_secret(), stored);
-                out = slot.get();
-            });
-        if ((rebuilt || out->seqno() != before) &&
-            std::ranges::find(_changed, out->storage_namespace()) == _changed.end())
-            _changed.push_back(out->storage_namespace());
-    }
-
-    // Once a dirty state is in the stored dump, the other process can see it and may build on it.
-    // Changing it further would give it a new hash at the same seqno, and the other process's copy
-    // of the old version would then replay its stale values over ours.  Turning it into a message
-    // now prevents that: the next change starts a new seqno.  The call to push() also returns the
-    // hashes this message replaces, which the real push then deletes.
-    if (out->is_dirty()) {
-        auto [seqno, msgs, obsolete] = out->push();
-        auto& held = _obsolete[type];
-        held.insert(held.end(), obsolete.begin(), obsolete.end());
-    }
     auto dump = out->dump();
-    c.prepared_exec(
+    conn().prepared_exec(
             R"(
 INSERT INTO config_dumps (pubkey, type, data) VALUES (?, ?, ?)
 ON CONFLICT (pubkey, type) DO UPDATE SET data = excluded.data
@@ -253,25 +229,29 @@ ON CONFLICT (pubkey, type) DO UPDATE SET data = excluded.data
     _known_dumps[type] = std::move(dump);
 }
 
+template <typename F>
+void Configs::_in_write_transaction(F&& f) {
+    // If the caller already has a transaction open, join it: begin_immediate() cannot open a second
+    // one on the same thread.
+    auto c = conn();
+    if (!sqlite3_get_autocommit(c.sql.getHandle()))
+        return f();
+    auto tx = c.begin_immediate();
+    f();
+    tx.commit();
+}
+
 void Configs::store_dumps() {
     auto confs = all();
     if (std::ranges::none_of(confs, [](auto* conf) { return conf->needs_dump(); }))
         return;
 
     // One write transaction covers every comparison and write in _store: a comparison is worthless
-    // if another process can write between it and our write.  If the caller already has a
-    // transaction open, this joins it, because begin_immediate() cannot open a second one on the
-    // same thread.
-    auto c = conn();
-    auto store = [&] {
+    // if another process can write between it and our write.
+    _in_write_transaction([&] {
         for (auto* conf : confs)
             _store(*conf);
-    };
-    if (!sqlite3_get_autocommit(c.sql.getHandle()))
-        return store();
-    auto tx = c.begin_immediate();
-    store();
-    tx.commit();
+    });
 }
 
 Configs::Batch::Batch(Configs& configs) : _configs{configs} {
@@ -347,10 +327,24 @@ void Configs::merge(config::Namespace ns, std::span<const SwarmMessage> messages
 
     // The returned hash set says which messages parsed, not whether any of them mattered -- a stale
     // config counts as parsed.  The seqno is what actually moves when a merge changes something.
-    auto before = conf->seqno();
-    auto accepted = conf->merge(incoming);
-    if (conf->seqno() != before && std::ranges::find(_changed, ns) == _changed.end())
-        _changed.push_back(ns);
+    //
+    // Taking up what another process wrote, merging, and writing the result all happen in one write
+    // transaction.  That way the merge applies to the latest state, and nothing else is written in
+    // between.  It matters because a notification extension merges what a push brought in while the
+    // app may be running.
+    std::unordered_set<std::string> accepted;
+    _in_write_transaction([&] {
+        std::string type{conf->encryption_domain()};
+        if (auto stored = _changed_dump(type))
+            conf = &_rebase(type, *conf, *stored);
+        auto before = conf->seqno();
+        accepted = conf->merge(incoming);
+        if (conf->seqno() != before && std::ranges::find(_changed, ns) == _changed.end())
+            _changed.push_back(ns);
+        // Written now rather than when a held batch ends: the transaction cannot outlast this call,
+        // because the caller's other writes on this thread would have to nest inside it.
+        _store(*conf);
+    });
 
     log::debug(
             cat,
@@ -396,6 +390,23 @@ bool Configs::needs_push() {
 // rather than a chosen figure: a config is what a device that has been away comes back to, so there
 // is nothing to be gained by expiring it sooner.
 static constexpr auto CONFIG_TTL = 30 * 24h;
+
+void Configs::_hand_out() {
+    _load();
+    // At the first config handed out in a turn of the loop (the one that schedules the settle),
+    // take up whatever another process sharing the database has written since, so reads and changes
+    // start from that.  If the other process writes again after this, `_store` takes that up when
+    // we write.
+    if (!_settle_scheduled && core._constructed) {
+        try {
+            _refresh();
+        } catch (const std::exception& e) {
+            log::warning(
+                    cat, "Could not check for config changes another process made: {}", e.what());
+        }
+    }
+    _schedule_settle();
+}
 
 void Configs::_schedule_settle() {
     // Not while Core is still being built.  The loop thread is already running by then, but the
@@ -490,6 +501,10 @@ void Configs::_send_push() {
         return;
     }
 
+    // Take up whatever another process sharing the database has written since, so this pushes the
+    // latest state, not one the other process has already replaced or pushed itself.
+    _refresh();
+
     auto now_ms = epoch_ms(clock_now_ms());
     auto pubkey_hex = core.globals.session_id_hex();
     auto ed25519_hex = core.globals.pubkey_ed25519().hex();
@@ -512,7 +527,7 @@ void Configs::_send_push() {
         auto ns_val = static_cast<int16_t>(conf->storage_namespace());
         auto [seqno, messages, superseded] = conf->push();
 
-        pending.push_back({conf, seqno, requests.size(), messages.size()});
+        pending.push_back({conf->storage_namespace(), seqno, requests.size(), messages.size()});
 
         for (const auto& msg : messages) {
             nlohmann::json params = {
@@ -528,14 +543,7 @@ void Configs::_send_push() {
             requests.push_back({{"method", "store"}, {"params", std::move(params)}});
         }
 
-        // Add the hashes `_store` made obsolete when it turned this config into a message, leaving
-        // out the placeholder hashes: the states they stand for were never stored anywhere.
-        auto& held = _obsolete[std::string{conf->encryption_domain()}];
-        superseded.insert(superseded.end(), held.begin(), held.end());
-        held.clear();
-        for (auto& hash : superseded)
-            if (!unpublished(hash))
-                obsolete.push_back(std::move(hash));
+        obsolete.insert(obsolete.end(), superseded.begin(), superseded.end());
     }
 
     if (pending.empty())
@@ -600,6 +608,9 @@ void Configs::_send_push() {
                     }
 
                     for (const auto& p : pending) {
+                        auto* conf = for_namespace(p.ns);
+                        if (!conf)
+                            continue;
                         std::unordered_set<std::string> hashes;
                         bool stored = true;
                         for (size_t i = p.first; stored && i < p.first + p.count; i++) {
@@ -626,10 +637,10 @@ void Configs::_send_push() {
                             log::warning(
                                     cat,
                                     "Config push: {} was not stored, leaving it dirty",
-                                    p.conf->encryption_domain());
+                                    conf->encryption_domain());
                             continue;
                         }
-                        p.conf->confirm_pushed(p.seqno, std::move(hashes));
+                        conf->confirm_pushed(p.seqno, std::move(hashes));
                     }
                 } catch (const std::exception& e) {
                     log::warning(cat, "Could not read config push response: {}", e.what());
@@ -675,6 +686,9 @@ void Configs::_handle_push_response(
         }
 
         for (const auto& p : pending) {
+            auto* conf = for_namespace(p.ns);
+            if (!conf)
+                continue;
             std::unordered_set<std::string> hashes;
             bool stored = true;
             for (size_t i = p.first; stored && i < p.first + p.count; i++) {
@@ -701,10 +715,10 @@ void Configs::_handle_push_response(
                 log::warning(
                         cat,
                         "Config push: {} was not stored, leaving it dirty",
-                        p.conf->encryption_domain());
+                        conf->encryption_domain());
                 continue;
             }
-            p.conf->confirm_pushed(p.seqno, std::move(hashes));
+            conf->confirm_pushed(p.seqno, std::move(hashes));
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Could not read config push response: {}", e.what());

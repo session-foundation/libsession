@@ -142,10 +142,9 @@ TEST_CASE(
 }
 
 TEST_CASE(
-        "Shared database: a stale copy written by the app keeps what the extension merged",
+        "Shared database: the app takes up what the extension merged, and keeps it",
         "[client][configs][shared-db]") {
-    // Both are open at once, as the app and its extension are while the app is in front.  The app
-    // then writes the stale copy it loaded earlier.
+    // Both are open at once, as the app and its extension are while the app is in front.
     TempClient app;
     app->set_display_name("Before", await);
     auto from_other = profile_from_another_device(
@@ -155,11 +154,43 @@ TEST_CASE(
         merge_profile(*ext, from_other);
         on(*ext, [&] { ext->core.configs.store_dumps(); });
     }
-    CHECK(profile_name(*app) == "Before");
+    // The app takes this up the next time it uses the config, without waiting until it writes a
+    // change of its own.
+    CHECK(profile_name(*app) == "Renamed elsewhere");
 
     change(*app, [&] { app->core.configs.user_profile().set_nts_priority(3); });
     app.reopen();
     CHECK(profile_name(*app) == "Renamed elsewhere");
+}
+
+TEST_CASE(
+        "Shared database: a change still in memory when the other process writes keeps both",
+        "[client][configs][shared-db]") {
+    TempClient app;
+    app->set_display_name("Before", await);
+    auto ext = std::make_unique<Client>(app.path);
+
+    on(*app, [&] {
+        // The app makes a change but has not written it yet; the settle writes it on a later
+        // turn...
+        app->core.configs.user_profile().set_nts_priority(3);
+        // ...and meanwhile the extension writes a change of its own, built on the state the app
+        // last wrote.
+        on(*ext, [&] {
+            ext->core.configs.user_profile().set_name("From the extension");
+            ext->core.configs.store_dumps();
+        });
+    });
+
+    // The app's write took the extension's state and put its own change on top of it.
+    CHECK(profile_name(*app) == "From the extension");
+    CHECK(profile(*app).priority == 3);
+    CHECK(profile_name(*ext) == "From the extension");
+    CHECK(profile(*ext).priority == 3);
+    ext.reset();
+    app.reopen();
+    CHECK(profile_name(*app) == "From the extension");
+    CHECK(profile(*app).priority == 3);
 }
 
 TEST_CASE(

@@ -1265,6 +1265,25 @@ class ConfigBase : public ConfigSig {
     /// - `msg_hashes` -- unordered set of message hashes that were pushed.
     virtual void confirm_pushed(seqno_t seqno, std::unordered_set<std::string> msg_hashes);
 
+    /// API: base/ConfigBase::apply_changes
+    ///
+    /// Applies to this config, as a local change, the difference between `base` and `changed`:
+    /// every value that `changed` set, replaced or removed relative to `base` is set, replaced or
+    /// removed here, and nothing else is touched.
+    ///
+    /// With a shared database, this config is the dump the other process wrote, `base` is the dump
+    /// this process last read or wrote, and `changed` is this process's state now.  The result is
+    /// their state with our changes on top.
+    ///
+    /// Inputs:
+    /// - `base` -- the state `changed` started from
+    /// - `changed` -- the state whose changes are applied
+    ///
+    /// Outputs:
+    /// - `bool` -- false when `changed` is the same as `base`, in which case nothing changes and
+    ///   the seqno does not move
+    bool apply_changes(const ConfigBase& base, const ConfigBase& changed);
+
     /// API: base/ConfigBase::dump
     ///
     /// Returns a dump of the current state for storage in the database; this value would get passed

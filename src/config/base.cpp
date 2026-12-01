@@ -50,6 +50,14 @@ void ConfigBase::set_state(ConfigState s) {
     _needs_dump = true;
 }
 
+bool ConfigBase::apply_changes(const ConfigBase& base, const ConfigBase& changed) {
+    // Compare before calling dirty(), so that when there is nothing to apply, the seqno does not
+    // move.
+    if (base._config->data() == changed._config->data())
+        return false;
+    return dirty().apply_changes(base._config->data(), changed._config->data());
+}
+
 MutableConfigMessage& ConfigBase::dirty() {
     if (_state != ConfigState::Dirty) {
         set_state(ConfigState::Dirty);

@@ -64,15 +64,11 @@ class Configs : public detail::CoreComponent {
 
     bool _loaded = false;
 
-    // Each config's dump as this process last loaded or wrote it, keyed by type.  An app and its
-    // notification extension can share one database, and each keeps its own copy of the configs in
-    // memory.  If the stored dump no longer matches the one here, the other process wrote it.
+    // Each config's dump as this process last loaded, took up or wrote it, keyed by type.  An app
+    // and its notification extension can share one database, and each keeps its own copy of the
+    // configs in memory.  If the stored dump no longer matches the one here, the other process
+    // wrote it.
     std::unordered_map<std::string, std::vector<std::byte>> _known_dumps;
-
-    // Message hashes that `_store` made obsolete when it turned a dirty config into a message,
-    // keyed by type.  That config's next push asks the swarm to delete them.  Held in memory only:
-    // if this process exits first, those messages stay on the swarm until they expire.
-    std::unordered_map<std::string, std::vector<std::string>> _obsolete;
 
     // Depth of nested Batch guards.
     int _batch_depth = 0;
@@ -100,8 +96,12 @@ class Configs : public detail::CoreComponent {
 
     // Which subrequests belong to which config, so that a result can be matched back to the config
     // whose push produced it.  A sequence answers positionally, so this is the only link.
+    //
+    // Keyed by namespace rather than by pointer, because taking up another process's dump can
+    // replace a config object while its push is in flight.  The answer then goes to whichever
+    // object is current, and its `confirm_pushed` ignores a seqno it has already moved past.
     struct Pending {
-        config::ConfigBase* conf;
+        config::Namespace ns;
         config::seqno_t seqno;
         size_t first;
         size_t count;
@@ -132,9 +132,37 @@ class Configs : public detail::CoreComponent {
     void _load();
 
     // Writes `conf`'s dump if it has changed since the last write.  If another process wrote that
-    // dump in the meantime, its changes are merged in first, so writing ours does not erase them.
-    // Must run inside the write transaction that `store_dumps` holds.
+    // dump in the meantime, `_rebase` first takes their state and puts our changes on top, so
+    // writing ours does not erase theirs.  Must run inside a write transaction.
     void _store(config::ConfigBase& conf);
+
+    // The stored dump of `type`, if another process has changed it since this one last read or
+    // wrote it.
+    std::optional<std::vector<std::byte>> _changed_dump(std::string_view type);
+
+    // Replaces `ours` with `stored`, the dump another process wrote for config `type`, then
+    // reapplies the changes `ours` made since this process last read or wrote that dump.  Nothing
+    // either process changed is lost, and no seqno moves except the one our own change moves.
+    //
+    // Destroys `ours` and returns the config now held.
+    //
+    // Call it inside a write transaction, so the other process cannot write again before our write
+    // lands.  It is safe without one in two cases: when we have no unsaved changes, and when our
+    // next write checks for a newer dump and rebases onto that too.
+    config::ConfigBase& _rebase(
+            std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored);
+
+    // Runs `_rebase` for every config whose stored dump another process has changed.
+    void _refresh();
+
+    // Runs `f` in an IMMEDIATE write transaction, or in the caller's if one is open.
+    template <typename F>
+    void _in_write_transaction(F&& f);
+
+    // What every accessor does before handing out a config: loads the configs, takes up another
+    // process's changes (at the first config handed out in each turn of the loop), and schedules
+    // the settle.
+    void _hand_out();
 
     // Calls `f` with the member holding the config whose dump is stored as `type`, if any.
     template <typename F>
@@ -194,8 +222,9 @@ class Configs : public detail::CoreComponent {
     /// arrive with no such boundary to see.
     ///
     /// Nests: `merge()` holds one itself, so a caller already holding one across several merges
-    /// still gets a single flush at the end.  Neither copyable nor movable, so it cannot outlive
-    /// the scope it was declared in.
+    /// still gets a single flush at the end.  A merge is the exception: it writes its config at
+    /// once, inside the transaction where it took up the stored dump.  Only local changes are held
+    /// back.  Neither copyable nor movable, so it cannot outlive the scope it was declared in.
     class Batch {
         Configs& _configs;
 
@@ -213,10 +242,8 @@ class Configs : public detail::CoreComponent {
     ///
     /// Another process using the same database may have written a dump since this one loaded or
     /// wrote it.  So each stored dump is compared with the last one this process saw, and if it
-    /// changed, it is merged into ours before ours is written.  All of this happens in one
-    /// IMMEDIATE transaction, so no other write can land between the comparison and ours.  A
-    /// process that never writes a config keeps its own copy of it until it next writes that
-    /// config, or is opened again.
+    /// changed, our changes are put on top of it before ours is written.  All of this happens in
+    /// one IMMEDIATE transaction, so no other write can land between the comparison and ours.
     void store_dumps();
 
     /// Whether any config holds changes that have not reached the swarm.

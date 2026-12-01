@@ -455,6 +455,15 @@ bool MutableConfigMessage::prune() {
     return prune_(data_).second;
 }
 
+bool MutableConfigMessage::apply_changes(const dict& base, const dict& changed) {
+    auto d = diff_impl(base, changed);
+    if (!d)
+        return false;
+    apply_diff(data_, *d, changed);
+    prune_(data_);
+    return true;
+}
+
 // Called immediately after being copy-constructed from the source object to do the required
 // modifications to increment it.
 void MutableConfigMessage::increment_impl() {

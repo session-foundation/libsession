@@ -346,6 +346,12 @@ class MutableConfigMessage : public ConfigMessage {
     /// pruning.
     bool prune();
 
+    /// Applies to this data the changes that take `base` to `changed`, the way a merge applies a
+    /// diff: values that `changed` set or replaced are copied in, and values it removed are removed
+    /// here.  Values it did not touch are left as they are.  Returns false, changing nothing, when
+    /// `changed` is the same as `base`.
+    bool apply_changes(const dict& base, const dict& changed);
+
     /// Calculates the hash of the current message.
     const hash_t& hash() override;
 

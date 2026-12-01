@@ -268,15 +268,19 @@ TEST_CASE("Configs: a batch holds back the dump", "[core][configs]") {
 
         {
             auto held = c->configs.batch();
-            c->receive_messages(profile, config::Namespace::Contacts, true);
-
-            // The merge landed, but writing it out is deferred: nothing reads a half-processed
+            // A local change is held back until the batch ends, so nothing reads a half-processed
             // batch.
-            CHECK(c->configs.contacts().size() == 1);
+            c->configs.local().set_setting("some_toggle", true);
             CHECK(stored_dumps(c) == 1);
+
+            // A merge is written at once, inside the transaction where it took up the stored dump,
+            // since that transaction cannot stay open for the rest of the batch.
+            c->receive_messages(profile, config::Namespace::Contacts, true);
+            CHECK(c->configs.contacts().size() == 1);
+            CHECK(stored_dumps(c) == 2);
         }
 
-        CHECK(stored_dumps(c) == 2);
+        CHECK(stored_dumps(c) == 3);
     });
 }
 
@@ -346,13 +350,29 @@ TEST_CASE("Configs: a conflicting merge at our own seqno is reported", "[core][c
     ChangeWatcher w;
     TempCore c{w.callbacks()};
 
-    // Our config can be in either of two states when theirs arrives, and _merge takes a different
-    // path for each: Dirty means the change has not been serialised into a message at all, so
-    // nothing else can have built on it; Waiting means a message exists and has gone to the swarm,
-    // so another device may well have seen it.  A generator rather than sections, so that this
-    // composes with the sections below into all four combinations rather than replacing them.
+    // A local change of our own, at some seqno.
+    //
+    // Split into several loop jobs rather than one: the GENERATE and SECTION below must stay at
+    // test scope, because Catch2 re-runs the test case for each of them.
+    auto our_seqno = TestHelper::on_loop(*c, [&] {
+        c->configs.contacts().set(
+                c->configs.contacts().get_or_construct("05" + std::string(64, 'a')));
+        return c->configs.contacts().seqno();
+    });
+
+    // Our config can be in either of two states here, and _merge handles each differently.  Dirty
+    // means the change has not been turned into a message yet, so nothing else can have built on
+    // it.  Waiting means a message exists and has gone to the swarm, so another device may well
+    // have seen it.  This uses a generator rather than sections so that it combines with the
+    // sections below into all four combinations, rather than replacing them.
     const bool already_a_message = GENERATE(false, true);
     CAPTURE(already_a_message);
+    TestHelper::on_loop(*c, [&] {
+        if (already_a_message)
+            c->configs.contacts().push();
+        REQUIRE(c->configs.contacts().is_dirty() == !already_a_message);
+        REQUIRE(c->configs.contacts().seqno() == our_seqno);
+    });
 
     // Another device changed things from the same starting point, so its push carries the *same*
     // seqno as ours with different contents.  Both shapes of disagreement are worth covering: one
@@ -371,19 +391,7 @@ TEST_CASE("Configs: a conflicting merge at our own seqno is reported", "[core][c
         expected_contacts = 2;
     }
 
-    // All of this runs in one job on the loop.  A settle runs on a later turn and writes the dump,
-    // which turns a dirty config into a message (see `Configs::_store`), so the config would not
-    // stay Dirty past that point.
     TestHelper::on_loop(*c, [&] {
-        // A local change of our own, at some seqno.
-        c->configs.contacts().set(
-                c->configs.contacts().get_or_construct("05" + std::string(64, 'a')));
-        auto our_seqno = c->configs.contacts().seqno();
-        if (already_a_message)
-            c->configs.contacts().push();
-        REQUIRE(c->configs.contacts().is_dirty() == !already_a_message);
-        REQUIRE(c->configs.contacts().seqno() == our_seqno);
-
         std::vector<std::vector<std::byte>> pushed;
         {
             auto seed = c->globals.account_seed();
