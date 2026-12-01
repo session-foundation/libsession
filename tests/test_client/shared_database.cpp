@@ -1,6 +1,7 @@
 // Two Clients on one database, like an app and its notification or share extension.  Each is a Core
 // with its own connection pool and its own configs in memory; they share nothing but the file.
 
+#include <session/config/local.hpp>
 #include <session/config/user_groups.hpp>
 
 #include "config_helpers.hpp"
@@ -211,6 +212,64 @@ TEST_CASE(
         on(*ext, [&] { ext->core.configs.store_dumps(); });
     }
     CHECK(profile_name(*app) == "Before");
+}
+
+TEST_CASE(
+        "Shared database: taking up each other's unpushed changes moves the seqno once",
+        "[client][configs][shared-db]") {
+    TempClient a{SHARED};
+    published_baseline(*a);
+    auto b = std::make_unique<Client>(a.path, SHARED);
+    auto seqno = [](Client& c) {
+        return on(c, [&] { return c.core.configs.user_profile().seqno(); });
+    };
+    auto start = seqno(*a);
+
+    // Six changes within one push window, alternating between the processes, each taking up the
+    // other's dirty dump before making its own change.  That is as many changes as the merge's lag,
+    // which moving the seqno on every take-up would exceed.
+    for (int i = 1; i <= 6; i++) {
+        auto& c = i % 2 ? *a : *b;
+        change(c, [&] { c.core.configs.user_profile().set_nts_priority(i); });
+    }
+
+    CHECK(seqno(*a) == start + 1);
+    CHECK(seqno(*b) == start + 1);
+    CHECK(profile(*a).priority == 6);
+    CHECK(profile(*b).priority == 6);
+}
+
+TEST_CASE(
+        "Shared database: a write that rolls back leaves the change to be written again",
+        "[client][configs][shared-db]") {
+    TempClient app{SHARED};
+    app->set_display_name("Before", await);
+    auto ext = std::make_unique<Client>(app.path, SHARED);
+    change(*ext, [&] { ext->core.configs.user_profile().set_nts_priority(2); });
+
+    on(*app, [&] {
+        auto& cf = app->core.configs;
+        cf.user_profile().set_name("Unwritten");
+        cf.local().set_setting("some_toggle", true);
+        // Local's dump is written after UserProfile's, in the same transaction.  Make Local's write
+        // fail, so the transaction rolls back UserProfile's too: neither counts as written.
+        auto c = app->core.database().conn();
+        for (auto when : {"INSERT", "UPDATE"})
+            c.sql.exec(fmt::format(
+                    "CREATE TEMP TRIGGER no_local_{0} BEFORE {0} ON config_dumps "
+                    "WHEN NEW.type = 'Local' BEGIN SELECT RAISE(ABORT, 'no dump'); END",
+                    when));
+        CHECK_THROWS(cf.store_dumps());
+        c.sql.exec("DROP TRIGGER no_local_INSERT");
+        c.sql.exec("DROP TRIGGER no_local_UPDATE");
+        CHECK(cf.user_profile().needs_dump());
+        cf.store_dumps();
+    });
+
+    ext.reset();
+    app.reopen(SHARED);
+    CHECK(profile_name(*app) == "Unwritten");
+    CHECK(profile(*app).priority == 2);
 }
 
 TEST_CASE(

@@ -75,6 +75,12 @@ class Configs : public detail::CoreComponent {
     // wrote it.
     std::unordered_map<std::string, std::vector<std::byte>> _known_dumps;
 
+    // While a write transaction that this process opened is still open, this holds two things: the
+    // dumps it has recorded as known, which go into `_known_dumps` when it commits, and the configs
+    // whose dumps it wrote, which are marked as needing a dump again if it rolls back.
+    std::optional<std::unordered_map<std::string, std::vector<std::byte>>> _known_pending;
+    std::vector<config::ConfigBase*> _written;
+
     // Depth of nested Batch guards.
     int _batch_depth = 0;
 
@@ -101,12 +107,8 @@ class Configs : public detail::CoreComponent {
 
     // Which subrequests belong to which config, so that a result can be matched back to the config
     // whose push produced it.  A sequence answers positionally, so this is the only link.
-    //
-    // Keyed by namespace rather than by pointer, because taking up another process's dump can
-    // replace a config object while its push is in flight.  The answer then goes to whichever
-    // object is current, and its `confirm_pushed` ignores a seqno it has already moved past.
     struct Pending {
-        config::Namespace ns;
+        config::ConfigBase* conf;
         config::seqno_t seqno;
         size_t first;
         size_t count;
@@ -137,27 +139,34 @@ class Configs : public detail::CoreComponent {
     void _load();
 
     // Writes `conf`'s dump if it has changed since the last write.  If another process wrote that
-    // dump in the meantime, `_rebase` first takes their state and puts our changes on top, so
-    // writing ours does not erase theirs.  Must run inside a write transaction.
+    // dump in the meantime, `_take_up` takes theirs up first, so writing ours does not erase
+    // theirs.  With a shared database, this must run inside a write transaction.
     void _store(config::ConfigBase& conf);
 
     // The stored dump of `type`, if another process has changed it since this one last read or
     // wrote it.
     std::optional<std::vector<std::byte>> _changed_dump(std::string_view type);
 
-    // Replaces `ours` with `stored`, the dump another process wrote for config `type`, then
-    // reapplies the changes `ours` made since this process last read or wrote that dump.  Nothing
-    // either process changed is lost, and no seqno moves except the one our own change moves.
+    // Merges a dump another process wrote into this process's copy of the same config.
     //
-    // Destroys `ours` and returns the config now held.
+    // `type` names the config, `ours` is this process's copy of it, and `stored` is the dump the
+    // other process wrote.  The result is their state with our unsaved changes kept on top: the
+    // changes made since this process last read or wrote that dump (see `ConfigBase::take_up`).
     //
     // Call it inside a write transaction, so the other process cannot write again before our write
     // lands.  It is safe without one in two cases: when we have no unsaved changes, and when our
-    // next write checks for a newer dump and rebases onto that too.
-    config::ConfigBase& _rebase(
+    // next write checks for a newer dump and takes that up too.
+    void _take_up(
             std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored);
 
-    // Runs `_rebase` for every config whose stored dump another process has changed.
+    // The dump of `type` as this process last read, took up or wrote it, or null if there is none.
+    const std::vector<std::byte>* _known(const std::string& type) const;
+
+    // Records `dump` as the known dump for `type`.  That happens at once, or, inside a write
+    // transaction this process opened (`_in_write_transaction`), when that transaction commits.
+    void _set_known(const std::string& type, std::vector<std::byte> dump);
+
+    // Runs `_take_up` for every config whose stored dump another process has changed.
     void _refresh();
 
     // Runs `f` in an IMMEDIATE write transaction, or in the caller's if one is open.

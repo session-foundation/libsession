@@ -153,6 +153,18 @@ void Configs::_slot(std::string_view type, F&& f) {
         f(_local);
 }
 
+const std::vector<std::byte>* Configs::_known(const std::string& type) const {
+    if (_known_pending)
+        if (auto it = _known_pending->find(type); it != _known_pending->end())
+            return &it->second;
+    auto it = _known_dumps.find(type);
+    return it == _known_dumps.end() ? nullptr : &it->second;
+}
+
+void Configs::_set_known(const std::string& type, std::vector<std::byte> dump) {
+    (_known_pending ? *_known_pending : _known_dumps)[type] = std::move(dump);
+}
+
 std::optional<std::vector<std::byte>> Configs::_changed_dump(std::string_view type) {
     if (!_shared)
         return std::nullopt;
@@ -163,43 +175,36 @@ std::optional<std::vector<std::byte>> Configs::_changed_dump(std::string_view ty
                  core.globals.session_id(),
                  type))
         stored.emplace(data.begin(), data.end());
-    auto known = _known_dumps.find(std::string{type});
-    if (!stored || (known != _known_dumps.end() && known->second == *stored))
+    auto* known = _known(std::string{type});
+    if (!stored || (known && *known == *stored))
         return std::nullopt;
     return stored;
 }
 
-config::ConfigBase& Configs::_rebase(
+void Configs::_take_up(
         std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored) {
     auto seed = core.globals.account_seed();
-    auto known = _known_dumps.find(std::string{type});
+    std::string key{type};
     std::optional<std::span<const std::byte>> base_dump;
-    if (known != _known_dumps.end())
-        base_dump = known->second;
+    if (auto* known = _known(key))
+        base_dump = *known;
 
-    config::ConfigBase* out = &ours;
+    bool changed = false;
     try {
-        _slot(type, [&]<typename T>(std::unique_ptr<T>& slot) {
-            auto theirs = std::make_unique<T>(seed.ed25519_secret(), stored);
+        _slot(type, [&]<typename T>(std::unique_ptr<T>&) {
+            T theirs{seed.ed25519_secret(), stored};
             T base{seed.ed25519_secret(), base_dump};
-            bool applied = theirs->apply_changes(base, ours);
-            log::info(
-                    cat,
-                    "Took {} as another process wrote it{}",
-                    type,
-                    applied ? ", with this process's changes since on top" : "");
-            slot = std::move(theirs);  // destroys `ours`
-            out = slot.get();
+            changed = ours.take_up(theirs, base);
         });
     } catch (const std::exception& e) {
         log::warning(
                 cat, "Overwriting unreadable {} dump from another process: {}", type, e.what());
-        return ours;
+        return;
     }
-    _known_dumps[std::string{type}].assign(stored.begin(), stored.end());
-    if (std::ranges::find(_changed, out->storage_namespace()) == _changed.end())
-        _changed.push_back(out->storage_namespace());
-    return *out;
+    log::info(cat, "Took up {} as another process wrote it", type);
+    _set_known(key, {stored.begin(), stored.end()});
+    if (changed && std::ranges::find(_changed, ours.storage_namespace()) == _changed.end())
+        _changed.push_back(ours.storage_namespace());
 }
 
 void Configs::_refresh() {
@@ -208,7 +213,7 @@ void Configs::_refresh() {
     for (auto* conf : all()) {
         std::string type{conf->encryption_domain()};
         if (auto stored = _changed_dump(type))
-            _rebase(type, *conf, *stored);
+            _take_up(type, *conf, *stored);
     }
 }
 
@@ -217,11 +222,12 @@ void Configs::_store(config::ConfigBase& conf) {
         return;
 
     std::string type{conf.encryption_domain()};
-    auto* out = &conf;
     if (auto stored = _changed_dump(type))
-        out = &_rebase(type, conf, *stored);
+        _take_up(type, conf, *stored);
 
-    auto dump = out->dump();
+    auto dump = conf.dump();
+    if (_known_pending)
+        _written.push_back(&conf);
     conn().prepared_exec(
             R"(
 INSERT INTO config_dumps (pubkey, type, data) VALUES (?, ?, ?)
@@ -230,23 +236,45 @@ ON CONFLICT (pubkey, type) DO UPDATE SET data = excluded.data
             core.globals.session_id(),
             type,
             dump);
-    _known_dumps[type] = std::move(dump);
+    _set_known(type, std::move(dump));
 }
 
 template <typename F>
 void Configs::_in_write_transaction(F&& f) {
     // If the caller already has a transaction open, join it: begin_immediate() cannot open a second
-    // one on the same thread.
+    // one on the same thread.  What this records as written then counts at once, since only the
+    // caller knows whether its transaction commits.
     auto c = conn();
     if (!sqlite3_get_autocommit(c.sql.getHandle()))
         return f();
-    auto tx = c.begin_immediate();
-    f();
-    tx.commit();
+
+    // Otherwise, hold what this records until the commit: a dump that never reached the database
+    // must not count as known, or as dumped.
+    _known_pending.emplace();
+    try {
+        auto tx = c.begin_immediate();
+        f();
+        tx.commit();
+    } catch (...) {
+        for (auto* conf : _written)
+            conf->dump_lost();
+        _written.clear();
+        _known_pending.reset();
+        throw;
+    }
+    for (auto& [type, dump] : *_known_pending)
+        _known_dumps[type] = std::move(dump);
+    _written.clear();
+    _known_pending.reset();
 }
 
 void Configs::store_dumps() {
     auto confs = all();
+    if (!_shared) {
+        for (auto* conf : confs)
+            _store(*conf);
+        return;
+    }
     if (std::ranges::none_of(confs, [](auto* conf) { return conf->needs_dump(); }))
         return;
 
@@ -349,7 +377,7 @@ void Configs::merge(config::Namespace ns, std::span<const SwarmMessage> messages
         _in_write_transaction([&] {
             std::string type{conf->encryption_domain()};
             if (auto stored = _changed_dump(type))
-                conf = &_rebase(type, *conf, *stored);
+                _take_up(type, *conf, *stored);
             merge_in();
             // Written now rather than when a held batch ends: the transaction cannot outlast this
             // call, because the caller's other writes on this thread would have to nest inside it.
@@ -537,7 +565,7 @@ void Configs::_send_push() {
         auto ns_val = static_cast<int16_t>(conf->storage_namespace());
         auto [seqno, messages, superseded] = conf->push();
 
-        pending.push_back({conf->storage_namespace(), seqno, requests.size(), messages.size()});
+        pending.push_back({conf, seqno, requests.size(), messages.size()});
 
         for (const auto& msg : messages) {
             nlohmann::json params = {
@@ -618,9 +646,6 @@ void Configs::_send_push() {
                     }
 
                     for (const auto& p : pending) {
-                        auto* conf = for_namespace(p.ns);
-                        if (!conf)
-                            continue;
                         std::unordered_set<std::string> hashes;
                         bool stored = true;
                         for (size_t i = p.first; stored && i < p.first + p.count; i++) {
@@ -647,10 +672,10 @@ void Configs::_send_push() {
                             log::warning(
                                     cat,
                                     "Config push: {} was not stored, leaving it dirty",
-                                    conf->encryption_domain());
+                                    p.conf->encryption_domain());
                             continue;
                         }
-                        conf->confirm_pushed(p.seqno, std::move(hashes));
+                        p.conf->confirm_pushed(p.seqno, std::move(hashes));
                     }
                 } catch (const std::exception& e) {
                     log::warning(cat, "Could not read config push response: {}", e.what());
@@ -696,9 +721,6 @@ void Configs::_handle_push_response(
         }
 
         for (const auto& p : pending) {
-            auto* conf = for_namespace(p.ns);
-            if (!conf)
-                continue;
             std::unordered_set<std::string> hashes;
             bool stored = true;
             for (size_t i = p.first; stored && i < p.first + p.count; i++) {
@@ -725,10 +747,10 @@ void Configs::_handle_push_response(
                 log::warning(
                         cat,
                         "Config push: {} was not stored, leaving it dirty",
-                        conf->encryption_domain());
+                        p.conf->encryption_domain());
                 continue;
             }
-            conf->confirm_pushed(p.seqno, std::move(hashes));
+            p.conf->confirm_pushed(p.seqno, std::move(hashes));
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Could not read config push response: {}", e.what());

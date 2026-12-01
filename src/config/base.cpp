@@ -50,12 +50,41 @@ void ConfigBase::set_state(ConfigState s) {
     _needs_dump = true;
 }
 
-bool ConfigBase::apply_changes(const ConfigBase& base, const ConfigBase& changed) {
-    // Compare before calling dirty(), so that when there is nothing to apply, the seqno does not
-    // move.
-    if (base._config->data() == changed._config->data())
+bool ConfigBase::take_up(ConfigBase& theirs, const ConfigBase& base) {
+    const auto& ours = _config->data();
+    bool pending = base._config->data() != ours;
+
+    // We have no changes since `base`, and theirs is a state that was pushed to the swarm or came
+    // from it: take it whole (message, state and hashes), unless ours is the same state and further
+    // along.  A dirty state is not taken whole: loading a dirty dump moves it one seqno on, which
+    // is how a restart avoids reusing a seqno it may already have sent, so taking that up would
+    // move our seqno on every time.
+    if (!pending && !theirs.is_dirty()) {
+        bool same = theirs._config->data() == ours && theirs.seqno() == seqno();
+        if (same && (_state == ConfigState::Clean || theirs._state == _state))
+            return false;
+        _old_hashes.insert(theirs._old_hashes.begin(), theirs._old_hashes.end());
+        _config = std::move(theirs._config);
+        _state = theirs._state;
+        _curr_hashes = std::move(theirs._curr_hashes);
+        _needs_dump = true;
+        return true;
+    }
+
+    // Otherwise take it up as a change of ours: their data with our changes since `base` on top.
+    // This config keeps its own message, so, as with any change, its seqno moves only if it was not
+    // already dirty.  Its hashes stay with it too, both those it holds and those it still has to
+    // delete.
+    auto merged = theirs._config->data();
+    apply_changes(merged, base._config->data(), ours);
+    if (merged == ours)
         return false;
-    return dirty().apply_changes(base._config->data(), changed._config->data());
+    dirty().data() = std::move(merged);
+    return true;
+}
+
+void ConfigBase::dump_lost() {
+    _needs_dump = true;
 }
 
 MutableConfigMessage& ConfigBase::dirty() {

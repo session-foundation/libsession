@@ -455,12 +455,12 @@ bool MutableConfigMessage::prune() {
     return prune_(data_).second;
 }
 
-bool MutableConfigMessage::apply_changes(const dict& base, const dict& changed) {
+bool apply_changes(dict& data, const dict& base, const dict& changed) {
     auto d = diff_impl(base, changed);
     if (!d)
         return false;
-    apply_diff(data_, *d, changed);
-    prune_(data_);
+    apply_diff(data, *d, changed);
+    prune_(data);
     return true;
 }
 

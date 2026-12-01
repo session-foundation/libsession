@@ -255,6 +255,12 @@ struct retain_seqno_t {};
 inline constexpr increment_seqno_t increment_seqno{};
 inline constexpr retain_seqno_t retain_seqno{};
 
+/// Applies to `data` the changes that take `base` to `changed`, the way a merge applies a diff:
+/// values that `changed` set or replaced are copied in, and values it removed are removed, along
+/// with anything under them.  Values it did not touch are left as they are in `data`.  Returns
+/// false, changing nothing, when `changed` is the same as `base`.
+bool apply_changes(dict& data, const dict& base, const dict& changed);
+
 class MutableConfigMessage : public ConfigMessage {
   protected:
     dict orig_data_{data_};
@@ -345,12 +351,6 @@ class MutableConfigMessage : public ConfigMessage {
     /// calculating a diff.  Returns true if the data was actually changed, false if nothing needed
     /// pruning.
     bool prune();
-
-    /// Applies to this data the changes that take `base` to `changed`, the way a merge applies a
-    /// diff: values that `changed` set or replaced are copied in, and values it removed are removed
-    /// here.  Values it did not touch are left as they are.  Returns false, changing nothing, when
-    /// `changed` is the same as `base`.
-    bool apply_changes(const dict& base, const dict& changed);
 
     /// Calculates the hash of the current message.
     const hash_t& hash() override;
