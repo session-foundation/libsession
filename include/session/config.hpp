@@ -259,6 +259,9 @@ inline constexpr retain_seqno_t retain_seqno{};
 /// values that `changed` set or replaced are copied in, and values it removed are removed, along
 /// with anything under them.  Values it did not touch are left as they are in `data`.  Returns
 /// false, changing nothing, when `changed` is the same as `base`.
+///
+/// An empty dict or set in `base` or `changed` counts as absent, as it does once pruned, so
+/// replacing a value with an empty one removes the value.
 bool apply_changes(dict& data, const dict& base, const dict& changed);
 
 class MutableConfigMessage : public ConfigMessage {

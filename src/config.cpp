@@ -464,10 +464,15 @@ bool MutableConfigMessage::prune() {
 }
 
 bool apply_changes(dict& data, const dict& base, const dict& changed) {
-    auto d = diff_impl(base, changed);
+    // Diff pruned copies, the way a config takes its own diff: an empty dict or set is not a value,
+    // so replacing a value with one removes the value.
+    auto b = base, c = changed;
+    prune_(b);
+    prune_(c);
+    auto d = diff_impl(b, c);
     if (!d)
         return false;
-    apply_diff(data, *d, changed);
+    apply_diff(data, *d, c);
     prune_(data);
     return true;
 }

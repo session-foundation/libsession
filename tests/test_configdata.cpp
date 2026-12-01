@@ -174,6 +174,13 @@ TEST_CASE("config apply_changes with an empty dict or set", "[config][diff]") {
     changed["keep"] = 3;
     CHECK(config::apply_changes(data, base, changed));
     CHECK(data == config::dict{{"keep", 3}, {"theirs", 2}});
+
+    // Replacing a value with an empty dict or set removes the value.
+    config::dict before{{"a", 1}, {"b", config::set{{"x"}}}, {"c", 4}};
+    config::dict after{{"a", config::dict{}}, {"b", config::dict{}}, {"c", 4}};
+    config::dict target{{"a", 1}, {"b", config::set{{"x"}}}, {"c", 4}, {"d", 5}};
+    CHECK(config::apply_changes(target, before, after));
+    CHECK(target == config::dict{{"c", 4}, {"d", 5}});
 }
 
 TEST_CASE("config message serialization", "[config][serialization]") {
