@@ -154,6 +154,8 @@ void Configs::_slot(std::string_view type, F&& f) {
 }
 
 std::optional<std::vector<std::byte>> Configs::_changed_dump(std::string_view type) {
+    if (!_shared)
+        return std::nullopt;
     std::optional<std::vector<std::byte>> stored;
     auto c = conn();
     for (auto data : c.prepared_results<sqlite::blob>(
@@ -201,6 +203,8 @@ config::ConfigBase& Configs::_rebase(
 }
 
 void Configs::_refresh() {
+    if (!_shared)
+        return;
     for (auto* conf : all()) {
         std::string type{conf->encryption_domain()};
         if (auto stored = _changed_dump(type))
@@ -328,23 +332,29 @@ void Configs::merge(config::Namespace ns, std::span<const SwarmMessage> messages
     // The returned hash set says which messages parsed, not whether any of them mattered -- a stale
     // config counts as parsed.  The seqno is what actually moves when a merge changes something.
     //
-    // Taking up what another process wrote, merging, and writing the result all happen in one write
-    // transaction.  That way the merge applies to the latest state, and nothing else is written in
-    // between.  It matters because a notification extension merges what a push brought in while the
-    // app may be running.
+    // With a shared database, taking up what the other process wrote, merging, and writing the
+    // result all happen in one write transaction.  That way the merge applies to the latest state,
+    // and nothing else is written in between.  It matters because a notification extension merges
+    // what a push brought in while the app may be running.
     std::unordered_set<std::string> accepted;
-    _in_write_transaction([&] {
-        std::string type{conf->encryption_domain()};
-        if (auto stored = _changed_dump(type))
-            conf = &_rebase(type, *conf, *stored);
+    auto merge_in = [&] {
         auto before = conf->seqno();
         accepted = conf->merge(incoming);
         if (conf->seqno() != before && std::ranges::find(_changed, ns) == _changed.end())
             _changed.push_back(ns);
-        // Written now rather than when a held batch ends: the transaction cannot outlast this call,
-        // because the caller's other writes on this thread would have to nest inside it.
-        _store(*conf);
-    });
+    };
+    if (!_shared)
+        merge_in();
+    else
+        _in_write_transaction([&] {
+            std::string type{conf->encryption_domain()};
+            if (auto stored = _changed_dump(type))
+                conf = &_rebase(type, *conf, *stored);
+            merge_in();
+            // Written now rather than when a held batch ends: the transaction cannot outlast this
+            // call, because the caller's other writes on this thread would have to nest inside it.
+            _store(*conf);
+        });
 
     log::debug(
             cat,
@@ -397,7 +407,7 @@ void Configs::_hand_out() {
     // take up whatever another process sharing the database has written since, so reads and changes
     // start from that.  If the other process writes again after this, `_store` takes that up when
     // we write.
-    if (!_settle_scheduled && core._constructed) {
+    if (_shared && !_settle_scheduled && core._constructed) {
         try {
             _refresh();
         } catch (const std::exception& e) {

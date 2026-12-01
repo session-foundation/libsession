@@ -55,6 +55,7 @@ namespace session::core {
 /// from where it happens to be standing.
 class Configs : public detail::CoreComponent {
     friend class session::TestHelper;
+    friend class Core;
 
     std::unique_ptr<config::UserProfile> _user_profile;
     std::unique_ptr<config::Contacts> _contacts;
@@ -63,6 +64,10 @@ class Configs : public detail::CoreComponent {
     std::unique_ptr<config::Local> _local;
 
     bool _loaded = false;
+
+    // Set from Core's `shared_database` option, which means another process may change the stored
+    // dumps.  Without it, nothing checks for such changes.
+    bool _shared = false;
 
     // Each config's dump as this process last loaded, took up or wrote it, keyed by type.  An app
     // and its notification extension can share one database, and each keeps its own copy of the
@@ -222,9 +227,10 @@ class Configs : public detail::CoreComponent {
     /// arrive with no such boundary to see.
     ///
     /// Nests: `merge()` holds one itself, so a caller already holding one across several merges
-    /// still gets a single flush at the end.  A merge is the exception: it writes its config at
-    /// once, inside the transaction where it took up the stored dump.  Only local changes are held
-    /// back.  Neither copyable nor movable, so it cannot outlive the scope it was declared in.
+    /// still gets a single flush at the end.  With a shared database (`core::shared_database`), a
+    /// merge is the exception: it writes its config at once, inside the transaction where it took
+    /// up the stored dump.  Only local changes are held back.  Neither copyable nor movable, so it
+    /// cannot outlive the scope it was declared in.
     class Batch {
         Configs& _configs;
 

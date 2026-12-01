@@ -268,19 +268,15 @@ TEST_CASE("Configs: a batch holds back the dump", "[core][configs]") {
 
         {
             auto held = c->configs.batch();
-            // A local change is held back until the batch ends, so nothing reads a half-processed
-            // batch.
-            c->configs.local().set_setting("some_toggle", true);
-            CHECK(stored_dumps(c) == 1);
-
-            // A merge is written at once, inside the transaction where it took up the stored dump,
-            // since that transaction cannot stay open for the rest of the batch.
             c->receive_messages(profile, config::Namespace::Contacts, true);
+
+            // The merge is applied, but writing it out waits for the batch to end, so nothing reads
+            // a half-processed batch.
             CHECK(c->configs.contacts().size() == 1);
-            CHECK(stored_dumps(c) == 2);
+            CHECK(stored_dumps(c) == 1);
         }
 
-        CHECK(stored_dumps(c) == 3);
+        CHECK(stored_dumps(c) == 2);
     });
 }
 
@@ -300,6 +296,33 @@ struct ChangeWatcher {
 };
 
 }  // namespace
+
+TEST_CASE(
+        "Configs: with a shared database, a batch holds back local changes but not a merge",
+        "[core][configs]") {
+    TempCore c{core::shared_database{}};
+
+    TestHelper::on_loop(*c, [&] {
+        settle_new_account(c);
+        auto pushed = contacts_from_another_device(c, "05" + std::string(64, 'a'));
+        auto profile = as_swarm_messages(pushed);
+        REQUIRE(stored_dumps(c) == 1);
+
+        {
+            auto held = c->configs.batch();
+            c->configs.local().set_setting("some_toggle", true);
+            CHECK(stored_dumps(c) == 1);
+
+            // Written at once, inside the transaction where it took up the stored dump, since that
+            // transaction cannot stay open for the rest of the batch.
+            c->receive_messages(profile, config::Namespace::Contacts, true);
+            CHECK(c->configs.contacts().size() == 1);
+            CHECK(stored_dumps(c) == 2);
+        }
+
+        CHECK(stored_dumps(c) == 3);
+    });
+}
 
 TEST_CASE("Configs: a merge that changed something is reported", "[core][configs][notify]") {
     ChangeWatcher w;

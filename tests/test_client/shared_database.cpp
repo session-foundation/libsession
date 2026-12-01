@@ -102,12 +102,15 @@ std::string stored_nickname(Client& c, const std::string& sid) {
 
 const std::vector<std::byte> pic_key(32, std::byte{0x42});
 
+// Every Client in these tests stands for one of two processes sharing the database file.
+const core::shared_database SHARED{};
+
 }  // namespace
 
 TEST_CASE(
         "Shared database: changes the extension made while the app was closed reach the app",
         "[client][configs][shared-db]") {
-    TempClient app;
+    TempClient app{SHARED};
     app->set_display_name("Before", await);
     auto from_other = profile_from_another_device(
             *app, [](config::UserProfile& p) { p.set_name("Renamed elsewhere"); });
@@ -119,21 +122,21 @@ TEST_CASE(
     // comes back.
     app.client.reset();
     {
-        auto ext = std::make_unique<Client>(app.path);
+        auto ext = std::make_unique<Client>(app.path, SHARED);
         if (merged)
             merge_profile(*ext, from_other);
         else
             ext->set_display_name("Changed in extension", await);
         on(*ext, [&] { ext->core.configs.store_dumps(); });
     }
-    app.reopen();
+    app.reopen(SHARED);
 
     auto expect = merged ? "Renamed elsewhere" : "Changed in extension";
     CHECK(profile_name(*app) == expect);
 
     // A change the app makes afterwards keeps the extension's change.
     change(*app, [&] { app->core.configs.user_profile().set_nts_priority(3); });
-    app.reopen();
+    app.reopen(SHARED);
     CHECK(profile_name(*app) == expect);
     CHECK(profile(*app).priority == 3);
     if (!merged)
@@ -145,12 +148,12 @@ TEST_CASE(
         "Shared database: the app takes up what the extension merged, and keeps it",
         "[client][configs][shared-db]") {
     // Both are open at once, as the app and its extension are while the app is in front.
-    TempClient app;
+    TempClient app{SHARED};
     app->set_display_name("Before", await);
     auto from_other = profile_from_another_device(
             *app, [](config::UserProfile& p) { p.set_name("Renamed elsewhere"); });
     {
-        auto ext = std::make_unique<Client>(app.path);
+        auto ext = std::make_unique<Client>(app.path, SHARED);
         merge_profile(*ext, from_other);
         on(*ext, [&] { ext->core.configs.store_dumps(); });
     }
@@ -159,16 +162,16 @@ TEST_CASE(
     CHECK(profile_name(*app) == "Renamed elsewhere");
 
     change(*app, [&] { app->core.configs.user_profile().set_nts_priority(3); });
-    app.reopen();
+    app.reopen(SHARED);
     CHECK(profile_name(*app) == "Renamed elsewhere");
 }
 
 TEST_CASE(
         "Shared database: a change still in memory when the other process writes keeps both",
         "[client][configs][shared-db]") {
-    TempClient app;
+    TempClient app{SHARED};
     app->set_display_name("Before", await);
-    auto ext = std::make_unique<Client>(app.path);
+    auto ext = std::make_unique<Client>(app.path, SHARED);
 
     on(*app, [&] {
         // The app makes a change but has not written it yet; the settle writes it on a later
@@ -188,17 +191,34 @@ TEST_CASE(
     CHECK(profile_name(*ext) == "From the extension");
     CHECK(profile(*ext).priority == 3);
     ext.reset();
-    app.reopen();
+    app.reopen(SHARED);
     CHECK(profile_name(*app) == "From the extension");
     CHECK(profile(*app).priority == 3);
 }
 
 TEST_CASE(
+        "Shared database: without the option, nothing looks for another process's changes",
+        "[client][configs][shared-db]") {
+    // As on a platform where only one process uses the database: the stored dumps are never read
+    // again.
+    TempClient app;
+    app->set_display_name("Before", await);
+    auto from_other = profile_from_another_device(
+            *app, [](config::UserProfile& p) { p.set_name("Renamed elsewhere"); });
+    {
+        auto ext = std::make_unique<Client>(app.path);
+        merge_profile(*ext, from_other);
+        on(*ext, [&] { ext->core.configs.store_dumps(); });
+    }
+    CHECK(profile_name(*app) == "Before");
+}
+
+TEST_CASE(
         "Shared database: two live Clients change different fields of one config",
         "[client][configs][shared-db]") {
-    TempClient a;
+    TempClient a{SHARED};
     published_baseline(*a);
-    auto b = std::make_unique<Client>(a.path);
+    auto b = std::make_unique<Client>(a.path, SHARED);
 
     SECTION("UserProfile: A's name, then B's picture") {
         change(*a, [&] { a->core.configs.user_profile().set_name("Name from A"); });
@@ -207,7 +227,7 @@ TEST_CASE(
         CHECK(profile(*b).name == "Name from A");
         CHECK(profile(*b).pic == "http://b/pic");
         {
-            auto fresh = std::make_unique<Client>(a.path);
+            auto fresh = std::make_unique<Client>(a.path, SHARED);
             CHECK(profile(*fresh).name == "Name from A");
             CHECK(profile(*fresh).pic == "http://b/pic");
         }
@@ -216,7 +236,7 @@ TEST_CASE(
         change(*a, [&] { a->core.configs.user_profile().set_nts_priority(2); });
         CHECK(profile(*a).name == "Name from A");
         CHECK(profile(*a).pic == "http://b/pic");
-        auto fresh = std::make_unique<Client>(a.path);
+        auto fresh = std::make_unique<Client>(a.path, SHARED);
         CHECK(profile(*fresh).pic == "http://b/pic");
     }
 
@@ -233,23 +253,23 @@ TEST_CASE(
 TEST_CASE(
         "Shared database: two live Clients change different configs",
         "[client][configs][shared-db]") {
-    TempClient a;
+    TempClient a{SHARED};
     published_baseline(*a);
-    auto b = std::make_unique<Client>(a.path);
+    auto b = std::make_unique<Client>(a.path, SHARED);
 
     change(*a, [&] { a->core.configs.user_profile().set_name("Name from A"); });
     set_nickname(*b, contact_x, "X by B");
     CHECK(stored_nickname(*a, contact_x) == "X by B");
-    auto fresh = std::make_unique<Client>(a.path);
+    auto fresh = std::make_unique<Client>(a.path, SHARED);
     CHECK(profile(*fresh).name == "Name from A");
     CHECK(nickname(*fresh, contact_x) == "X by B");
 }
 
 TEST_CASE(
         "Shared database: two live Clients change the same field", "[client][configs][shared-db]") {
-    TempClient a;
+    TempClient a{SHARED};
     published_baseline(*a);
-    auto b = std::make_unique<Client>(a.path);
+    auto b = std::make_unique<Client>(a.path, SHARED);
 
     // Two changes to one field at the same seqno are resolved by hash order, not by which was
     // written last.  So either name may win, but every reader agrees on which, and nothing else is
@@ -259,18 +279,18 @@ TEST_CASE(
     auto seen_b = profile(*b).name;
     CHECK((seen_b == "Name from A" || seen_b == "Name from B"));
     {
-        auto fresh = std::make_unique<Client>(a.path);
+        auto fresh = std::make_unique<Client>(a.path, SHARED);
         CHECK(profile(*fresh).name == seen_b);
     }
 
     change(*a, [&] { a->core.configs.user_profile().set_nts_priority(2); });
     {
-        auto fresh = std::make_unique<Client>(a.path);
+        auto fresh = std::make_unique<Client>(a.path, SHARED);
         CHECK(profile(*fresh).name == profile(*a).name);
     }
 
     change(*b, [&] { b->core.configs.user_profile().set_profile_pic("http://b/pic", pic_key); });
-    auto fresh = std::make_unique<Client>(a.path);
+    auto fresh = std::make_unique<Client>(a.path, SHARED);
     CHECK(profile(*fresh).name == profile(*b).name);
     CHECK(profile(*fresh).pic == "http://b/pic");
     CHECK(profile(*fresh).priority == 2);
@@ -280,15 +300,15 @@ TEST_CASE(
 TEST_CASE(
         "Shared database: an unpushed change survives the other live Client's write",
         "[client][configs][shared-db]") {
-    TempClient a;
+    TempClient a{SHARED};
     published_baseline(*a);
-    auto b = std::make_unique<Client>(a.path);
+    auto b = std::make_unique<Client>(a.path, SHARED);
 
     SECTION("B writes a change of its own") {
         change(*a, [&] { a->core.configs.user_profile().set_name("Name from A"); });
         change(*b,
                [&] { b->core.configs.user_profile().set_profile_pic("http://b/pic", pic_key); });
-        auto fresh = std::make_unique<Client>(a.path);
+        auto fresh = std::make_unique<Client>(a.path, SHARED);
         CHECK(profile(*fresh).name == "Name from A");
         CHECK(profile(*fresh).pic == "http://b/pic");
         CHECK(profile(*fresh).needs_push);
@@ -310,7 +330,7 @@ TEST_CASE(
         change(*b, [&] { b->core.configs.user_profile().confirm_pushed(pushed, {"b-pushed"}); });
         CHECK(profile(*b).name == "Name from A");
         CHECK(profile(*b).needs_push);
-        auto fresh = std::make_unique<Client>(a.path);
+        auto fresh = std::make_unique<Client>(a.path, SHARED);
         CHECK(profile(*fresh).name == "Name from A");
         CHECK(profile(*fresh).pic == "http://b/pic");
         CHECK(profile(*fresh).needs_push);
