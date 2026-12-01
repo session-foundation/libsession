@@ -261,6 +261,23 @@ class Configs : public detail::CoreComponent {
     /// one IMMEDIATE transaction, so no other write can land between the comparison and ours.
     void store_dumps();
 
+    /// With a shared database, calls `store_dumps()` inside the caller's open write transaction.
+    /// Without one, does nothing, and the settle writes the dumps as usual.
+    ///
+    /// Call it when changing rows that a config entry is built from, after rebuilding the entry and
+    /// before the rows commit.  The other process reconciles its rows against the stored dumps, and
+    /// treats a row it can see with no entry in them as one removed on another device.  It would
+    /// then delete a contact this process had just stored, along with its messages.
+    void store_with_rows();
+
+    /// With a shared database, takes up every stored dump another process has written since this
+    /// one last read or wrote it.  Without one, does nothing.
+    ///
+    /// Call it when reconciling rows against the configs, inside the write transaction and before
+    /// reading them.  The other process writes its rows and its dumps in one transaction, so a dump
+    /// read after taking the lock covers every row the reconcile can see.
+    void take_up_stored();
+
     /// Whether any config holds changes that have not reached the swarm.
     bool needs_push();
 

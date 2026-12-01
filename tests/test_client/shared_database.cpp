@@ -197,6 +197,49 @@ TEST_CASE(
     CHECK(profile(*app).priority == 3);
 }
 
+// How many messages the conversation with `sid` holds, or -1 for no conversation.
+int64_t messages_with(Client& c, const b33& sid) {
+    return on(c, [&] {
+        auto conn = c.core.database().conn();
+        auto convo = conn.prepared_maybe_get<int64_t>(
+                "SELECT c.id FROM conversations c JOIN accounts a ON a.id = c.dm"
+                " WHERE a.session_id = ?",
+                sid);
+        if (!convo)
+            return int64_t{-1};
+        return conn.prepared_get<int64_t>(
+                "SELECT count(*) FROM messages WHERE conversation = ?", *convo);
+    });
+}
+
+TEST_CASE(
+        "Shared database: a contact one process stores survives the other reconciling contacts",
+        "[client][configs][shared-db]") {
+    TempClient app{SHARED};
+    published_baseline(*app);
+    auto renamed = contacts_update_from_another_device(*app, [](config::Contacts& c) {
+        auto x = c.get_or_construct(contact_x);
+        x.nickname = "X1";
+        c.set(x);
+    });
+    auto ext = std::make_unique<Client>(app.path, SHARED);
+    SenderKeys stranger;
+
+    on(*ext, [&] {
+        // The extension stores a first message from someone new, which makes them a contact.  The
+        // contact row commits with the message, and the config entry naming them is written
+        // later...
+        deliver(*ext, stranger, "hello", from_epoch_ms(1000), "stranger1");
+        // ...but before that, the app merges a Contacts change from another device, which
+        // reconciles its contact rows against its config.
+        merge_contacts(*app, renamed);
+    });
+
+    CHECK(nickname(*app, contact_x) == "X1");
+    CHECK(messages_with(*app, stranger.session_id) == 1);
+    CHECK(messages_with(*ext, stranger.session_id) == 1);
+}
+
 TEST_CASE(
         "Shared database: without the option, nothing looks for another process's changes",
         "[client][configs][shared-db]") {

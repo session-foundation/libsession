@@ -286,6 +286,16 @@ void Configs::store_dumps() {
     });
 }
 
+void Configs::store_with_rows() {
+    if (_shared)
+        store_dumps();
+}
+
+void Configs::take_up_stored() {
+    _load();
+    _refresh();
+}
+
 Configs::Batch::Batch(Configs& configs) : _configs{configs} {
     _configs._batch_depth++;
 }
