@@ -1,12 +1,17 @@
 #include <fmt/format.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <session/network/backends/session_file_server.hpp>
 #include <session/util.hpp>
+#include <utility>
 
 #include "utils.hpp"
 
 using namespace session::network;
+using Catch::Matchers::MessageMatches;
+using Catch::Matchers::StartsWith;
 
 TEST_CASE("Download url parsing", "[backend][session_file_server]") {
 
@@ -228,4 +233,44 @@ TEST_CASE("File server requests reject oversized pubkeys", "[backend][session_fi
 
     CHECK_THROWS_AS(
             file_server::to_request("download", config, std::move(request)), std::runtime_error);
+}
+
+TEST_CASE("File server requests reject malformed pubkeys", "[backend][session_file_server]") {
+    // The file server key can be set by the application and nothing else validates it.  A short key
+    // is the dangerous one: libsodium's Ed25519-to-X25519 conversion reads 32 bytes regardless. The
+    // message is matched, not just the type, because both builders throw `std::runtime_error` for
+    // unrelated reasons too, as does libsodium when handed an invalid point.
+    const auto key_rejected = MessageMatches(StartsWith("Hex key data is invalid: "));
+    const auto& good_hex = file_server::DEFAULT_CONFIG.pubkey_hex;
+    const std::pair<std::string_view, std::string> bad_keys[] = {
+            {"one byte short", good_hex.substr(0, 62)},
+            {"odd length", good_hex.substr(0, 63)},
+            {"empty", ""},
+            {"not hex", std::string(64, 'z')},
+            {"one byte long", good_hex + "00"},
+    };
+
+    for (const auto& [name, hex] : bad_keys) {
+        DYNAMIC_SECTION(name) {
+            auto config = file_server::DEFAULT_CONFIG;
+            config.pubkey_hex = hex;
+
+            DownloadRequest download{};
+            download.download_url = "https://example.com/file/abc123";
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("download", config, std::move(download)),
+                    std::runtime_error,
+                    key_rejected);
+
+            // An upload with no data is rejected before the key is looked at.
+            UploadRequest upload{};
+            upload.next_data = [chunk = std::vector<unsigned char>{1, 2, 3}]() mutable {
+                return std::exchange(chunk, {});
+            };
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("upload", config, std::move(upload)),
+                    std::runtime_error,
+                    key_rejected);
+        }
+    }
 }
