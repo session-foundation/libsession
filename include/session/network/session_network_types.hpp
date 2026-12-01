@@ -13,7 +13,6 @@
 #include "session/attachments.hpp"
 #include "session/network/key_types.hpp"
 #include "session/network/service_node.hpp"
-#include "session/network/session_network_types.h"
 #include "session/sodium_array.hpp"
 
 namespace session::network {
@@ -72,10 +71,10 @@ class status_code_exception : public std::runtime_error {
 };
 
 enum class ConnectionStatus {
-    unknown = CONNECTION_STATUS_UNKNOWN,
-    connecting = CONNECTION_STATUS_CONNECTING,
-    connected = CONNECTION_STATUS_CONNECTED,
-    disconnected = CONNECTION_STATUS_DISCONNECTED,
+    unknown,
+    connecting,
+    connected,
+    disconnected,
 };
 
 /// What a request is for, which decides how it is carried.
@@ -88,27 +87,27 @@ enum class ConnectionStatus {
 /// Two of these are meaningful only under one routing mode, because the thing they distinguish does
 /// not exist under the other.
 enum class RequestCategory {
-    standard = SESSION_NETWORK_REQUEST_CATEGORY_STANDARD,
-    standard_small = SESSION_NETWORK_REQUEST_CATEGORY_STANDARD_SMALL,
+    standard,
+    standard_small,
 
     /// A file transfer.  Only means anything under `onion_requests`, where a file goes to the file
     /// server through a storage node like everything else and so shares that node's connection.
     /// Session Router reaches the file server directly rather than through a snode, so there is no
     /// shared connection for a file to be separated from.
-    file = SESSION_NETWORK_REQUEST_CATEGORY_FILE,
-    file_small = SESSION_NETWORK_REQUEST_CATEGORY_FILE_SMALL,
+    file,
+    file_small,
 
     /// A config push.  Only means anything under Session Router, which holds a real QUIC connection
     /// per storage node and can therefore put this on a stream of its own -- so a large config does
     /// not delay a small store queued behind it on the reserved stream.  Under `onion_requests`
     /// there is no such connection to open a second stream on, and this behaves as
     /// `standard_small`.
-    config = SESSION_NETWORK_REQUEST_CATEGORY_CONFIG,
+    config,
 };
 
 enum class PathCategory {
-    standard = SESSION_NETWORK_PATH_CATEGORY_STANDARD,
-    file = SESSION_NETWORK_PATH_CATEGORY_FILE,
+    standard,
+    file,
 };
 
 inline std::string to_string(RequestCategory category) {

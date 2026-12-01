@@ -23,31 +23,6 @@ std::string service_node::to_omq_string() const {
     return "{}:{}"_format(host(), omq_port);
 }
 
-service_node service_node::from(const network_service_node& node) {
-    return {ed25519_pubkey::from_hex(node.ed25519_pubkey_hex),
-            oxen::quic::ipv4{std::span<const uint8_t, 4>(node.ip, 4)},
-            node.https_port,
-            node.omq_port,
-            {node.version[0], node.version[1], node.version[2]},
-            node.swarm_id,
-            node.requested_unlock_height};
-}
-
-void service_node::into(network_service_node& n) const {
-    auto ed25519_pubkey_hex = remote_pubkey.hex();
-    strncpy(n.ed25519_pubkey_hex, ed25519_pubkey_hex.c_str(), 64);
-    n.ed25519_pubkey_hex[64] = '\0';  // Ensure null termination
-    n.ip[0] = (ip.addr >> 24) & 0xFF;
-    n.ip[1] = (ip.addr >> 16) & 0xFF;
-    n.ip[2] = (ip.addr >> 8) & 0xFF;
-    n.ip[3] = ip.addr & 0xFF;
-    n.https_port = https_port;
-    n.omq_port = omq_port;
-    std::memcpy(n.version, storage_server_version.data(), sizeof(storage_server_version));
-    n.swarm_id = swarm_id;
-    n.requested_unlock_height = requested_unlock_height;
-}
-
 service_node service_node::from_json(nlohmann::json json) {
     auto pk_ed = json["pubkey_ed25519"].get<std::string_view>();
     if (pk_ed.size() != 64 || !oxenc::is_hex(pk_ed))

@@ -7,7 +7,6 @@
 #include <oxen/quic/address.hpp>
 #include <oxen/quic/ip.hpp>
 
-#include "session/network/service_node.h"
 #include "session/network/swarm.hpp"
 
 namespace session::network {
@@ -61,9 +60,6 @@ struct service_node {
     std::string to_string() const;
     std::string to_https_string() const;
     std::string to_omq_string() const;
-
-    static service_node from(const network_service_node& node);
-    void into(network_service_node& n) const;
 
     template <typename OutputIt>
     void to_disk(OutputIt out) const {
