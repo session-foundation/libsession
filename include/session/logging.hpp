@@ -5,8 +5,6 @@
 #include <string>
 #include <string_view>
 
-#include "log_level.h"
-
 // forward declaration
 namespace spdlog::level {
 enum level_enum : int;
@@ -43,12 +41,14 @@ struct LogLevel {
     auto operator<=>(const LogLevel& other) const { return level <=> other.level; }
 };
 
-inline const LogLevel LogLevel::trace{LOG_LEVEL_TRACE};
-inline const LogLevel LogLevel::debug{LOG_LEVEL_DEBUG};
-inline const LogLevel LogLevel::info{LOG_LEVEL_INFO};
-inline const LogLevel LogLevel::warn{LOG_LEVEL_WARN};
-inline const LogLevel LogLevel::error{LOG_LEVEL_ERROR};
-inline const LogLevel LogLevel::critical{LOG_LEVEL_CRITICAL};
+// The values are spdlog::level::level_enum's, which this header does not include: logging.cpp
+// checks that they match.
+inline constexpr LogLevel LogLevel::trace{0};
+inline constexpr LogLevel LogLevel::debug{1};
+inline constexpr LogLevel LogLevel::info{2};
+inline constexpr LogLevel LogLevel::warn{3};
+inline constexpr LogLevel LogLevel::error{4};
+inline constexpr LogLevel LogLevel::critical{5};
 
 /// A registered logger, as returned by `add_logger` and accepted by `remove_logger`.  The sink is
 /// only forward-declared, so spdlog stays out of this header: hold the handle, don't dereference
