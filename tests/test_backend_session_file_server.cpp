@@ -1,12 +1,17 @@
 #include <fmt/format.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <session/network/backends/session_file_server.hpp>
 #include <session/util.hpp>
+#include <utility>
 
 #include "utils.hpp"
 
 using namespace session::network;
+using Catch::Matchers::MessageMatches;
+using Catch::Matchers::StartsWith;
 
 TEST_CASE("Download url parsing", "[backend][session_file_server]") {
 
@@ -213,8 +218,59 @@ TEST_CASE("Default file server onion pubkey", "[backend][session_file_server]") 
     // form, so every request derives one from the other. Pinned here because the two forms are 32
     // bytes either way: using the wrong one produces a perfectly well-formed key that simply never
     // decrypts, and the only symptom is the file server rejecting the request without naming a key.
-    const auto derived = compute_x25519_pubkey(session::to_span<unsigned char>(
-            oxenc::from_hex(file_server::DEFAULT_CONFIG.pubkey_hex)));
+    const auto derived =
+            compute_x25519_pubkey(ed25519_pubkey::from_hex(file_server::DEFAULT_CONFIG.pubkey_hex));
 
     CHECK(derived.hex() == "09324794aa9c11948189762d198c618148e9136ac9582068180661208927ef34");
+}
+
+TEST_CASE("File server requests reject oversized pubkeys", "[backend][session_file_server]") {
+    auto config = file_server::DEFAULT_CONFIG;
+    config.pubkey_hex += "00";
+
+    DownloadRequest request{};
+    request.download_url = "https://example.com/file/abc123";
+
+    CHECK_THROWS_AS(
+            file_server::to_request("download", config, std::move(request)), std::runtime_error);
+}
+
+TEST_CASE("File server requests reject malformed pubkeys", "[backend][session_file_server]") {
+    // The file server key can be set by the application and nothing else validates it.  A short key
+    // is the dangerous one: libsodium's Ed25519-to-X25519 conversion reads 32 bytes regardless. The
+    // message is matched, not just the type, because both builders throw `std::runtime_error` for
+    // unrelated reasons too, as does libsodium when handed an invalid point.
+    const auto key_rejected = MessageMatches(StartsWith("Hex key data is invalid: "));
+    const auto& good_hex = file_server::DEFAULT_CONFIG.pubkey_hex;
+    const std::pair<std::string_view, std::string> bad_keys[] = {
+            {"one byte short", good_hex.substr(0, 62)},
+            {"odd length", good_hex.substr(0, 63)},
+            {"empty", ""},
+            {"not hex", std::string(64, 'z')},
+            {"one byte long", good_hex + "00"},
+    };
+
+    for (const auto& [name, hex] : bad_keys) {
+        DYNAMIC_SECTION(name) {
+            auto config = file_server::DEFAULT_CONFIG;
+            config.pubkey_hex = hex;
+
+            DownloadRequest download{};
+            download.download_url = "https://example.com/file/abc123";
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("download", config, std::move(download)),
+                    std::runtime_error,
+                    key_rejected);
+
+            // An upload with no data is rejected before the key is looked at.
+            UploadRequest upload{};
+            upload.next_data = [chunk = std::vector<unsigned char>{1, 2, 3}]() mutable {
+                return std::exchange(chunk, {});
+            };
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("upload", config, std::move(upload)),
+                    std::runtime_error,
+                    key_rejected);
+        }
+    }
 }
