@@ -1,8 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
-#include <future>
+#include <session/config/user_profile.hpp>
 #include <session/core.hpp>
-#include <string>
 
 #include "test_helper.hpp"
 
@@ -193,33 +192,16 @@ TEST_CASE("Globals: defer_account leaves the account unresolved", "[core][global
     std::filesystem::remove(path, ec);
 }
 
-TEST_CASE("Core: destroyed promptly once its database is interrupted mid-statement", "[core]") {
+TEST_CASE("Core: stops its queue at shutdown even when the final config dump fails", "[core]") {
     TempCore core;
-    // A statement on Core's loop that runs far longer than this test waits, unless stopped: as a
-    // large receive or a migration would be when the app is about to be suspended.
-    std::promise<void> started;
-    std::promise<std::string> ended;
-    core->call_soon([&] {
-        auto c = core->database().conn();
-        started.set_value();
-        try {
-            c.prepared_get<int64_t>(
-                    "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n "
-                    "LIMIT 4000000000) SELECT count(*) FROM n");
-            ended.set_value("finished");
-        } catch (const std::exception& e) {
-            ended.set_value(e.what());
-        }
+    // A change still to be dumped, and nowhere to dump it: the final dump at shutdown throws.
+    TestHelper::on_loop(*core, [&] {
+        core->database().conn().sql.exec("DROP TABLE config_dumps");
+        core->configs.user_profile().set_name("Leia");
     });
-    started.get_future().wait();
 
-    core->database().interrupt_handle()->interrupt();
-    auto stopped = ended.get_future();
-    REQUIRE(stopped.wait_for(5s) == std::future_status::ready);
-    CHECK(stopped.get() != "finished");
-
-    // The final config dump is refused by the interrupted database; the queue still has to stop
-    // for the members to go safely, and it must not wait for anything.
+    // Shutdown still goes, promptly. Whether the queue stopped before the members went cannot be
+    // seen from here: destroying the loop drops its jobs either way.
     auto before = std::chrono::steady_clock::now();
     core.core.reset();
     CHECK(std::chrono::steady_clock::now() - before < 2s);

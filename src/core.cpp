@@ -145,9 +145,8 @@ Core::~Core() {
     //
     // Swallowed rather than propagated: this is a destructor, and a database that cannot be written
     // is not something the caller tearing Core down can act on.  The dump is caught on its own so
-    // that its failing - as it does once the database has been interrupted to let the process be
-    // suspended - still lets the queue stop, which is what makes it safe to destroy the members
-    // below.
+    // that its failing - a full disk, a database that refuses the write - still lets the queue
+    // stop, which is what makes it safe to destroy the members below.
     try {
         call_get([this] {
             try {
