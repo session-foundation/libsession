@@ -992,6 +992,9 @@ LIBSESSION_EXPORT bool convo_info_volatile_it_is_1to1(
 
 /// API: convo_info_volatile/convo_info_volatile_it_is_community
 ///
+/// If the current iterator record is a community conversation this sets the details into `c` and
+/// returns true.  Otherwise it returns false.
+///
 /// Declaration:
 /// ```cpp
 /// BOOL convo_info_volatile_it_is_community(
@@ -999,9 +1002,6 @@ LIBSESSION_EXPORT bool convo_info_volatile_it_is_1to1(
 ///     [out]   convo_info_volatile_community*  c
 /// );
 /// ```
-///
-/// If the current iterator record is a community conversation this sets the details into `c` and
-/// returns true.  Otherwise it returns false.
 ///
 /// Inputs:
 /// - `it` -- [in] The convo_info_volatile_iterator

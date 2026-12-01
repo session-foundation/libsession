@@ -289,7 +289,7 @@ while True:
 
     problems = []
     # We hit the end of the commented section
-    if not description or inputs.isspace():
+    if not description or description.isspace():
         problems.append("endpoint has no description")
     if (not inputs or inputs.isspace()) and not member_var:
         problems.append(
