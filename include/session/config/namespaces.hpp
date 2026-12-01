@@ -2,35 +2,35 @@
 
 #include <cstdint>
 
-#include "namespaces.h"
-
 namespace session::config {
 
 enum class Namespace : std::int16_t {
-    RevokedRetrievableGroupMessages = NAMESPACE_REVOKED_RETRIEVABLE_GROUP_MESSAGES,
+    // Messages sent to an updated group which should be able to be retrieved by revoked members are
+    // stored in this namespace
+    RevokedRetrievableGroupMessages = -11,
 
     // Messages sent to one-to-one conversations are stored in this namespace
-    Default = NAMESPACE_DEFAULT,
-    UserProfile = NAMESPACE_USER_PROFILE,
-    Contacts = NAMESPACE_CONTACTS,
-    ConvoInfoVolatile = NAMESPACE_CONVO_INFO_VOLATILE,
-    UserGroups = NAMESPACE_USER_GROUPS,
+    Default = 0,
+    UserProfile = 2,
+    Contacts = 3,
+    ConvoInfoVolatile = 4,
+    UserGroups = 5,
 
     // Messages sent to a group:
-    GroupMessages = NAMESPACE_GROUP_MESSAGES,
+    GroupMessages = 11,
     // Groups config namespaces (i.e. for shared config of the group itself, not one user's group
     // settings)
-    GroupKeys = NAMESPACE_GROUP_KEYS,
-    GroupInfo = NAMESPACE_GROUP_INFO,
-    GroupMembers = NAMESPACE_GROUP_MEMBERS,
+    GroupKeys = 12,
+    GroupInfo = 13,
+    GroupMembers = 14,
 
     // Device group namespaces:
-    Devices = NAMESPACE_DEVICES,
-    AccountPubkeys = NAMESPACE_ACCOUNT_PUBKEYS,
+    Devices = 21,
+    AccountPubkeys = -21,
 
     // The local config should never be pushed but this gives us a nice identifier for each config
     // type
-    Local = NAMESPACE_LOCAL,
+    Local = 9999,
 };
 
 }  // namespace session::config
