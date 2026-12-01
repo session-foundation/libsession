@@ -16,7 +16,6 @@
 #include <nlohmann/json.hpp>
 
 #include "../nettle-compat.hpp"
-#include "session/export.h"
 #include "session/hash.hpp"
 #include "session/network/key_types.hpp"
 #include "session/onionreq/builder.hpp"
