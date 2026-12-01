@@ -490,6 +490,18 @@ class TestHelper {
         on_loop(c.core, [&] { c._sync_convo_volatile(id); });
     }
 
+    /// Queues `f` on a Client's own job queue, or on its disk queue.  Templates for the same reason
+    /// as the two above.
+    template <typename Client, typename F>
+    static void client_call_soon(Client& c, F&& f) {
+        c._jq.call_soon(std::forward<F>(f));
+    }
+
+    template <typename Client>
+    static void client_post_disk(Client& c, std::function<void()> f) {
+        c._post_disk(std::move(f));
+    }
+
     /// The push debounce, driven by hand.  A test that waited out real intervals would be both slow
     /// and racy -- the timer fires on the event loop while the test reads from its own thread -- so
     /// what is exercised here is the decision the timer makes, with the clock supplied.

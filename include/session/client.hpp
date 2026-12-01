@@ -1766,7 +1766,7 @@ class Client {
     //
     // Declared after `core` -- the one thing that belongs below it -- because a JobQueue needs its
     // loop alive in order to stop, so it has to be destroyed while Core still exists.
-    CountedJobQueue _jq{core.loop()};
+    CountedJobQueue _jq{core.loop(), core.job_queue()};
 };
 
 }  // namespace session::client

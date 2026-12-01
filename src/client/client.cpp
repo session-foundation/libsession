@@ -405,7 +405,7 @@ core::callbacks Client::_core_callbacks() {
 
 void Client::_init() {
     _disk_loop = core.disk_loop();
-    _disk_jq.emplace(*_disk_loop);
+    _disk_jq.emplace(*_disk_loop, core.job_queue());
 
     // Core's send queue is in-memory, so anything still mid-flight when the last run ended is not
     // resumed and its outcome is unknowable.  Say so rather than guessing either way.
@@ -735,7 +735,8 @@ void Client::set_cache_dir(std::filesystem::path dir) {
 }
 
 bool Client::work_pending() const {
-    return core.work_pending() || _jq.pending() > 0 || (_disk_jq && _disk_jq->pending() > 0);
+    // Ours and the disk queue are counted with Core's, so this one count covers all three.
+    return core.work_pending();
 }
 
 Client::~Client() {
