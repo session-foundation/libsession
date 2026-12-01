@@ -442,6 +442,8 @@ def main(ctx):
             ],
         }], clone_settings = {"recursive": False}),
 
+        # Built on every pull request too, so that a doc block the generator rejects fails review;
+        # published only from dev, because the upload step's own `when` leaves pull requests out.
         workflow("API Documentation", "linux/amd64", [
             build_step(registry + "debian-stable", [
                 apt_get + " update",
@@ -453,7 +455,7 @@ def main(ctx):
                 "make build-all",
             ], ccache_stats = False),
             upload_step(registry + "debian-stable", "cd docs/api && ../../utils/ci/docs-upload.sh"),
-        ], when = [{"event": "push", "branch": "dev"}], clone_settings = {"recursive": False}),
+        ], when = [{"event": "push", "branch": "dev"}, {"event": "pull_request"}], clone_settings = {"recursive": False}),
 
         linux("Debian sid", "debian-sid"),
 
