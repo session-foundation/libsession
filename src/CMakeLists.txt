@@ -311,9 +311,10 @@ else()
         configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
     endif()
 endif()
-add_library(version STATIC version.cpp)
-target_include_directories(version PRIVATE ../include)
-target_link_libraries(common INTERFACE version)
+# In libsession-util itself rather than a static library of its own: that would be linked into each
+# of our shared libraries but exported from none of them, leaving the version unreachable for
+# anything linking the installed libraries.
+target_sources(util PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
 
 
 foreach(tgt ${export_targets})
