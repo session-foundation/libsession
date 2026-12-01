@@ -1,7 +1,5 @@
 #pragma once
 
-#include <session/session_protocol.h>
-
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -40,8 +38,7 @@ namespace session {
 using namespace std::literals;
 
 /// Maximum number of UTF-16 code points a standard (non-Pro) message can use; a longer message must
-/// activate the Session Pro higher-character-limit feature. (The C `SESSION_PROTOCOL_*` symbols
-/// point at these.)
+/// activate the Session Pro higher-character-limit feature.
 inline constexpr int STANDARD_CHARACTER_LIMIT = 2000;
 /// Maximum number of UTF-16 code points a Session Pro entitled user can send. Not used internally;
 /// provided to centralise the protocol definition for library consumers.
@@ -95,13 +92,15 @@ static_assert(BUILD_PROOF_DOMAIN.size() == 16);
 static_assert(GET_PRO_STATUS_DOMAIN.size() == 16);
 static_assert(GET_PAYMENT_DETAILS_DOMAIN.size() == 16);
 
+// The values are fixed: client glue passes them across language boundaries as plain integers, where
+// a renumbering would silently change their meaning rather than fail to compile.
 enum class ProStatus {
     // Pro proof sig was not signed by the Pro backend key
-    InvalidProBackendSig = SESSION_PROTOCOL_PRO_STATUS_INVALID_PRO_BACKEND_SIG,
+    InvalidProBackendSig = 1,
     // Pro sig in the envelope was not signed by the Rotating key
-    InvalidUserSig = SESSION_PROTOCOL_PRO_STATUS_INVALID_USER_SIG,
-    Valid = SESSION_PROTOCOL_PRO_STATUS_VALID,      // Proof is verified; has not expired
-    Expired = SESSION_PROTOCOL_PRO_STATUS_EXPIRED,  // Proof is verified; has expired
+    InvalidUserSig = 2,
+    Valid = 3,    // Proof is verified; has not expired
+    Expired = 4,  // Proof is verified; has expired
     // Nothing could be evaluated, so whatever is in DecodedPro::proof is not to be trusted. Today
     // this means the message carried no proof we can read: either the sender attached none, or it
     // is in a format this client does not know -- a new proof format is a new field/message rather
@@ -110,7 +109,7 @@ enum class ProStatus {
     // so a future unreadable-proof case needs no new status and no caller has to learn one. Such a
     // message is delivered as non-pro rather than dropped, so a future proof format costs the
     // sender their Pro affordances on old clients instead of costing them the whole message.
-    Invalid = SESSION_PROTOCOL_PRO_STATUS_INVALID,
+    Invalid = 5,
 };
 
 class ProProof {
@@ -242,16 +241,14 @@ class ProProof {
 };
 
 enum class ProFeaturesForMsgStatus {
-    Success = SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_SUCCESS,
+    Success,
 
     /// Message exceeded the maximum character limit allowed for Session Pro
-    ExceedsCharacterLimit = SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_EXCEEDS_CHARACTER_LIMIT,
+    ExceedsCharacterLimit,
 };
 
 // Session Pro profile feature flags. The enumerator values are the single-bit masks (`1 <<
-// position`) and are the source of truth for these feature bits; the C API re-exposes the same
-// values as `extern const uint64_t SESSION_PROTOCOL_PRO_PROFILE_FEATURE_*` constants. Combine and
-// test them with the bitwise operators defined below.
+// position`). Combine and test them with the bitwise operators defined below.
 enum class ProProfileFlags : uint64_t {
     None = 0,
     ProBadge = 1ull << 0,

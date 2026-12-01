@@ -1,7 +1,6 @@
 #pragma once
 
 #include <oxenc/hex.h>
-#include <session/pro_backend.h>
 
 #include <chrono>
 #include <optional>
@@ -78,15 +77,14 @@ constexpr auto PUBKEY_X25519 =
 static_assert(PUBKEY_X25519.size() == 32);
 
 /// The Session Pro Backend's production base URL: POST a request body to `<URL>/<endpoint>` (see
-/// the SESSION_PRO_BACKEND_*_ENDPOINT paths). This is the canonical production value; a client may
-/// point at a different dev/test server if it chooses.
+/// ProRequest::endpoint). This is the canonical production value; a client may point at a
+/// different dev/test server if it chooses.
 constexpr std::string_view URL = "https://pro.session.codes";
 
 /// Canonical payment-provider code strings — the `payment_provider` value the backend reports on a
 /// payment item (§5.2) and the slug clients key their store/display logic on. Reference these
-/// rather than hardcoding the slug so client code cannot drift from what libsession parses. The C
-/// `SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_*` symbols point at these. An unknown code is still
-/// valid on the wire and passes through as an opaque string.
+/// rather than hardcoding the slug so client code cannot drift from what libsession parses. An
+/// unknown code is still valid on the wire and passes through as an opaque string.
 constexpr std::string_view PAYMENT_PROVIDER_GOOGLE_PLAY = "google_play";
 constexpr std::string_view PAYMENT_PROVIDER_APP_STORE = "app_store";
 // STF = the Session Technology Foundation's out-of-band grant (not a purchasable store).
@@ -142,14 +140,14 @@ struct ProviderURLs {
     std::optional<std::string_view> cancel_subscription_url;  ///< Cancel the subscription
 };
 
-/// Look up the support/management URLs for a provider code (see
-/// SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_*). Returns a pointer to a static per-provider
-/// constant, or nullptr for a provider with no applicable URLs at all (an unknown code, or e.g.
-/// STF); within a returned set each field is present or std::nullopt per that provider.
+/// Look up the support/management URLs for a provider code (see PAYMENT_PROVIDER_*). Returns a
+/// pointer to a static per-provider constant, or nullptr for a provider with no applicable URLs at
+/// all (an unknown code, or e.g. STF); within a returned set each field is present or std::nullopt
+/// per that provider.
 const ProviderURLs* provider_urls(std::string_view provider_code);
 
 /// The user-visible purchasable platforms, as provider-code slugs (a subset of the
-/// SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_* values — currently "google_play" and "app_store").
+/// PAYMENT_PROVIDER_* values — currently "google_play" and "app_store").
 /// Order is not significant; clients pick their own. Hidden mechanisms (e.g. STF) are
 /// excluded — they surface only for users who already hold them — so this is the set that drives a
 /// "purchase via …" store list.
