@@ -1,6 +1,4 @@
 #include <oxenc/hex.h>
-#include <session/config/encrypt.h>
-#include <session/config/user_profile.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
@@ -20,15 +18,9 @@ using namespace std::literals;
 
 namespace {
 struct UserProfileTester {
-    static std::chrono::sys_seconds get_profile_updated_value(config_object* conf) {
-        return std::chrono::sys_seconds{std::chrono::seconds{
-                session::config::unbox<session::config::UserProfile>(conf)->data["t"].integer_or(
-                        0)}};
-    }
-
-    static void set_profile_updated(config_object* conf, std::chrono::sys_seconds value) {
-        session::config::unbox<session::config::UserProfile>(conf)->data["t"] =
-                static_cast<int>(value.time_since_epoch().count());
+    static std::chrono::sys_seconds get_profile_updated_value(
+            const session::config::UserProfile& profile) {
+        return std::chrono::sys_seconds{std::chrono::seconds{profile.data["t"].integer_or(0)}};
     }
 
     static void set_profile_updated(
@@ -36,19 +28,18 @@ struct UserProfileTester {
         profile.data["t"] = static_cast<int>(value.time_since_epoch().count());
     }
 
-    static std::chrono::sys_seconds get_reupload_profile_updated_value(config_object* conf) {
-        return std::chrono::sys_seconds{std::chrono::seconds{
-                session::config::unbox<session::config::UserProfile>(conf)->data["T"].integer_or(
-                        0)}};
+    static std::chrono::sys_seconds get_reupload_profile_updated_value(
+            const session::config::UserProfile& profile) {
+        return std::chrono::sys_seconds{std::chrono::seconds{profile.data["T"].integer_or(0)}};
     }
 
-    static void set_reupload_profile_updated(config_object* conf, std::chrono::sys_seconds value) {
-        session::config::unbox<session::config::UserProfile>(conf)->data["T"] =
-                static_cast<int>(value.time_since_epoch().count());
+    static void set_reupload_profile_updated(
+            session::config::UserProfile& profile, std::chrono::sys_seconds value) {
+        profile.data["T"] = static_cast<int>(value.time_since_epoch().count());
     }
 
-    static uint64_t get_raw_profile_updated_value(config_object* conf) {
-        return session::config::unbox<session::config::UserProfile>(conf)->data["t"].integer_or(0);
+    static int64_t get_raw_profile_updated_value(const session::config::UserProfile& profile) {
+        return profile.data["t"].integer_or(0);
     }
 };
 }  // namespace
@@ -91,7 +82,7 @@ TEST_CASE("UserProfile", "[config][user_profile]") {
           "9012345🎂");
 }
 
-TEST_CASE("user profile C API", "[config][user_profile][c]") {
+TEST_CASE("UserProfile push, dump, merge and conflicts", "[config][user_profile]") {
 
     const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
     auto [ed_pk, ed_sk] = ed25519::keypair(seed);
@@ -103,34 +94,28 @@ TEST_CASE("user profile C API", "[config][user_profile][c]") {
             "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
 
     // Initialize a brand new, empty config because we have no dump data to deal with.
-    char err[256];
-    config_object* conf;
-    int rc = user_profile_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, err);
-    REQUIRE(rc == 0);
+    session::config::UserProfile conf{ed_sk, std::nullopt};
 
     // We don't need to push anything, since this is an empty config
-    CHECK_FALSE(config_needs_push(conf));
+    CHECK_FALSE(conf.needs_push());
     // And we haven't changed anything so don't need to dump to db
-    CHECK_FALSE(config_needs_dump(conf));
+    CHECK_FALSE(conf.needs_dump());
 
     // Since it's empty there shouldn't be a name.
-    const char* name = user_profile_get_name(conf);
-    CHECK(name == nullptr);  // (should be NULL instead of nullptr in C)
+    CHECK_FALSE(conf.get_name());
 
     // We don't need to push since we haven't changed anything, so this call is mainly just for
     // testing:
-    config_push_data* to_push = config_push(conf);
-    REQUIRE(to_push);
-    CHECK(to_push->seqno == 0);
-    REQUIRE(to_push->n_configs == 1);
-    CHECK(to_push->config_lens[0] == 256 + 176);  // 176 = protobuf overhead
-    const char* enc_domain = "UserProfile";
-    REQUIRE(config_encryption_domain(conf) == std::string_view{enc_domain});
+    auto [seqno0, to_push0, obs0] = conf.push();
+    CHECK(seqno0 == 0);
+    REQUIRE(to_push0.size() == 1);
+    CHECK(to_push0[0].size() == 256 + 176);  // 176 = protobuf overhead
+    CHECK(conf.encryption_domain() == "UserProfile"sv);
 
     // There's nothing particularly profound about this value (it is multiple layers of nested
     // protobuf with some encryption and padding halfway through); this test is just here to ensure
     // that our pushed messages are deterministic:
-    CHECK(oxenc::to_hex(to_push->config[0], to_push->config[0] + to_push->config_lens[0]) ==
+    CHECK(oxenc::to_hex(to_push0[0]) ==
           "080112ab030a0012001aa20308062801429b0326ec9746282053eb119228e6c36012966e7d2642163169ba39"
           "98af44ca65f967768dd78ee80fffab6f809f6cef49c73a36c82a89622ff0de2ceee06b8c638e2c876fa9047f"
           "449dbe24b1fc89281a264fe90abdeffcdd44f797bd4572a6c5ae8d88bf372c3c717943ebd570222206fabf0e"
@@ -142,43 +127,35 @@ TEST_CASE("user profile C API", "[config][user_profile][c]") {
           "5240d90cbb360fafec0b7eff4c676ae598540813d062dc9468365c73b4cfa2ffd02d48cdcd8f0c71324c6d0a"
           "60346a7a0e50af3be64684b37f9e6c831115bf112ddd18acde08eaec376f0872a3952000");
 
-    free(to_push);
-
     // These should also be unset:
-    auto pic = user_profile_get_pic(conf);
-    CHECK(strlen(pic.url) == 0);
-    CHECK(user_profile_get_nts_priority(conf) == 0);
-    CHECK(user_profile_get_nts_expiry(conf) == 0);
+    CHECK(conf.get_profile_pic().empty());
+    CHECK(conf.get_nts_priority() == 0);
+    CHECK_FALSE(conf.get_nts_expiry());
 
     // Now let's go set them:
-    CHECK(0 == user_profile_set_name(conf, "Kallie"));
-    user_profile_pic p;
-    strcpy(p.url, "http://example.org/omg-pic-123.bmp");  // NB: length must be < sizeof(p.url)!
-    memcpy(p.key, "secret78901234567890123456789012", 32);
-    CHECK(0 == user_profile_set_pic(conf, p));
-    user_profile_set_nts_priority(conf, 9);
+    conf.set_name("Kallie");
+    conf.set_profile_pic(
+            "http://example.org/omg-pic-123.bmp", "secret78901234567890123456789012"_bytes);
+    conf.set_nts_priority(9);
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{123s});
 
     // Retrieve them just to make sure they set properly:
-    name = user_profile_get_name(conf);
-    REQUIRE(name != nullptr);  // (should be NULL instead of nullptr in C)
-    CHECK(name == "Kallie"sv);
+    CHECK(conf.get_name() == "Kallie"sv);
 
-    pic = user_profile_get_pic(conf);
-    REQUIRE(pic.url != ""s);
-    CHECK(pic.url == "http://example.org/omg-pic-123.bmp"sv);
-    CHECK(std::ranges::equal(to_byte_span(pic.key), "secret78901234567890123456789012"_bytes));
+    auto pic = conf.get_profile_pic();
+    REQUIRE_FALSE(pic.empty());
+    CHECK(pic.url == "http://example.org/omg-pic-123.bmp");
+    CHECK(std::ranges::equal(pic.key, "secret78901234567890123456789012"_bytes));
 
-    CHECK(user_profile_get_nts_priority(conf) == 9);
+    CHECK(conf.get_nts_priority() == 9);
 
     // Since we've made changes, we should need to push new config to the swarm, *and* should need
     // to dump the updated state:
-
-    CHECK(config_needs_push(conf));
-    CHECK(config_needs_dump(conf));
-    to_push = config_push(conf);
-    CHECK(to_push->seqno == 1);  // incremented since we made changes (this only increments once
-                                 // between dumps; even though we changed two fields here).
+    CHECK(conf.needs_push());
+    CHECK(conf.needs_dump());
+    auto [seqno, to_push, obs] = conf.push();
+    CHECK(seqno == 1);  // incremented since we made changes (this only increments once between
+                        // dumps; even though we changed two fields here).
 
     // The hash of a completely empty, initial seqno=0 message:
     auto exp_hash0 = "ea173b57beca8af18c3519a7bbf69c3e7a05d1c049fa9558341d8ebb48b0c965"_hex_b;
@@ -216,27 +193,18 @@ TEST_CASE("user profile C API", "[config][user_profile][c]") {
             "056009a9ebf58d45d7d696b74e0c7ff0499c4d23204976f19561dc0dba6dc53a2497d28ce03498ea"
             "49bf122762d7bc1d6d9c02f6d54f8384"_hex_b;
 
-    // Copy this out; we need to hold onto it to do the confirmation later on
-    seqno_t seqno = to_push->seqno;
-
-    // config_push gives us back a buffer that we are required to free when done.  (Without this
-    // we'd leak memory!)
-    free(to_push);
-
     // We haven't dumped, so still need to dump:
-    CHECK(config_needs_dump(conf));
+    CHECK(conf.needs_dump());
     // We did call push, but we haven't confirmed it as stored yet, so this will still return true:
-    CHECK(config_needs_push(conf));
-    unsigned char* dump1;
-    size_t dump1len;
+    CHECK(conf.needs_push());
 
-    config_dump(conf, &dump1, &dump1len);
+    auto dump1 = conf.dump();
     // (in a real client we'd now store this to disk)
 
-    CHECK_FALSE(config_needs_dump(conf));
+    CHECK_FALSE(conf.needs_dump());
 
     // clang-format off
-    CHECK(printable(dump1, dump1len) == printable(
+    CHECK(printable(dump1) == printable(
         "d"
           "1:!" "i2e"
           "1:${}:{}"
@@ -246,20 +214,17 @@ TEST_CASE("user profile C API", "[config][user_profile][c]") {
           "1:+" "de"
         "e"_format(exp_push1_decrypted.size(), session::to_string(exp_push1_decrypted))));
     // clang-format on
-    free(dump1);  // done with the dump; don't leak!
-
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
 
     // So now imagine we got back confirmation from the swarm that the push has been stored:
-    config_confirm_pushed(conf, seqno, &(tmphash = "fakehash1"), 1);
+    conf.confirm_pushed(seqno, {"fakehash1"});
 
-    CHECK_FALSE(config_needs_push(conf));
-    CHECK(config_needs_dump(conf));  // The confirmation changes state, so this makes us need a dump
-                                     // again.
-    config_dump(conf, &dump1, &dump1len);
+    CHECK_FALSE(conf.needs_push());
+    CHECK(conf.needs_dump());  // The confirmation changes state, so this makes us need a dump
+                               // again.
+    dump1 = conf.dump();
 
     // clang-format off
-    CHECK(printable(dump1, dump1len) == printable(
+    CHECK(printable(dump1) == printable(
         "d"
           "1:!" "i0e"
           "1:${}:{}"
@@ -269,306 +234,243 @@ TEST_CASE("user profile C API", "[config][user_profile][c]") {
           "1:+" "de"
         "e"_format(exp_push1_decrypted.size(), session::to_string(exp_push1_decrypted))));
     // clang-format on
-    free(dump1);
 
-    CHECK_FALSE(config_needs_dump(conf));
+    CHECK_FALSE(conf.needs_dump());
 
     // Now we're going to set up a second, competing config object (in the real world this would be
     // another Session client somewhere).
 
     // Start with an empty config, as above:
-    config_object* conf2;
-    REQUIRE(user_profile_init(&conf2, to_unsigned(ed_sk.data()), NULL, 0, err) == 0);
-    CHECK_FALSE(config_needs_dump(conf2));
+    session::config::UserProfile conf2{ed_sk, std::nullopt};
+    CHECK_FALSE(conf2.needs_dump());
 
     // Now imagine we just pulled down the encrypted string from the swarm; we merge it into conf2:
-    const unsigned char* merge_data[1];
-    const char* merge_hash[1];
-    size_t merge_size[1];
-    merge_hash[0] = "fakehash1";
-    merge_data[0] = to_unsigned(exp_push1_encrypted.data());
-    merge_size[0] = exp_push1_encrypted.size();
-    config_string_list* accepted = config_merge(conf2, merge_hash, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "fakehash1"sv);
-    free(accepted);
+    std::vector<std::pair<std::string, std::span<const std::byte>>> merge_configs;
+    merge_configs.emplace_back("fakehash1", exp_push1_encrypted);
+    CHECK(conf2.merge(merge_configs) == std::unordered_set{{"fakehash1"s}});
 
     // Our state has changed, so we need to dump:
-    CHECK(config_needs_dump(conf2));
-    unsigned char* dump2;
-    size_t dump2len;
-    config_dump(conf2, &dump2, &dump2len);
+    CHECK(conf2.needs_dump());
+    conf2.dump();
     // (store in db)
-    free(dump2);
-    CHECK_FALSE(config_needs_dump(conf2));
+    CHECK_FALSE(conf2.needs_dump());
 
     // We *don't* need to push: even though we updated, all we did is update to the merged data (and
     // didn't have any sort of merge conflict needed):
-    REQUIRE_FALSE(config_needs_push(conf2));
+    REQUIRE_FALSE(conf2.needs_push());
 
     // Now let's create a conflicting update:
 
     // Change the name on both clients:
-    user_profile_set_name(conf, "Nibbler");
+    conf.set_name("Nibbler");
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{123s});
 
-    user_profile_set_name(conf2, "Raz");
+    conf2.set_name("Raz");
 
     // And, on conf2, we're also going to change some other things:
-    strcpy(p.url, "http://new.example.com/pic");
-    memcpy(p.key, "qwert\0yuio1234567890123456789012", 32);
-    user_profile_set_pic(conf2, p);
+    conf2.set_profile_pic("http://new.example.com/pic", "qwert\0yuio1234567890123456789012"_bytes);
 
-    user_profile_set_nts_expiry(conf2, 86400);
-    CHECK(user_profile_get_nts_expiry(conf2) == 86400);
+    conf2.set_nts_expiry(86400s);
+    CHECK(conf2.get_nts_expiry() == 86400s);
 
     // Note-to-self's own delete-before pair: it needs them here because it has no contacts entry to
     // carry them, unlike every other conversation.
-    CHECK(user_profile_get_nts_delete_before(conf2) == 0);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 0);
-    user_profile_set_nts_delete_before(conf2, 1700000000);
-    user_profile_set_nts_delete_attach_before(conf2, 1700000500);
-    CHECK(user_profile_get_nts_delete_before(conf2) == 1700000000);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 1700000500);
-    // Zero clears, rather than meaning "the epoch".
-    user_profile_set_nts_delete_before(conf2, 0);
-    CHECK(user_profile_get_nts_delete_before(conf2) == 0);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 1700000500);
+    constexpr std::chrono::sys_seconds unset{};
+    constexpr std::chrono::sys_seconds t0{1700000000s};
+    CHECK(conf2.get_nts_delete_before() == unset);
+    CHECK(conf2.get_nts_delete_attach_before() == unset);
+    conf2.set_nts_delete_before(t0);
+    conf2.set_nts_delete_attach_before(t0 + 500s);
+    CHECK(conf2.get_nts_delete_before() == t0);
+    CHECK(conf2.get_nts_delete_attach_before() == t0 + 500s);
+    // The epoch clears, rather than being stored as a time.
+    conf2.set_nts_delete_before(unset);
+    CHECK(conf2.get_nts_delete_before() == unset);
+    CHECK(conf2.get_nts_delete_attach_before() == t0 + 500s);
 
     // Deleting the messages takes their attachments too, so an attachment instruction the message
     // one already covers is dropped rather than kept saying nothing.
-    user_profile_set_nts_delete_before(conf2, 1700000500);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 0);
+    conf2.set_nts_delete_before(t0 + 500s);
+    CHECK(conf2.get_nts_delete_attach_before() == unset);
 
     // And from the other side: one that arrives already covered is not recorded at all.
-    user_profile_set_nts_delete_attach_before(conf2, 1700000400);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 0);
+    conf2.set_nts_delete_attach_before(t0 + 400s);
+    CHECK(conf2.get_nts_delete_attach_before() == unset);
 
     // A later one still means something, and is kept.
-    user_profile_set_nts_delete_attach_before(conf2, 1700000900);
-    CHECK(user_profile_get_nts_delete_attach_before(conf2) == 1700000900);
-    CHECK(user_profile_get_nts_delete_before(conf2) == 1700000500);
+    conf2.set_nts_delete_attach_before(t0 + 900s);
+    CHECK(conf2.get_nts_delete_attach_before() == t0 + 900s);
+    CHECK(conf2.get_nts_delete_before() == t0 + 500s);
 
-    CHECK(user_profile_get_blinded_msgreqs(conf2) == -1);
-    user_profile_set_blinded_msgreqs(conf2, 0);
-    CHECK(user_profile_get_blinded_msgreqs(conf2) == 0);
-    user_profile_set_blinded_msgreqs(conf2, -1);
-    CHECK(user_profile_get_blinded_msgreqs(conf2) == -1);
-    user_profile_set_blinded_msgreqs(conf2, 1);
-    CHECK(user_profile_get_blinded_msgreqs(conf2) == 1);
+    CHECK_FALSE(conf2.get_blinded_msgreqs());
+    conf2.set_blinded_msgreqs(false);
+    CHECK(conf2.get_blinded_msgreqs() == false);
+    conf2.set_blinded_msgreqs(std::nullopt);
+    CHECK_FALSE(conf2.get_blinded_msgreqs());
+    conf2.set_blinded_msgreqs(true);
+    CHECK(conf2.get_blinded_msgreqs() == true);
 
-    CHECK(user_profile_get_pro_auto_renewing(conf2) == 0);
-    user_profile_set_pro_auto_renewing(conf2, 1);
-    CHECK(user_profile_get_pro_auto_renewing(conf2) == 1);
-    user_profile_set_pro_auto_renewing(conf2, 0);
-    CHECK(user_profile_get_pro_auto_renewing(conf2) == 0);
+    CHECK_FALSE(conf2.get_pro_auto_renewing());
+    conf2.set_pro_auto_renewing(true);
+    CHECK(conf2.get_pro_auto_renewing());
+    conf2.set_pro_auto_renewing(false);
+    CHECK_FALSE(conf2.get_pro_auto_renewing());
 
-    CHECK(user_profile_get_pro_grace_period(conf2) == 0);
-    user_profile_set_pro_grace_period(conf2, 3600);
-    CHECK(user_profile_get_pro_grace_period(conf2) == 3600);
+    CHECK(conf2.get_pro_grace_period() == 0s);
+    conf2.set_pro_grace_period(1h);
+    CHECK(conf2.get_pro_grace_period() == 1h);
     // Zero erases and reads back as 0 -- unset and zero are the same account state here, which is
     // why there is deliberately no presence check to go with it.
-    user_profile_set_pro_grace_period(conf2, 0);
-    CHECK(user_profile_get_pro_grace_period(conf2) == 0);
+    conf2.set_pro_grace_period(0s);
+    CHECK(conf2.get_pro_grace_period() == 0s);
     // Negative clears rather than storing a negative duration.
-    user_profile_set_pro_grace_period(conf2, -5);
-    CHECK(user_profile_get_pro_grace_period(conf2) == 0);
+    conf2.set_pro_grace_period(-5s);
+    CHECK(conf2.get_pro_grace_period() == 0s);
 
     UserProfileTester::set_profile_updated(conf2, std::chrono::sys_seconds{124s});
 
     // Both have changes, so push need a push
-    CHECK(config_needs_push(conf));
-    CHECK(config_needs_push(conf2));
-    to_push = config_push(conf);
+    CHECK(conf.needs_push());
+    CHECK(conf2.needs_push());
+    std::tie(seqno, to_push, obs) = conf.push();
+    CHECK(seqno == 2);  // incremented, since we made a field change
+    conf.confirm_pushed(seqno, {"fakehash2"});
 
-    CHECK(to_push->seqno == 2);  // incremented, since we made a field change
-    config_confirm_pushed(conf2, to_push->seqno, &(tmphash = "fakehash2"), 1);
+    auto [seqno2, to_push2, obs2] = conf2.push();
+    CHECK(seqno2 == 2);  // incremented, since we made a field change
+    conf2.confirm_pushed(seqno2, {"fakehash3"});
 
-    config_push_data* to_push2 = config_push(conf2);
-    CHECK(to_push2->seqno == 2);  // incremented, since we made a field change
-    config_confirm_pushed(conf2, to_push2->seqno, &(tmphash = "fakehash3"), 1);
-
-    config_dump(conf, &dump1, &dump1len);
-    config_dump(conf2, &dump2, &dump2len);
+    conf.dump();
+    conf2.dump();
     // (store in db)
-    free(dump1);
-    free(dump2);
 
     // Since we set different things, we're going to get back different serialized data to be
     // pushed:
-    REQUIRE(to_push->n_configs == 1);
-    REQUIRE(to_push2->n_configs == 1);
-    CHECK(printable(to_push->config[0], to_push->config_lens[0]) !=
-          printable(to_push2->config[0], to_push2->config_lens[0]));
+    REQUIRE(to_push.size() == 1);
+    REQUIRE(to_push2.size() == 1);
+    CHECK(printable(to_push[0]) != printable(to_push2[0]));
 
     // Now imagine that each client pushed its `seqno=2` config to the swarm, but then each client
     // also fetches new messages and pulls down the other client's `seqno=2` value.
 
     // Feed the new config into each other.  (This array could hold multiple configs if we pulled
     // down more than one).
-    merge_hash[0] = "fakehash2";
-    merge_data[0] = to_push->config[0];
-    merge_size[0] = to_push->config_lens[0];
-    accepted = config_merge(conf2, merge_hash, merge_data, merge_size, 1);
-    free(to_push);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "fakehash2"sv);
-    free(accepted);
-    merge_hash[0] = "fakehash3";
-    merge_data[0] = to_push2->config[0];
-    merge_size[0] = to_push2->config_lens[0];
-    accepted = config_merge(conf, merge_hash, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "fakehash3"sv);
-    free(accepted);
-    free(to_push2);
+    merge_configs.clear();
+    merge_configs.emplace_back("fakehash2", to_push[0]);
+    CHECK(conf2.merge(merge_configs) == std::unordered_set{{"fakehash2"s}});
+    merge_configs.clear();
+    merge_configs.emplace_back("fakehash3", to_push2[0]);
+    CHECK(conf.merge(merge_configs) == std::unordered_set{{"fakehash3"s}});
 
     // Now after the merge we *will* want to push from both client, since both will have generated a
     // merge conflict update (with seqno = 3).
-    to_push = config_push(conf);
-    to_push2 = config_push(conf2);
+    std::tie(seqno, to_push, obs) = conf.push();
+    std::tie(seqno2, to_push2, obs2) = conf2.push();
 
-    REQUIRE(to_push->seqno == 3);
-    REQUIRE(to_push2->seqno == 3);
-    REQUIRE(config_needs_push(conf));
-    REQUIRE(config_needs_push(conf2));
+    REQUIRE(seqno == 3);
+    REQUIRE(seqno2 == 3);
+    REQUIRE(conf.needs_push());
+    REQUIRE(conf2.needs_push());
 
     // They should have resolved the conflict to the same thing:
-    CHECK(user_profile_get_name(conf) == "Nibbler"sv);
-    CHECK(user_profile_get_name(conf2) == "Nibbler"sv);
+    CHECK(conf.get_name() == "Nibbler"sv);
+    CHECK(conf2.get_name() == "Nibbler"sv);
     // (Note that they could have also both resolved to "Raz" here, but the hash of the serialized
     // message just happens to have a higher hash -- and thus gets priority -- for this particular
     // test).
 
     // Since only one of them set a profile pic there should be no conflict there:
-    pic = user_profile_get_pic(conf);
-#if defined(__APPLE__) || defined(__clang__) || defined(__llvm__)
-    REQUIRE(pic.url);
-#else
-    REQUIRE(pic.url != nullptr);
-#endif
-    CHECK(pic.url == "http://new.example.com/pic"sv);
-#if defined(__APPLE__) || defined(__clang__) || defined(__llvm__)
-    REQUIRE(pic.key);
-#else
-    REQUIRE(pic.key != nullptr);
-#endif
-    CHECK(oxenc::to_hex(to_byte_span(pic.key)) ==
-          "7177657274007975696f31323334353637383930313233343536373839303132");
-    pic = user_profile_get_pic(conf2);
-#if defined(__APPLE__) || defined(__clang__) || defined(__llvm__)
-    REQUIRE(pic.url);
-#else
-    REQUIRE(pic.url != nullptr);
-#endif
-    CHECK(pic.url == "http://new.example.com/pic"sv);
-#if defined(__APPLE__) || defined(__clang__) || defined(__llvm__)
-    REQUIRE(pic.key);
-#else
-    REQUIRE(pic.key != nullptr);
-#endif
-    CHECK(oxenc::to_hex(to_byte_span(pic.key)) ==
-          "7177657274007975696f31323334353637383930313233343536373839303132");
+    for (auto* c : {&conf, &conf2}) {
+        pic = c->get_profile_pic();
+        REQUIRE_FALSE(pic.empty());
+        CHECK(pic.url == "http://new.example.com/pic");
+        CHECK(oxenc::to_hex(pic.key) ==
+              "7177657274007975696f31323334353637383930313233343536373839303132");
 
-    CHECK(user_profile_get_nts_priority(conf) == 9);
-    CHECK(user_profile_get_nts_priority(conf2) == 9);
-    CHECK(user_profile_get_nts_expiry(conf) == 86400);
-    CHECK(user_profile_get_nts_expiry(conf2) == 86400);
-    CHECK(user_profile_get_blinded_msgreqs(conf) == 1);
-    CHECK(user_profile_get_blinded_msgreqs(conf2) == 1);
+        CHECK(c->get_nts_priority() == 9);
+        CHECK(c->get_nts_expiry() == 86400s);
+        CHECK(c->get_blinded_msgreqs() == true);
+    }
 
-    config_confirm_pushed(conf, to_push->seqno, &(tmphash = "fakehash4"), 1);
-    config_confirm_pushed(conf2, to_push2->seqno, &(tmphash = "fakehash4"), 1);
+    conf.confirm_pushed(seqno, {"fakehash4"});
+    conf2.confirm_pushed(seqno2, {"fakehash4"});
 
-    config_dump(conf, &dump1, &dump1len);
-    config_dump(conf2, &dump2, &dump2len);
+    conf.dump();
+    conf2.dump();
     // (store in db)
-    free(dump1);
-    free(dump2);
 
-    CHECK_FALSE(config_needs_dump(conf));
-    CHECK_FALSE(config_needs_dump(conf2));
-    CHECK_FALSE(config_needs_push(conf));
-    CHECK_FALSE(config_needs_push(conf2));
+    CHECK_FALSE(conf.needs_dump());
+    CHECK_FALSE(conf2.needs_dump());
+    CHECK_FALSE(conf.needs_push());
+    CHECK_FALSE(conf2.needs_push());
 
     // Check the current pic
-    pic = user_profile_get_pic(conf);
-    REQUIRE(pic.url != ""s);
-
-    CHECK(pic.url == "http://new.example.com/pic"sv);
-    CHECK(std::ranges::equal(to_byte_span(pic.key), "qwert\0yuio1234567890123456789012"_bytes));
+    pic = conf.get_profile_pic();
+    REQUIRE_FALSE(pic.empty());
+    CHECK(pic.url == "http://new.example.com/pic");
+    CHECK(std::ranges::equal(pic.key, "qwert\0yuio1234567890123456789012"_bytes));
 
     // Reupload the "current" pic and confirm it gets returned
-    strcpy(p.url, "testUrl");
-    memcpy(p.key, "secret78901234567890123456789000", 32);
-    CHECK(0 == user_profile_set_reupload_pic(conf, p));
+    conf.set_reupload_profile_pic("testUrl", "secret78901234567890123456789000"_bytes);
 
-    pic = user_profile_get_pic(conf);
-    REQUIRE(pic.url != ""s);
-
-    CHECK(pic.url == "testUrl"sv);
-    CHECK(std::ranges::equal(to_byte_span(pic.key), "secret78901234567890123456789000"_bytes));
+    pic = conf.get_profile_pic();
+    REQUIRE_FALSE(pic.empty());
+    CHECK(pic.url == "testUrl");
+    CHECK(std::ranges::equal(pic.key, "secret78901234567890123456789000"_bytes));
 
     // Upload a "new" pic and it now gets returned
-    strcpy(p.url, "testNewUrl");
-    memcpy(p.key, "secret78901234567890123456789111", 32);
-    CHECK(0 == user_profile_set_pic(conf, p));
-    pic = user_profile_get_pic(conf);
-    REQUIRE(pic.url != ""s);
-
-    CHECK(pic.url == "testNewUrl"sv);
-    CHECK(std::ranges::equal(to_byte_span(pic.key), "secret78901234567890123456789111"_bytes));
+    const auto new_key = "secret78901234567890123456789111"_bytes;
+    conf.set_profile_pic("testNewUrl", new_key);
+    pic = conf.get_profile_pic();
+    REQUIRE_FALSE(pic.empty());
+    CHECK(pic.url == "testNewUrl");
+    CHECK(std::ranges::equal(pic.key, new_key));
 
     // Ensure the timestamp for the last modified pic gets updated correctly when the name gets set
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{0s});
     UserProfileTester::set_reupload_profile_updated(conf, std::chrono::sys_seconds{0s});
 
-    CHECK(0 == user_profile_set_pic(conf, p));
+    conf.set_profile_pic("testNewUrl", new_key);
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{123s});
-    user_profile_set_name(conf, "test1");
-    CHECK(UserProfileTester::get_profile_updated_value(conf).time_since_epoch().count() != 123);
+    conf.set_name("test1");
+    CHECK(UserProfileTester::get_profile_updated_value(conf) != std::chrono::sys_seconds{123s});
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{0s});
 
     UserProfileTester::set_reupload_profile_updated(conf, std::chrono::sys_seconds{124s});
-    CHECK(0 == user_profile_set_reupload_pic(conf, p));
-    user_profile_set_name(conf, "test2");
-    CHECK(UserProfileTester::get_reupload_profile_updated_value(conf).time_since_epoch().count() !=
-          124);
+    conf.set_reupload_profile_pic("testNewUrl", new_key);
+    conf.set_name("test2");
+    CHECK(UserProfileTester::get_reupload_profile_updated_value(conf) !=
+          std::chrono::sys_seconds{124s});
 
     // Ensure the timestamp for the last modified pic gets updated correctly when the blinded msgreq
     // is set
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{0s});
     UserProfileTester::set_reupload_profile_updated(conf, std::chrono::sys_seconds{0s});
 
-    strcpy(p.url, "http://example.org/omg-pic-124.bmp");  // NB: length must be < sizeof(p.url)!
-    CHECK(0 == user_profile_set_pic(conf, p));
+    conf.set_profile_pic("http://example.org/omg-pic-124.bmp", new_key);
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{123s});
-    user_profile_set_blinded_msgreqs(conf, 0);
-    CHECK(UserProfileTester::get_profile_updated_value(conf).time_since_epoch().count() != 123);
+    conf.set_blinded_msgreqs(false);
+    CHECK(UserProfileTester::get_profile_updated_value(conf) != std::chrono::sys_seconds{123s});
     UserProfileTester::set_profile_updated(conf, std::chrono::sys_seconds{0s});
 
     UserProfileTester::set_reupload_profile_updated(conf, std::chrono::sys_seconds{124s});
-    CHECK(0 == user_profile_set_reupload_pic(conf, p));
-    user_profile_set_blinded_msgreqs(conf, 1);
-    CHECK(UserProfileTester::get_reupload_profile_updated_value(conf).time_since_epoch().count() !=
-          124);
+    conf.set_reupload_profile_pic("http://example.org/omg-pic-124.bmp", new_key);
+    conf.set_blinded_msgreqs(true);
+    CHECK(UserProfileTester::get_reupload_profile_updated_value(conf) !=
+          std::chrono::sys_seconds{124s});
 
-    // Ensure the timestamp is stored in seconds seconds (was incorrectly stored as microseconds)
-    auto time_before_call = std::chrono::system_clock::now();
-    strcpy(p.url, "http://example.org/omg-pic-125.bmp");  // NB: length must be < sizeof(p.url)!
-    CHECK(0 == user_profile_set_pic(conf, p));
-    auto time_after_call = std::chrono::system_clock::now();
+    // Ensure the timestamp is stored in seconds (was incorrectly stored as microseconds)
     auto before_seconds =
-            std::chrono::duration_cast<std::chrono::seconds>(time_before_call.time_since_epoch())
-                    .count();
-    auto after_seconds =
-            std::chrono::duration_cast<std::chrono::seconds>(time_before_call.time_since_epoch())
-                    .count();
+            std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now());
+    conf.set_profile_pic("http://example.org/omg-pic-125.bmp", new_key);
+    auto after_seconds = std::chrono::ceil<std::chrono::seconds>(std::chrono::system_clock::now());
 
     auto raw_value = UserProfileTester::get_raw_profile_updated_value(conf);
-    INFO("Checking if raw_value " << raw_value << " is within the range [" << before_seconds << ", "
-                                  << after_seconds << "]");
-    CHECK((raw_value >= before_seconds && raw_value <= after_seconds));
+    INFO("Checking if raw_value " << raw_value << " is within the range ["
+                                  << before_seconds.time_since_epoch().count() << ", "
+                                  << after_seconds.time_since_epoch().count() << "]");
+    CHECK(raw_value >= before_seconds.time_since_epoch().count());
+    CHECK(raw_value <= after_seconds.time_since_epoch().count());
 }
 
 TEST_CASE("UserProfile media-saved notifications", "[config][user_profile]") {
@@ -680,9 +582,7 @@ TEST_CASE("UserProfile Pro Storage", "[config][user_profile][pro]") {
     auto [signing_pk, signing_sk] = ed25519::keypair();
 
     session::config::ProConfig pro_cpp = {};
-    pro_pro_config pro = {};
     {
-        // CPP
         pro_cpp.rotating_privkey = rotating_sk;
         pro_cpp.proof.rotating_pubkey = rotating_pk;
         pro_cpp.proof.expiry_at = std::chrono::sys_seconds(1s);
@@ -691,12 +591,6 @@ TEST_CASE("UserProfile Pro Storage", "[config][user_profile][pro]") {
         static_assert(pro_cpp.proof.revocation_tag.max_size() == revocation_tag.size());
         std::memcpy(
                 pro_cpp.proof.revocation_tag.data(), revocation_tag.data(), revocation_tag.size());
-
-        // C
-        std::memcpy(pro.rotating_privkey.data, rotating_sk.data(), rotating_sk.size());
-        std::memcpy(pro.proof.rotating_pubkey.data, rotating_pk.data(), rotating_pk.size());
-        pro.proof.expiry_ts = pro_cpp.proof.expiry_at.time_since_epoch().count();
-        std::memcpy(pro.proof.revocation_tag.data, revocation_tag.data(), revocation_tag.size());
     }
 
     UserProfileTester::set_profile_updated(profile, std::chrono::sys_seconds{123s});

@@ -1,7 +1,7 @@
 #include <oxenc/hex.h>
-#include <session/config/convo_info_volatile.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <chrono>
 #include <session/config/convo_info_volatile.hpp>
 #include <session/types.hpp>
@@ -50,7 +50,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
 
     CHECK_FALSE(convos.needs_push());
     CHECK_FALSE(convos.needs_dump());
-    CHECK(std::get<seqno_t>(convos.push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(convos.push()) == 0);
 
     const auto now_ms = session::clock_now_ms();
 
@@ -127,7 +127,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
     session::config::ConvoInfoVolatile convos2{seed, convos.dump()};
     CHECK_FALSE(convos.needs_push());
     CHECK_FALSE(convos.needs_dump());
-    CHECK(std::get<seqno_t>(convos.push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(convos.push()) == 1);
     CHECK_FALSE(convos.needs_dump());  // Because we just called dump() above, to load up
                                        // convos2.
 
@@ -191,7 +191,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
     convos2.confirm_pushed(seqno, {"hash2"});
 
     CHECK_FALSE(convos.needs_push());
-    CHECK(std::get<seqno_t>(convos.push()) == seqno);
+    CHECK(std::get<session::config::seqno_t>(convos.push()) == seqno);
 
     using session::config::convo::blinded_one_to_one;
     using session::config::convo::community;
@@ -290,283 +290,23 @@ TEST_CASE("Conversations", "[config][conversations]") {
     CHECK_THROWS(convos.get_or_construct_blinded_1to1(invalid_id_2));
 }
 
-TEST_CASE("Conversations (C API)", "[config][conversations][c]") {
+TEST_CASE("Conversation id and URL validation", "[config][conversations]") {
     const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
+    session::config::ConvoInfoVolatile convos{seed, std::nullopt};
 
-    REQUIRE(oxenc::to_hex(ed_pk.begin(), ed_pk.end()) ==
-            "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7");
-    REQUIRE(oxenc::to_hex(curve_pk.begin(), curve_pk.end()) ==
-            "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
+    CHECK_FALSE(
+            convos.get_1to1("055000000000000000000000000000000000000000000000000000000000000000"));
+    CHECK_THROWS_WITH(
+            convos.get_1to1("05123456"),
+            "Invalid session ID: expected 66 hex digits starting with 05; got 05123456");
 
-    config_object* conf;
-    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, NULL));
-
-    const char* const definitely_real_id =
-            "055000000000000000000000000000000000000000000000000000000000000000";
-
-    convo_info_volatile_1to1 c;
-    CHECK_FALSE(convo_info_volatile_get_1to1(conf, &c, definitely_real_id));
-    CHECK(conf->last_error == nullptr);
-
-    CHECK_FALSE(convo_info_volatile_get_1to1(conf, &c, "05123456"));
-    CHECK(conf->last_error ==
-          "Invalid session ID: expected 66 hex digits starting with 05; got 05123456"sv);
-
-    CHECK(convo_info_volatile_size(conf) == 0);
-
-    CHECK(convo_info_volatile_get_or_construct_1to1(conf, &c, definitely_real_id));
-
-    CHECK(c.session_id == std::string_view{definitely_real_id});
-    CHECK(c.last_read == 0);
-    CHECK_FALSE(c.unread);
-
-    CHECK_FALSE(config_needs_push(conf));
-    CHECK_FALSE(config_needs_dump(conf));
-
-    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-
-    c.last_read = now_ms;
-
-    // The new data doesn't get stored until we call this:
-    convo_info_volatile_set_1to1(conf, &c);
-
-    convo_info_volatile_legacy_group cg;
-    REQUIRE_FALSE(convo_info_volatile_get_legacy_group(conf, &cg, definitely_real_id));
-    REQUIRE(convo_info_volatile_get_1to1(conf, &c, definitely_real_id));
-    CHECK(c.last_read == now_ms);
-
-    CHECK(config_needs_push(conf));
-    CHECK(config_needs_dump(conf));
-
-    const auto community_pubkey =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_hex_b;
-
-    convo_info_volatile_community og;
-
-    CHECK_FALSE(convo_info_volatile_get_or_construct_community(
-            conf,
-            &og,
-            "bad-url",
-            "room",
-            "0000000000000000000000000000000000000000000000000000000000000000"_hex_u.data()));
-    CHECK(conf->last_error == "Invalid URL: invalid/missing protocol://"sv);
-    CHECK_FALSE(convo_info_volatile_get_or_construct_community(
-            conf,
-            &og,
-            "https://example.com",
-            "bad room name",
-            "0000000000000000000000000000000000000000000000000000000000000000"_hex_u.data()));
-    CHECK(conf->last_error == "Invalid community URL: room token contains invalid characters"sv);
-
-    CHECK(convo_info_volatile_get_or_construct_community(
-            conf,
-            &og,
-            "http://Example.ORG:5678",
-            "SudokuRoom",
-            to_unsigned(community_pubkey.data())));
-    CHECK(conf->last_error == nullptr);
-    CHECK(og.base_url == "http://example.org:5678"sv);  // Note: lower-case
-    CHECK(og.room == "sudokuroom"sv);                   // Note: lower-case
-    CHECK(oxenc::to_hex(og.pubkey, og.pubkey + 32) ==
-          "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
-    og.unread = true;
-
-    // The new data doesn't get stored until we call this:
-    convo_info_volatile_set_community(conf, &og);
-
-    const char* const blinded_id =
-            "150000000000000000000000000000000000101010111010000110100001210000";
-    convo_info_volatile_blinded_1to1 b1;
-    REQUIRE_FALSE(convo_info_volatile_get_blinded_1to1(conf, &b1, blinded_id));
-    REQUIRE(convo_info_volatile_get_or_construct_blinded_1to1(conf, &b1, blinded_id));
-    b1.last_read = now_ms;
-    convo_info_volatile_set_blinded_1to1(conf, &b1);
-
-    CHECK(config_needs_push(conf));
-    CHECK(config_needs_dump(conf));
-
-    config_push_data* to_push = config_push(conf);
-    auto seqno = to_push->seqno;
-    CHECK(seqno == 1);
-    REQUIRE(to_push->n_configs == 1);
-    free(to_push);
-
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
-
-    // Pretend we uploaded it
-    config_confirm_pushed(conf, seqno, &(tmphash = "hash1"), 1);
-    CHECK(config_needs_dump(conf));
-    CHECK_FALSE(config_needs_push(conf));
-
-    unsigned char* dump;
-    size_t dumplen;
-    config_dump(conf, &dump, &dumplen);
-
-    config_object* conf2;
-    REQUIRE(convo_info_volatile_init(&conf2, to_unsigned(ed_sk.data()), dump, dumplen, NULL) == 0);
-    free(dump);
-
-    CHECK_FALSE(config_needs_push(conf2));
-    CHECK_FALSE(config_needs_dump(conf2));
-
-    REQUIRE(convo_info_volatile_get_1to1(conf2, &c, definitely_real_id));
-    CHECK(c.last_read == now_ms);
-    CHECK(c.session_id == std::string_view{definitely_real_id});
-    CHECK_FALSE(c.unread);
-
-    REQUIRE(convo_info_volatile_get_community(conf2, &og, "http://EXAMPLE.org:5678", "sudokuRoom"));
-    CHECK(og.base_url == "http://example.org:5678"sv);
-    CHECK(og.room == "sudokuroom"sv);
-    CHECK(oxenc::to_hex(og.pubkey, og.pubkey + 32) == to_hex(community_pubkey));
-
-    auto another_id = "051111111111111111111111111111111111111111111111111111111111111111";
-    convo_info_volatile_1to1 c2;
-    REQUIRE(convo_info_volatile_get_or_construct_1to1(conf2, &c2, another_id));
-    c2.unread = true;
-    convo_info_volatile_set_1to1(conf2, &c2);
-
-    REQUIRE(convo_info_volatile_get_or_construct_legacy_group(
-            conf2, &cg, "05cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
-    cg.last_read = now_ms - 50;
-    convo_info_volatile_set_legacy_group(conf2, &cg);
-    CHECK(config_needs_push(conf2));
-
-    convo_info_volatile_blinded_1to1 b2;
-    REQUIRE(convo_info_volatile_get_or_construct_blinded_1to1(
-            conf2, &b2, "2512345ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
-    b2.unread = true;
-    convo_info_volatile_set_blinded_1to1(conf2, &b2);
-    CHECK(config_needs_push(conf2));
-
-    to_push = config_push(conf2);
-    CHECK(to_push->seqno == 2);
-    REQUIRE(to_push->n_configs == 1);
-
-    const char* hash_data[1];
-    const unsigned char* merge_data[1];
-    size_t merge_size[1];
-    hash_data[0] = "hash123";
-    merge_data[0] = to_push->config[0];
-    merge_size[0] = to_push->config_lens[0];
-    config_string_list* accepted = config_merge(conf, hash_data, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "hash123"sv);
-    free(accepted);
-    config_confirm_pushed(conf2, seqno, &(tmphash = "hash123"), 1);
-    free(to_push);
-
-    CHECK_FALSE(config_needs_push(conf));
-
-    std::vector<std::string> seen;
-    for (auto* conf : {conf, conf2}) {
-        // Iterate through and make sure we got everything we expected
-        seen.clear();
-        CHECK(convo_info_volatile_size(conf) == 6);
-        CHECK(convo_info_volatile_size_1to1(conf) == 2);
-        CHECK(convo_info_volatile_size_communities(conf) == 1);
-        CHECK(convo_info_volatile_size_legacy_groups(conf) == 1);
-        CHECK(convo_info_volatile_size_blinded_1to1(conf) == 2);
-
-        convo_info_volatile_1to1 c1;
-        convo_info_volatile_community c2;
-        convo_info_volatile_legacy_group c3;
-        convo_info_volatile_blinded_1to1 c4;
-        convo_info_volatile_iterator* it = convo_info_volatile_iterator_new(conf);
-        for (; !convo_info_volatile_iterator_done(it); convo_info_volatile_iterator_advance(it)) {
-            if (convo_info_volatile_it_is_1to1(it, &c1)) {
-                seen.push_back("1-to-1: "s + c1.session_id);
-            } else if (convo_info_volatile_it_is_community(it, &c2)) {
-                seen.push_back("comm: "s + c2.base_url + "/r/" + c2.room);
-            } else if (convo_info_volatile_it_is_legacy_group(it, &c3)) {
-                seen.push_back("lgr: "s + c3.group_id);
-            } else if (convo_info_volatile_it_is_blinded_1to1(it, &c4)) {
-                seen.push_back("b: "s + c4.blinded_session_id);
-            }
-        }
-        convo_info_volatile_iterator_free(it);
-
-        CHECK(seen ==
-              std::vector<std::string>{
-                      "1-to-1: 051111111111111111111111111111111111111111111111111111111111111111",
-                      "1-to-1: 055000000000000000000000000000000000000000000000000000000000000000",
-                      "comm: http://example.org:5678/r/sudokuroom",
-                      "lgr: 05cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                      "b: 150000000000000000000000000000000000101010111010000110100001210000",
-                      "b: 2512345ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"});
-    }
-
-    CHECK_FALSE(config_needs_push(conf));
-    convo_info_volatile_erase_1to1(
-            conf, "052000000000000000000000000000000000000000000000000000000000000000");
-    CHECK_FALSE(config_needs_push(conf));
-    convo_info_volatile_erase_1to1(
-            conf, "055000000000000000000000000000000000000000000000000000000000000000");
-    convo_info_volatile_erase_blinded_1to1(
-            conf, "2512345ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
-    CHECK(config_needs_push(conf));
-    CHECK(convo_info_volatile_size(conf) == 4);
-    CHECK(convo_info_volatile_size_1to1(conf) == 1);
-    CHECK(convo_info_volatile_size_blinded_1to1(conf) == 1);
-
-    // Check the single-type iterators:
-    seen.clear();
-
-    convo_info_volatile_iterator* it;
-    convo_info_volatile_1to1 ci;
-    for (it = convo_info_volatile_iterator_new_1to1(conf); !convo_info_volatile_iterator_done(it);
-         convo_info_volatile_iterator_advance(it)) {
-        REQUIRE(convo_info_volatile_it_is_1to1(it, &ci));
-        seen.push_back(ci.session_id);
-    }
-    convo_info_volatile_iterator_free(it);
-    CHECK(seen == std::vector<std::string>{{
-                          "051111111111111111111111111111111111111111111111111111111111111111",
-                  }});
-
-    seen.clear();
-    convo_info_volatile_community ogi;
-    for (it = convo_info_volatile_iterator_new_communities(conf);
-         !convo_info_volatile_iterator_done(it);
-         convo_info_volatile_iterator_advance(it)) {
-        REQUIRE(convo_info_volatile_it_is_community(it, &ogi));
-        seen.emplace_back(ogi.base_url);
-    }
-    convo_info_volatile_iterator_free(it);
-    CHECK(seen == std::vector<std::string>{
-                          "http://example.org:5678",
-                  });
-
-    seen.clear();
-    convo_info_volatile_legacy_group cgi;
-    for (it = convo_info_volatile_iterator_new_legacy_groups(conf);
-         !convo_info_volatile_iterator_done(it);
-         convo_info_volatile_iterator_advance(it)) {
-        REQUIRE(convo_info_volatile_it_is_legacy_group(it, &cgi));
-        seen.emplace_back(cgi.group_id);
-    }
-    convo_info_volatile_iterator_free(it);
-    CHECK(seen == std::vector<std::string>{
-                          "05cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-                  });
-
-    seen.clear();
-    convo_info_volatile_blinded_1to1 bi;
-    for (it = convo_info_volatile_iterator_new_blinded_1to1(conf);
-         !convo_info_volatile_iterator_done(it);
-         convo_info_volatile_iterator_advance(it)) {
-        REQUIRE(convo_info_volatile_it_is_blinded_1to1(it, &bi));
-        seen.emplace_back(bi.blinded_session_id);
-    }
-    convo_info_volatile_iterator_free(it);
-    CHECK(seen == std::vector<std::string>{
-                          "150000000000000000000000000000000000101010111010000110100001210000",
-                  });
+    const auto zero_pk = "0000000000000000000000000000000000000000000000000000000000000000"_hex_b;
+    CHECK_THROWS_WITH(
+            convos.get_or_construct_community("bad-url", "room", zero_pk),
+            "Invalid URL: invalid/missing protocol://");
+    CHECK_THROWS_WITH(
+            convos.get_or_construct_community("https://example.com", "bad room name", zero_pk),
+            "Invalid community URL: room token contains invalid characters");
 }
 
 TEST_CASE("Conversation pruning", "[config][conversations][pruning]") {
@@ -678,174 +418,63 @@ TEST_CASE("Conversation pruning", "[config][conversations][pruning]") {
 }
 
 TEST_CASE("Conversation dump/load state bug", "[config][conversations][dump-load]") {
-
     const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
+    session::config::ConvoInfoVolatile conf{seed, std::nullopt};
 
-    REQUIRE(oxenc::to_hex(ed_pk.begin(), ed_pk.end()) ==
-            "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7");
-    REQUIRE(oxenc::to_hex(curve_pk.begin(), curve_pk.end()) ==
-            "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
+    auto c = conf.get_or_construct_1to1(
+            "050123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    c.last_read = session::clock_now_ms();
+    conf.set(c);
 
-    config_object* conf;
-    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, NULL));
-
-    convo_info_volatile_1to1 c;
-    CHECK(convo_info_volatile_get_or_construct_1to1(
-            conf, &c, "050123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"));
-    c.last_read = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-    convo_info_volatile_set_1to1(conf, &c);
-
-    // Fake push:
-    config_push_data* to_push = config_push(conf);
-    seqno_t seqno = to_push->seqno;
-    REQUIRE(to_push->n_configs == 1);
-    free(to_push);
+    auto [seqno, to_push, obs] = conf.push();
     CHECK(seqno == 1);
+    REQUIRE(to_push.size() == 1);
+    conf.confirm_pushed(seqno, {"somehash"});
+    CHECK(conf.needs_dump());
 
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
-
-    config_confirm_pushed(conf, seqno, &(tmphash = "somehash"), 1);
-    CHECK(config_needs_dump(conf));
-
-    // Dump:
-    unsigned char* dump;
-    size_t dumplen;
-    config_dump(conf, &dump, &dumplen);
-
-    // Load the dump:
-    config_object* conf2;
-    REQUIRE(0 == convo_info_volatile_init(&conf2, to_unsigned(ed_sk.data()), dump, dumplen, NULL));
-
-    free(dump);
+    session::config::ConvoInfoVolatile conf2{seed, conf.dump()};
 
     // Change the original again, then push it for conf2:
-    CHECK(convo_info_volatile_get_or_construct_1to1(
-            conf, &c, "051111111111111111111111111111111111111111111111111111111111111111"));
-    c.last_read = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-    convo_info_volatile_set_1to1(conf, &c);
+    c = conf.get_or_construct_1to1(
+            "051111111111111111111111111111111111111111111111111111111111111111");
+    c.last_read = session::clock_now_ms();
+    conf.set(c);
 
-    to_push = config_push(conf);
-    CHECK(to_push->seqno == 2);
-    REQUIRE(to_push->n_configs == 1);
-    config_confirm_pushed(conf, to_push->seqno, &(tmphash = "hash5235"), 1);
+    auto [seqno2, to_push2, obs2] = conf.push();
+    CHECK(seqno2 == 2);
+    REQUIRE(to_push2.size() == 1);
+    conf.confirm_pushed(seqno2, {"hash5235"});
 
     // But *before* we load the push make a dirtying change to conf2 that we *don't* push (so that
     // we'll be merging into a dirty-state config):
-    CHECK(convo_info_volatile_get_or_construct_1to1(
-            conf2, &c, "052222111111111111111111111111111111111111111111111111111111111111"));
-    c.last_read = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-    convo_info_volatile_set_1to1(conf2, &c);
+    c = conf2.get_or_construct_1to1(
+            "052222111111111111111111111111111111111111111111111111111111111111");
+    c.last_read = session::clock_now_ms();
+    conf2.set(c);
 
     // And now, *before* we push the dirty config, also merge the incoming push from `conf`:
-    const char* merge_hash[1];
-    const unsigned char* merge_data[1];
-    size_t merge_size[1];
-    merge_hash[0] = "hash5235";
-    REQUIRE(to_push->n_configs == 1);
-    merge_data[0] = to_push->config[0];
-    merge_size[0] = to_push->config_lens[0];
+    std::vector<std::pair<std::string, std::span<const std::byte>>> merge_configs;
+    merge_configs.emplace_back("hash5235", to_push2[0]);
+    CHECK(conf2.merge(merge_configs) == std::unordered_set{{"hash5235"s}});
+    CHECK(conf2.needs_push());
 
-    config_string_list* accepted = config_merge(conf2, merge_hash, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "hash5235"sv);
-    free(accepted);
-    free(to_push);
-
-    CHECK(config_needs_push(conf2));
-
-    convo_info_volatile_1to1 c1;
-    REQUIRE(convo_info_volatile_get_or_construct_1to1(
-            conf2, &c1, "051111111111111111111111111111111111111111111111111111111111111111"));
-    c1.last_read += 10;
+    auto c1 = conf2.get_or_construct_1to1(
+            "051111111111111111111111111111111111111111111111111111111111111111");
+    c1.last_read += 10ms;
     // Prior to the commit that added this test case (and fix), this call would fail with:
     //     Internal error: unexpected dirty but non-mutable ConfigMessage
     // because of the above dirty->merge->dirty (without an intermediate push) pattern.
-    REQUIRE_NOTHROW(convo_info_volatile_set_1to1(conf2, &c1));
+    REQUIRE_NOTHROW(conf2.set(c1));
 
-    CHECK(config_needs_push(conf2));
-    to_push = config_push(conf2);
-    CHECK(to_push->seqno == 3);
-    REQUIRE(to_push->n_configs == 1);
-    config_confirm_pushed(conf2, to_push->seqno, &(tmphash = "hashz"), 1);
-    CHECK_FALSE(config_needs_push(conf2));
+    CHECK(conf2.needs_push());
+    auto [seqno3, to_push3, obs3] = conf2.push();
+    CHECK(seqno3 == 3);
+    REQUIRE(to_push3.size() == 1);
+    conf2.confirm_pushed(seqno3, {"hashz"});
+    CHECK_FALSE(conf2.needs_push());
 
-    config_dump(conf2, &dump, &dumplen);
-    free(dump);
-    CHECK_FALSE(config_needs_dump(conf2));
-}
-
-TEST_CASE("Conversation pro data", "[config][conversations][pro]") {
-
-    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
-
-    REQUIRE(oxenc::to_hex(ed_pk.begin(), ed_pk.end()) ==
-            "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7");
-    REQUIRE(oxenc::to_hex(curve_pk.begin(), curve_pk.end()) ==
-            "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
-
-    config_object* conf;
-    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, NULL));
-
-    convo_info_volatile_1to1 c;
-    CHECK(convo_info_volatile_get_or_construct_1to1(
-            conf, &c, "051111111111111111111111111111111111111111111111111111111111111111"));
-    c.last_read = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
-    c.pro_expiry_ts = 10000;
-
-    std::fill(
-            c.pro_revocation_tag.data,
-            c.pro_revocation_tag.data + 32,
-            static_cast<unsigned char>(3));
-    c.has_pro_revocation_tag = true;
-    convo_info_volatile_set_1to1(conf, &c);
-
-    // Fake push:
-    config_push_data* to_push = config_push(conf);
-    seqno_t seqno = to_push->seqno;
-    REQUIRE(to_push->n_configs == 1);
-    free(to_push);
-    CHECK(seqno == 1);
-
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
-
-    config_confirm_pushed(conf, seqno, &(tmphash = "somehash"), 1);
-    CHECK(config_needs_dump(conf));
-
-    // Dump:
-    unsigned char* dump;
-    size_t dumplen;
-    config_dump(conf, &dump, &dumplen);
-
-    // Load the dump:
-    config_object* conf2;
-    REQUIRE(0 == convo_info_volatile_init(&conf2, to_unsigned(ed_sk.data()), dump, dumplen, NULL));
-
-    free(dump);
-
-    convo_info_volatile_1to1 c2;
-    CHECK(convo_info_volatile_get_or_construct_1to1(
-            conf2, &c2, "051111111111111111111111111111111111111111111111111111111111111111"));
-
-    CHECK(c2.pro_expiry_ts == c.pro_expiry_ts);
-    CHECK(c.has_pro_revocation_tag);
-    CHECK(c2.has_pro_revocation_tag);
-    CHECK(oxenc::to_hex(c2.pro_revocation_tag.data) == oxenc::to_hex(c.pro_revocation_tag.data));
+    conf2.dump();
+    CHECK_FALSE(conf2.needs_dump());
 }
 
 TEST_CASE("Conversation timestamps load as stored", "[config][conversations][timestamps]") {
@@ -875,53 +504,41 @@ TEST_CASE("Conversation timestamps load as stored", "[config][conversations][tim
     REQUIRE(l);
     CHECK(l->last_read == read);
     CHECK(l->pro_expiry_at == pro_expiry);
+    std::array<std::byte, 32> tag;
+    tag.fill(std::byte{0x42});
+    CHECK(l->pro_revocation_tag == tag);
 }
 
-TEST_CASE("Conversation pro expiry from the C API", "[config][conversations][pro][c]") {
+TEST_CASE("Conversation blinded 1-to-1 pro data", "[config][conversations][pro]") {
     const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
+    session::config::ConvoInfoVolatile convos{seed, std::nullopt};
 
-    config_object* conf;
-    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), nullptr, 0, nullptr));
+    const auto expiry = std::chrono::floor<std::chrono::seconds>(session::clock_now_ms()) + 7 * 24h;
+    std::array<std::byte, 32> tag;
+    tag.fill(std::byte{2});
 
-    const auto now_ms = session::clock_now_ms();
-    const auto expiry = std::chrono::floor<std::chrono::seconds>(now_ms) + 7 * 24h;
+    constexpr auto bid = "25bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"sv;
+    auto b = convos.get_or_construct_blinded_1to1(bid);
+    b.last_read = session::clock_now_ms();
+    b.pro_expiry_at = expiry;
+    b.pro_revocation_tag = tag;
+    convos.set(b);
 
-    // The C API takes raw integers, so it has to work out their unit as it does for every other
-    // incoming timestamp.
-    constexpr auto sid = "05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    convo_info_volatile_1to1 c;
-    REQUIRE(convo_info_volatile_get_or_construct_1to1(conf, &c, sid));
-    c.last_read = epoch_ms(now_ms);
-    c.has_pro_revocation_tag = true;
-    std::fill(std::begin(c.pro_revocation_tag.data), std::end(c.pro_revocation_tag.data), 1);
-    c.pro_expiry_ts = epoch_seconds(expiry) * 1'000;
-    REQUIRE(convo_info_volatile_set_1to1(conf, &c));
-
-    constexpr auto bid = "25bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-    convo_info_volatile_blinded_1to1 b;
-    REQUIRE(convo_info_volatile_get_or_construct_blinded_1to1(conf, &b, bid));
-    b.last_read = epoch_ms(now_ms);
-    b.has_pro_revocation_tag = true;
-    std::fill(std::begin(b.pro_revocation_tag.data), std::end(b.pro_revocation_tag.data), 2);
-    b.pro_expiry_ts = epoch_seconds(expiry) * 1'000'000;
-    REQUIRE(convo_info_volatile_set_blinded_1to1(conf, &b));
-
-    // What is stored is what has to be in seconds: reading back would hide a wrong unit, since
-    // loading a stored value makes the same guess.
-    auto& convos = *session::config::unbox<session::config::ConvoInfoVolatile>(conf);
-    CHECK(convos.data["1"][oxenc::from_hex(sid)]["e"].integer_or(0) == epoch_seconds(expiry));
     CHECK(convos.data["b"][oxenc::from_hex(bid)]["e"].integer_or(0) == epoch_seconds(expiry));
 
-    convo_info_volatile_1to1 c2;
-    REQUIRE(convo_info_volatile_get_1to1(conf, &c2, sid));
-    CHECK(c2.has_pro_revocation_tag);
-    CHECK(c2.pro_expiry_ts == epoch_seconds(expiry));
+    auto got = convos.get_blinded_1to1(bid);
+    REQUIRE(got);
+    CHECK(got->pro_expiry_at == expiry);
+    CHECK(got->pro_revocation_tag == tag);
 
-    convo_info_volatile_blinded_1to1 b2;
-    REQUIRE(convo_info_volatile_get_blinded_1to1(conf, &b2, bid));
-    CHECK(b2.has_pro_revocation_tag);
-    CHECK(b2.pro_expiry_ts == epoch_seconds(expiry));
+    auto [seqno, to_push, obs] = convos.push();
+    convos.confirm_pushed(seqno, {"fakehash1"});
+    auto dump = convos.dump();
 
-    config_free(conf);
+    session::config::ConvoInfoVolatile loaded{seed, dump};
+    check_loaded_clean(loaded, dump);
+    auto l = loaded.get_blinded_1to1(bid);
+    REQUIRE(l);
+    CHECK(l->pro_expiry_at == expiry);
+    CHECK(l->pro_revocation_tag == tag);
 }

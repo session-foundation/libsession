@@ -11,9 +11,7 @@
 
 #include "../internal-util.hpp"
 #include "session/clock.hpp"
-#include "session/config/base.h"
 #include "session/config/base.hpp"
-#include "session/config/error.h"
 #include "session/session_protocol.hpp"
 #include "session/types.hpp"
 
@@ -35,110 +33,6 @@ inline constexpr std::string_view to_string(session::SessionIDPrefix prefix) {
 };  // namespace session
 
 namespace session::config {
-
-template <typename ConfigT, typename... Args>
-[[nodiscard]] int c_wrapper_init_generic(config_object** conf, char* error, Args&&... args) {
-    auto c = std::make_unique<internals<ConfigT>>();
-    auto c_conf = std::make_unique<config_object>();
-
-    try {
-        c->config = std::make_unique<ConfigT>(std::forward<Args>(args)...);
-    } catch (const std::exception& e) {
-        if (error) {
-            std::string msg = e.what();
-            if (msg.size() > 255)
-                msg.resize(255);
-            std::memcpy(error, msg.c_str(), msg.size() + 1);
-        }
-        return SESSION_ERR_INVALID_DUMP;
-    }
-
-    c_conf->internals = c.release();
-    c_conf->last_error = nullptr;
-    *conf = c_conf.release();
-    return SESSION_ERR_NONE;
-}
-
-template <typename ConfigT>
-[[nodiscard]] int c_wrapper_init(
-        config_object** conf,
-        const unsigned char* ed25519_secretkey_bytes,
-        const unsigned char* dumpstr,
-        size_t dumplen,
-        char* error) {
-    assert(ed25519_secretkey_bytes);
-    ed25519::PrivKeySpan ed25519_secretkey{ed25519_secretkey_bytes, 64};
-    std::optional<std::span<const std::byte>> dump;
-    if (dumpstr && dumplen)
-        dump.emplace(reinterpret_cast<const std::byte*>(dumpstr), dumplen);
-    return c_wrapper_init_generic<ConfigT>(conf, error, ed25519_secretkey, dump);
-}
-
-template <typename ConfigT>
-[[nodiscard]] int c_group_wrapper_init(
-        config_object** conf,
-        const unsigned char* ed25519_pubkey_bytes,
-        const unsigned char* ed25519_secretkey_bytes,
-        const unsigned char* dump_bytes,
-        size_t dumplen,
-        char* error) {
-
-    assert(ed25519_pubkey_bytes);
-
-    std::span<const std::byte, 32> ed25519_pubkey{
-            reinterpret_cast<const std::byte*>(ed25519_pubkey_bytes), 32};
-    ed25519::OptionalPrivKeySpan ed25519_secretkey{
-            ed25519_secretkey_bytes, ed25519_secretkey_bytes ? 64u : 0u};
-    std::optional<std::span<const std::byte>> dump;
-    if (dump_bytes && dumplen)
-        dump.emplace(reinterpret_cast<const std::byte*>(dump_bytes), dumplen);
-
-    return c_wrapper_init_generic<ConfigT>(conf, error, ed25519_pubkey, ed25519_secretkey, dump);
-}
-
-// Copies a container of std::strings into a self-contained malloc'ed config_string_list for
-// returning to C code with the strings and pointers of the string list in the same malloced space,
-// hanging off the end (so that everything, including string values, is freed by a single `free()`).
-template <
-        typename Container,
-        typename = std::enable_if_t<std::is_same_v<typename Container::value_type, std::string>>>
-config_string_list* make_string_list(Container vals) {
-    // We malloc space for the config_string_list struct itself, plus the required number of string
-    // pointers to store its strings, and the space to actually contain a copy of the string data.
-    // When we're done, the malloced memory we grab is going to look like this:
-    //
-    // {config_string_list}
-    // {pointer1}{pointer2}...
-    // {string data 1\0}{string data 2\0}...
-    //
-    // where config_string_list.value points at the beginning of {pointer1}, and each pointerN
-    // points at the beginning of the {string data N\0} c string.
-    //
-    // Since we malloc it all at once, when the user frees it, they also free the entire thing.
-    size_t sz = sizeof(config_string_list) + vals.size() * sizeof(char*);
-    // plus, for each string, the space to store it (including the null)
-    for (auto& v : vals)
-        sz += v.size() + 1;
-
-    auto* ret = static_cast<config_string_list*>(std::malloc(sz));
-    ret->len = vals.size();
-
-    static_assert(alignof(config_string_list) >= alignof(char*));
-
-    // value points at the space immediately after the struct itself, which is the first element in
-    // the array of c string pointers.
-    ret->value = reinterpret_cast<char**>(ret + 1);
-    char** next_ptr = ret->value;
-    char* next_str = reinterpret_cast<char*>(next_ptr + ret->len);
-
-    for (const auto& v : vals) {
-        *(next_ptr++) = next_str;
-        std::memcpy(next_str, v.c_str(), v.size() + 1);
-        next_str += v.size() + 1;
-    }
-
-    return ret;
-}
 
 // Throws std::invalid_argument if session_id doesn't look valid.  Can optionally be passed a prefix
 // byte for id's that aren't starting with 0x05 (e.g. 0x03 for non-legacy group ids).
@@ -291,47 +185,6 @@ void load_unknowns(
         oxenc::bt_dict_consumer& in,
         std::string_view previous,
         std::string_view until);
-template <typename T = ConfigBase, std::enable_if_t<std::is_base_of_v<ConfigBase, T>, int> = 0>
-inline internals<T>& unbox(config_object* conf) {
-    return *static_cast<internals<T>*>(conf->internals);
-}
-template <typename T = ConfigBase, std::enable_if_t<std::is_base_of_v<ConfigBase, T>, int> = 0>
-inline const internals<T>& unbox(const config_object* conf) {
-    return *static_cast<const internals<T>*>(conf->internals);
-}
-
-// Wraps a lambda and, if an exception is thrown, sets an error message in the config_object's
-// error buffer and updates the last_error pointer.
-template <std::invocable Call>
-decltype(auto) wrap_exceptions(config_object* conf, Call&& f) {
-    using Ret = std::invoke_result_t<Call>;
-
-    try {
-        conf->last_error = nullptr;
-        return std::invoke(std::forward<Call>(f));
-    } catch (const std::exception& e) {
-        session::copy_c_str(conf->_error_buf, e.what());
-        conf->last_error = conf->_error_buf;
-    }
-    if constexpr (std::is_pointer_v<Ret>)
-        return static_cast<Ret>(nullptr);
-    else
-        static_assert(std::is_void_v<Ret>, "Don't know how to return an error value!");
-}
-
-// Same as above but accepts callbacks with value returns on errors
-template <std::invocable Call, typename Ret>
-Ret wrap_exceptions(config_object* conf, Call&& f, Ret error_return) {
-    try {
-        conf->last_error = nullptr;
-        return std::invoke(std::forward<Call>(f));
-    } catch (const std::exception& e) {
-        session::copy_c_str(conf->_error_buf, e.what());
-        conf->last_error = conf->_error_buf;
-    }
-    return error_return;
-}
-
 }  // namespace session::config
 
 namespace fmt {

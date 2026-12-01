@@ -82,7 +82,6 @@ add_libsession_util_library(config
     config/contacts.cpp
     config/convo_info_volatile.cpp
     config/encrypt.cpp
-    config/error.c
     config/groups/info.cpp
     config/groups/keys.cpp
     config/groups/members.cpp

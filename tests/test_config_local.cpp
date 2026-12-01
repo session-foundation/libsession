@@ -1,6 +1,4 @@
 #include <oxenc/hex.h>
-#include <session/config/encrypt.h>
-#include <session/config/local.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>

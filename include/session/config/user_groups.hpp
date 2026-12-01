@@ -11,12 +11,6 @@
 #include "namespaces.hpp"
 #include "notify.hpp"
 
-extern "C" {
-struct ugroups_group_info;
-struct ugroups_legacy_group_info;
-struct ugroups_community_info;
-}
-
 namespace session::config {
 
 /// keys used in this config, either currently or in the past (so that we don't reuse):
@@ -164,23 +158,11 @@ struct legacy_group_info : base_group_info {
     /// - `bool` -- Returns true if the member was found and removed, false otherwise
     bool erase(const std::string& session_id);
 
-    // Internal ctor/method for C API implementations:
-    legacy_group_info(const struct ugroups_legacy_group_info& c);  // From c struct
-    legacy_group_info(struct ugroups_legacy_group_info&& c);       // From c struct
-    void into(struct ugroups_legacy_group_info& c) const&;         // Copy into c struct
-    void into(struct ugroups_legacy_group_info& c) &&;             // Move into c struct
-
   private:
     // session_id => (is admin)
     std::map<std::string, bool> members_;
 
     friend class UserGroups;
-
-    // Private implementations of the to/from C struct methods
-    struct impl_t {};
-    static constexpr inline impl_t impl{};
-    legacy_group_info(const struct ugroups_legacy_group_info& c, impl_t);
-    void into(struct ugroups_legacy_group_info& c, impl_t) const;
 
     void load(const dict& info_dict);
 };
@@ -211,10 +193,6 @@ struct group_info : base_group_info {
 
     /// Constructs a new group info from an hex id (03 + pubkey).  Throws if id is invalid.
     explicit group_info(std::string gid);
-
-    // Internal ctor/method for C API implementations:
-    group_info(const struct ugroups_group_info& c);  // From c struct
-    void into(struct ugroups_group_info& c) const;   // Into c struct
 
     /// Marks the group as kicked and clears auth_data & secret_key
     void mark_kicked();
@@ -247,10 +225,6 @@ struct community_info : base_group_info, community {
 
     // See community_base (comm_base.hpp) for common constructors
     using community::community;
-
-    // Internal ctor/method for C API implementations:
-    community_info(const struct ugroups_community_info& c);  // From c struct
-    void into(ugroups_community_info& c) const;              // Into c struct
 
   private:
     void load(const dict& info_dict);
