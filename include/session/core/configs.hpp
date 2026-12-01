@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <session/config/namespaces.hpp>
@@ -187,6 +188,11 @@ class Configs : public detail::CoreComponent {
     template <typename F>
     void _in_write_transaction(F&& f);
 
+    // Runs `f` and then `commit`.  What `f` records as known is held back until `commit` returns,
+    // and if either throws, the configs `f` wrote are marked as needing a dump again.
+    template <typename F, typename Commit>
+    void _until_commit(F&& f, Commit&& commit);
+
     // What every accessor does before handing out a config: loads the configs, takes up another
     // process's changes (at the first config handed out in each turn of the loop), and schedules
     // the settle.
@@ -275,14 +281,21 @@ class Configs : public detail::CoreComponent {
     /// one IMMEDIATE transaction, so no other write can land between the comparison and ours.
     void store_dumps();
 
-    /// With a shared database, calls `store_dumps()` inside the caller's open write transaction.
-    /// Without one, does nothing, and the settle writes the dumps as usual.
+    /// Commits a change to rows that config entries are built from, together with those entries.
+    /// The caller has made the row change in a write transaction it opened; `sync` rebuilds the
+    /// entries from the rows, and `commit` commits that transaction.
     ///
-    /// Call it when changing rows that a config entry is built from, after rebuilding the entry and
-    /// before the rows commit.  The other process reconciles its rows against the stored dumps, and
-    /// treats a row it can see with no entry in them as one removed on another device.  It would
-    /// then delete a contact this process had just stored, along with its messages.
-    void store_with_rows();
+    /// With a shared database, `sync` runs after taking up what the other process stored, and the
+    /// dumps are written before `commit`.  This matters because the other process reconciles its
+    /// rows against the stored dumps, and treats a row it can see with no entry in them as one
+    /// removed on another device: it would delete a contact this process had just stored, along
+    /// with its messages.  What the write records as known counts only once `commit` returns.  If
+    /// anything throws, the configs it wrote are marked as needing a dump again, and the exception
+    /// is rethrown.
+    ///
+    /// Without a shared database, this runs `sync` and then `commit`, and the settle writes the
+    /// dumps as usual.
+    void commit_with_rows(const std::function<void()>& sync, const std::function<void()>& commit);
 
     /// With a shared database, takes up every stored dump another process has written since this
     /// one last read or wrote it.  Without one, does nothing.

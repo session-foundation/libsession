@@ -240,6 +240,115 @@ TEST_CASE(
     CHECK(messages_with(*ext, stranger.session_id) == 1);
 }
 
+// The nickname stored on `sid`'s contact row, or "(no contact)".
+std::string row_nickname(Client& c, const std::string& sid) {
+    return on(c, [&] {
+        auto conn = c.core.database().conn();
+        auto raw = oxenc::from_hex(sid);
+        auto row = conn.prepared_maybe_get<std::optional<std::string>>(
+                "SELECT ct.nickname FROM contacts ct JOIN accounts a ON a.id = ct.account"
+                " WHERE a.session_id = ?",
+                std::as_bytes(std::span{raw}));
+        return row ? row->value_or("") : std::string{"(no contact)"};
+    });
+}
+
+// Sets X's nickname to X1 with a write that fails in the way `fail` arranges, then checks that the
+// configs do not keep that change, and do not lose a change made before it.
+void check_failed_row_change(TempClient& c, const std::string& fail) {
+    c->open_dm(dm_from_hex(contact_x), await);
+    set_nickname(*c, contact_x, "X0");
+
+    // A change made in the configs themselves, kept unwritten by a batch, as a retrieve keeps what
+    // it merges.  The failed write carries this change too, and must not lose it.
+    std::optional<core::Configs::Batch> held;
+    on(*c, [&] {
+        held.emplace(c->core.configs);
+        c->core.configs.user_profile().set_name("Unwritten");
+        auto conn = c->core.database().conn();
+        conn.sql.exec(fail);
+    });
+
+    CHECK_THROWS(c->dm(dm_from_hex(contact_x), await)->set_nickname("X1", await));
+
+    on(*c, [&] {
+        auto conn = c->core.database().conn();
+        conn.sql.exec("DROP TRIGGER fail_write");
+        held.reset();
+    });
+    CHECK(row_nickname(*c, contact_x) == "X0");
+    CHECK(nickname(*c, contact_x) == "X0");
+
+    on(*c, [&] { c->core.configs.store_dumps(); });
+    // A new turn of the loop, which takes up anything stored that this process does not know about
+    // yet.
+    CHECK(profile_name(*c) == "Unwritten");
+    CHECK(stored_nickname(*c, contact_x) == "X0");
+}
+
+// Adds a trigger that makes committing any change to a contact fail.  The trigger adds a row that
+// breaks a reference, and that reference is only checked at commit.
+const std::string fail_commit =
+        "CREATE TEMP TABLE fk_parent (id INTEGER PRIMARY KEY);"
+        "CREATE TEMP TABLE fk_child (p INTEGER REFERENCES fk_parent(id)"
+        " DEFERRABLE INITIALLY DEFERRED);"
+        "CREATE TEMP TRIGGER fail_write AFTER UPDATE ON contacts"
+        " BEGIN INSERT INTO fk_child VALUES (1); END";
+
+TEST_CASE(
+        "Shared database: a row change that fails leaves the configs as the rows are",
+        "[client][configs][shared-db]") {
+    SECTION("its commit fails, with the option") {
+        TempClient c{SHARED};
+        check_failed_row_change(c, fail_commit);
+    }
+    SECTION("its commit fails, without the option") {
+        TempClient c;
+        check_failed_row_change(c, fail_commit);
+    }
+    SECTION("its Contacts dump cannot be written, after UserProfile's was") {
+        TempClient c{SHARED};
+        check_failed_row_change(
+                c,
+                "CREATE TEMP TRIGGER fail_write BEFORE UPDATE ON config_dumps"
+                " WHEN NEW.type = 'Contacts' BEGIN SELECT RAISE(ABORT, 'no dump'); END");
+    }
+}
+
+TEST_CASE(
+        "Shared database: a contact the other process removed this turn is stored again with a "
+        "message from them",
+        "[client][configs][shared-db]") {
+    TempClient app{SHARED};
+    published_baseline(*app);
+    SenderKeys them;
+    auto them_hex = oxenc::to_hex(them.session_id);
+    deliver(*app, them, "first", from_epoch_ms(1000), "them1");
+    auto ext = std::make_unique<Client>(app.path, SHARED);
+    auto renamed = contacts_update_from_another_device(*app, [](config::Contacts& c) {
+        auto x = c.get_or_construct(contact_x);
+        x.nickname = "X1";
+        c.set(x);
+    });
+
+    on(*app, [&] {
+        // A config is handed out first, so this turn has already taken up what was stored...
+        app->core.configs.contacts();
+        // ...before the other process removes them, conversation and all...
+        ext->dm(ConversationId::dm(them.session_id), await)->delete_contact(await);
+        // ...and a message from them arrives in the same turn, which makes them a contact again,
+        // with an entry identical to the one this process still holds.
+        deliver(*app, them, "second", from_epoch_ms(2000), "them2");
+    });
+
+    CHECK(stored_nickname(*app, them_hex) != "(no contact)");
+
+    // A later reconcile of contacts, in either process, keeps them.
+    merge_contacts(*app, renamed);
+    CHECK(messages_with(*app, them.session_id) == 1);
+    CHECK(messages_with(*ext, them.session_id) == 1);
+}
+
 TEST_CASE(
         "Shared database: without the option, nothing looks for another process's changes",
         "[client][configs][shared-db]") {

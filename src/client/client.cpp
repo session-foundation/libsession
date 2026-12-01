@@ -316,6 +316,49 @@ static bool approve_recipient(sqlite::Connection& c, const ConversationId& id, C
     return made || flagged;
 }
 
+// Commits `tx`, which changed rows that config entries are built from, together with those entries
+// (see Configs::commit_with_rows).  `sync` updates the entries to match the change.  If anything
+// fails, the rows roll back, and `rebuild` updates the entries to match the rows as they now are,
+// so a change the database refused is neither kept nor pushed through the configs.  When no entry
+// changes (`changed` is false), this only commits.
+template <typename Sync, typename Rebuild>
+static void commit_with_entries(
+        core::Configs& configs,
+        sqlite::ImmediateTransaction& tx,
+        bool changed,
+        Sync&& sync,
+        Rebuild&& rebuild) {
+    if (!changed) {
+        tx.commit();
+        return;
+    }
+    try {
+        configs.commit_with_rows(sync, [&] { tx.commit(); });
+    } catch (...) {
+        // A commit that throws leaves the transaction open, and so does anything that fails before
+        // it.  SQLite may already have rolled it back itself, in which case this rollback throws,
+        // harmlessly.
+        try {
+            tx.rollback();
+        } catch (...) {
+        }
+        try {
+            rebuild();
+        } catch (const std::exception& e) {
+            log::warning(
+                    cat, "Could not rebuild config entries after a failed write: {}", e.what());
+        }
+        throw;
+    }
+}
+
+// The same, for when rebuilding the entries is also what updates them to match the change.
+template <typename Sync>
+static void commit_with_entries(
+        core::Configs& configs, sqlite::ImmediateTransaction& tx, bool changed, Sync&& sync) {
+    commit_with_entries(configs, tx, changed, sync, sync);
+}
+
 // What counts as unread, as a fragment the three places that recompute the count share.  The schema
 // says why this is not in a trigger: it is policy rather than structure, and it grows.  It has more
 // than one clause now, which is the point at which three copies of it start drifting.
@@ -2156,11 +2199,8 @@ AnyConversation Client::_create_conversation(const ConversationId& id) {
         // request, and stays one until we answer it.
         if (id.type() == ConversationId::Type::dm && !is_note_to_self(id))
             contacted = ensure_contact(c, identity_id(c, id), true);
-        if (created || contacted) {
-            _sync_conversation(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(
+                core.configs, tx, created || contacted, [&] { _sync_conversation(id); });
     }
     if (created)
         _emit_conversation_added(id);
@@ -2211,11 +2251,7 @@ void Client::_mark_read(const ConversationId& id, std::optional<sys_ms> up_to) {
         changed += c.prepared_exec(
                 "UPDATE conversations SET marked_unread = 0 WHERE id = ? AND marked_unread",
                 *convo);
-        if (changed > 0) {
-            _sync_convo_volatile(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed > 0, [&] { _sync_convo_volatile(id); });
     }
     if (changed > 0)
         _touch(id);
@@ -2236,11 +2272,7 @@ void Client::_set_marked_unread(const ConversationId& id, bool unread) {
                 " WHERE id = ?1 AND marked_unread IS NOT ?2",
                 *convo,
                 unread ? 1 : 0);
-        if (changed > 0) {
-            _sync_convo_volatile(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed > 0, [&] { _sync_convo_volatile(id); });
     }
     if (changed > 0)
         _touch(id);
@@ -2263,11 +2295,7 @@ void Client::_set_conversation_setting(const ConversationId& id, std::string_vie
                 "UPDATE conversations SET {0} = ?2 WHERE id = ?1 AND {0} IS NOT ?2"_format(column),
                 *convo,
                 value);
-        if (changed > 0) {
-            _sync_conversation(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed > 0, [&] { _sync_conversation(id); });
     }
     if (changed > 0)
         _touch(id);
@@ -2305,11 +2333,7 @@ void Client::_set_expiry(
                 *convo,
                 static_cast<int>(mode),
                 static_cast<int64_t>(timer.count()));
-        if (changed > 0) {
-            _sync_conversation(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed > 0, [&] { _sync_conversation(id); });
     }
     if (changed > 0)
         _touch(id);
@@ -2370,11 +2394,7 @@ void Client::_set_nickname(const ConversationId& id, std::string_view nickname) 
                            nickname.empty() ? std::optional<std::string>{}
                                             : std::optional<std::string>{nickname}) > 0;
         changed = made || set;
-        if (changed) {
-            _sync_contact(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed, [&] { _sync_contact(id); });
     }
     if (changed)
         _touch(id);
@@ -2395,11 +2415,7 @@ void Client::_set_priority(const ConversationId& id, int priority) {
                 "UPDATE conversations SET priority = ?1 WHERE id = ?2 AND priority IS NOT ?1",
                 priority,
                 convo);
-        if (changed > 0) {
-            _sync_conversation(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed > 0, [&] { _sync_conversation(id); });
     }
 
     if (changed > 0)
@@ -2422,11 +2438,7 @@ void Client::_set_blocked(const ConversationId& id, bool blocked) {
                            " WHERE account = ?1 AND blocked IS NOT ?2",
                            account,
                            blocked ? 1 : 0) > 0;
-        if (changed) {
-            _sync_contact(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(core.configs, tx, changed, [&] { _sync_contact(id); });
     }
 
     if (changed)
@@ -2480,12 +2492,13 @@ void Client::_delete_conversation(const ConversationId& id, bool keep_messages) 
         hidden = c.prepared_exec(
                          "UPDATE conversations SET priority = -1 WHERE id = ? AND priority >= 0",
                          *convo) > 0;
-        if (!keep_messages)
-            _set_delete_before(id, now);
-        _sync_conversation(id);
-        core.configs.store_with_rows();
-        tx.commit();
+        commit_with_entries(core.configs, tx, true, [&] { _sync_conversation(id); });
     }
+
+    // Set after the commit, because it is an instruction rather than an entry built from the rows:
+    // a delete that never happened here must not be sent to every other device.
+    if (!keep_messages)
+        _set_delete_before(id, now);
 
     if (emptied) {
         _withdraw_orphaned_requests();
@@ -2518,9 +2531,7 @@ void Client::_delete_contact(const ConversationId& id) {
         // No delete-before instruction here, and none is owed: the entry going from the config is
         // itself the instruction, and a device merging that removes the conversation and its
         // history.
-        _sync_contact(id);
-        core.configs.store_with_rows();
-        tx.commit();
+        commit_with_entries(core.configs, tx, true, [&] { _sync_contact(id); });
     }
 
     if (removed) {
@@ -3620,22 +3631,16 @@ void Client::_sync_contact(const ConversationId& id) {
     contacts.set(entry);
 }
 
-void Client::_reveal_note_to_self(const ConversationId& id) {
+bool Client::_reveal_note_to_self(const ConversationId& id) {
     if (id.type() != ConversationId::Type::dm || !is_me(id.session_id()))
-        return;
+        return false;
 
     auto& profile = core.configs.user_profile();
     if (profile.get_nts_priority() >= 0)
-        return;
+        return false;
 
     profile.set_nts_priority(0);
-
-    // Then apply the config as a whole rather than just the priority.  Until now there was no
-    // conversation for anything else it holds to attach to -- a disappearing timer set on another
-    // device has been waiting with nowhere to go -- and reconciling is what puts all of it in place
-    // at once.  It cannot arrive by the usual route, since a local change is not a merge and so
-    // reports nothing back to us.
-    _reconcile_user_profile();
+    return true;
 }
 
 void Client::_reconcile_user_profile() {
@@ -4335,7 +4340,7 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     // twice, and both would come back.  So there is no separate sync send to have a state for.
     bool to_self = is_me(id.session_id());
 
-    bool created, approved;
+    bool created, approved, revealed = false;
     int64_t client_id;
     {
         auto c = core.database().conn();
@@ -4371,18 +4376,24 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
         c.prepared_exec(
                 "INSERT INTO message_raw_content (message, content) VALUES (?, ?)", client_id, raw);
         approved = approve_recipient(c, id, *this);
-        if (approved) {
-            _sync_contact(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(
+                core.configs,
+                tx,
+                approved || is_note_to_self(id),
+                [&] {
+                    if (approved)
+                        _sync_contact(id);
+                    revealed = _reveal_note_to_self(id);
+                },
+                [&] { _sync_conversation(id); });
     }
 
     if (approved)
         _emit_lists_replaced();
     if (created)
         _emit_conversation_added(id);
-    _reveal_note_to_self(id);
+    if (revealed)
+        _reconcile_user_profile();
     _emit_message(true, client_id);
     _touch(id);
 
@@ -4511,7 +4522,7 @@ int64_t Client::_send_message(
     auto serialised = content.SerializeAsString();
     auto raw = std::span{reinterpret_cast<const std::byte*>(serialised.data()), serialised.size()};
 
-    bool created, approved;
+    bool created, approved, revealed = false;
     int64_t client_id;
     {
         auto c = core.database().conn();
@@ -4572,18 +4583,24 @@ int64_t Client::_send_message(
         }
 
         approved = approve_recipient(c, id, *this);
-        if (approved) {
-            _sync_contact(id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        commit_with_entries(
+                core.configs,
+                tx,
+                approved || is_note_to_self(id),
+                [&] {
+                    if (approved)
+                        _sync_contact(id);
+                    revealed = _reveal_note_to_self(id);
+                },
+                [&] { _sync_conversation(id); });
     }
 
     if (approved)
         _emit_lists_replaced();
     if (created)
         _emit_conversation_added(id);
-    _reveal_note_to_self(id);
+    if (revealed)
+        _reconcile_user_profile();
     _emit_message(true, client_id);
     _touch(id);
 
@@ -6283,7 +6300,7 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
     auto msgid = msgid_of(content);
 
     bool created = false, inserted = false, renamed = false, contact_changed = false,
-         approved_them = false;
+         approved_them = false, revealed = false;
     int64_t client_id = 0;
     std::vector<std::string> arrived_urls;
     {
@@ -6415,16 +6432,24 @@ void Client::_on_message_received(core::ReceivedMessage&& msg) {
             renamed = _update_profile(
                     c, sender, name, pic_url, pic_key, profile_stamp, ProfileSource::message);
 
-        if (contact_changed || renamed) {
-            _sync_contact(convo_id);
-            core.configs.store_with_rows();
-        }
-        tx.commit();
+        bool to_nts = inserted && is_note_to_self(convo_id);
+        commit_with_entries(
+                core.configs,
+                tx,
+                contact_changed || renamed || to_nts,
+                [&] {
+                    if (contact_changed || renamed)
+                        _sync_contact(convo_id);
+                    if (to_nts)
+                        revealed = _reveal_note_to_self(convo_id);
+                },
+                [&] { _sync_conversation(convo_id); });
     }
     if (created)
         _emit_conversation_added(convo_id);
+    if (revealed)
+        _reconcile_user_profile();
     if (inserted) {
-        _reveal_note_to_self(convo_id);
 
         // A resend is how a file that could not be fetched becomes fetchable again, and this is the
         // moment it arrives.  Before the auto-download so the fetch it may start is not the one

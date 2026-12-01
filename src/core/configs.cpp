@@ -257,18 +257,24 @@ template <typename F>
 void Configs::_in_write_transaction(F&& f) {
     // If the caller already has a transaction open, join it: begin_immediate() cannot open a second
     // one on the same thread.  What this records as written then counts at once, since only the
-    // caller knows whether its transaction commits.
+    // caller knows whether its transaction commits.  A caller writing rows commits through
+    // commit_with_rows() instead, which does know.
     auto c = conn();
     if (!sqlite3_get_autocommit(c.sql.getHandle()))
         return f();
 
-    // Otherwise, hold what this records until the commit: a dump that never reached the database
-    // must not count as known, or as dumped.
+    auto tx = c.begin_immediate();
+    _until_commit(f, [&] { tx.commit(); });
+}
+
+template <typename F, typename Commit>
+void Configs::_until_commit(F&& f, Commit&& commit) {
+    // What `f` records as known is held back until `commit` returns: a dump that never reached the
+    // database must not count as known, or as dumped.
     _known_pending.emplace();
     try {
-        auto tx = c.begin_immediate();
         f();
-        tx.commit();
+        commit();
     } catch (...) {
         for (auto* conf : _written)
             conf->dump_lost();
@@ -280,6 +286,27 @@ void Configs::_in_write_transaction(F&& f) {
         _known_dumps[type] = std::move(dump);
     _written.clear();
     _known_pending.reset();
+}
+
+void Configs::commit_with_rows(
+        const std::function<void()>& sync, const std::function<void()>& commit) {
+    if (!_shared) {
+        sync();
+        commit();
+        return;
+    }
+    _until_commit(
+            [&] {
+                // Done under the write lock the caller holds, so the entries are rebuilt on what
+                // the other process last stored, even when nothing here needs writing.  Otherwise a
+                // rebuild that comes out unchanged would write nothing, and leave a stored dump
+                // that lacks the row.
+                _refresh();
+                sync();
+                for (auto* conf : all())
+                    _store(*conf);
+            },
+            commit);
 }
 
 void Configs::store_dumps() {
@@ -298,11 +325,6 @@ void Configs::store_dumps() {
         for (auto* conf : confs)
             _store(*conf);
     });
-}
-
-void Configs::store_with_rows() {
-    if (_shared)
-        store_dumps();
 }
 
 void Configs::take_up_stored() {
