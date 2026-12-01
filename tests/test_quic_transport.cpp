@@ -1,4 +1,6 @@
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <session/network/session_network.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -60,13 +62,13 @@ std::shared_ptr<QuicTransport> make_transport(std::shared_ptr<oxen::quic::Loop> 
             std::move(loop));
 }
 
-service_node test_node() {
+service_node test_node(uint16_t omq_port = 30001) {
     auto pubkey = "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7"sv;
     return service_node{
             ed25519_pubkey::from_hex(pubkey),
             oxen::quic::ipv4{"127.0.0.1"},
             20001,
-            30001,
+            omq_port,
             {2, 11, 0},
             0};
 }
@@ -154,6 +156,55 @@ TEST_CASE("Network", "[network][quic_transport][resume]") {
     auto answer = error_code.get_future();
     REQUIRE(answer.wait_for(10s) == std::future_status::ready);
     CHECK(answer.get().has_value());
+}
+
+TEST_CASE("Network", "[network][quic_transport][handshake_timeout]") {
+    // Bound but never read, so nothing ever answers the handshake and it has to time out
+    int silent = ::socket(AF_INET, SOCK_DGRAM, 0);
+    REQUIRE(silent >= 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t addr_len = sizeof(addr);
+    REQUIRE(::bind(silent, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::getsockname(silent, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0);
+
+    // Declared before the transport so that they outlive anything it still runs while shutting down
+    std::promise<bool> strike;
+    std::promise<std::optional<std::string>> reason;
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto transport = make_transport(loop);
+    transport->set_node_failure_reporter(
+            [&strike, struck = false](const ed25519_pubkey&, bool permanent) mutable {
+                if (!std::exchange(struck, true))
+                    strike.set_value(permanent);
+            });
+    transport->send_request(
+            Request{"AAAA",
+                    test_node(ntohs(addr.sin_port)),
+                    "info",
+                    std::nullopt,
+                    RequestCategory::standard,
+                    10s},
+            [&reason, answered = false](bool, bool, int16_t, auto, auto body) mutable {
+                if (!std::exchange(answered, true))
+                    reason.set_value(std::move(body));
+            });
+
+    auto answer = reason.get_future();
+    REQUIRE(answer.wait_for(10s) == std::future_status::ready);
+    auto body = answer.get();
+    REQUIRE(body);
+    CHECK(*body == "Failed to establish connection to service node (handshake timeout)");
+
+    // An unreachable node is struck so that paths avoid it, but not permanently: the fault can as
+    // easily be our own network's
+    auto struck = strike.get_future();
+    REQUIRE(struck.wait_for(1s) == std::future_status::ready);
+    CHECK_FALSE(struck.get());
+
+    ::close(silent);
 }
 
 TEST_CASE("Network", "[network][c_api][resume]") {
