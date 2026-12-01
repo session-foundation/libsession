@@ -192,6 +192,9 @@ std::optional<std::string> validate_contact_name(std::string_view name);
 /// For names we are *given* rather than told: a peer's profile name has to be stored whatever they
 /// set it to, and refusing it would leave us unable to hold their contact at all.  Never use it on
 /// something a person typed here -- see `validate_contact_name`.
+///
+/// Inputs:
+/// - `name` -- the name to make storable; it is modified in place
 void fixup_contact_name(std::string& name);
 
 struct blinded_contact_info {
