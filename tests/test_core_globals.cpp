@@ -1,4 +1,5 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <session/core.hpp>
 
 #include "test_helper.hpp"
@@ -249,6 +250,92 @@ TEST_CASE("Globals: hide_seed needs an identity", "[core][globals]") {
     c->globals.create_account(await);
     CHECK_FALSE(c->globals.seed_hidden());
     CHECK_NOTHROW(c->globals.seed_mnemonic());
+}
+
+TEST_CASE("Globals: a new seed does not inherit a hidden flag", "[core][globals]") {
+    TempCore c;
+    auto old_id = c->globals.session_id_hex();
+    c->globals.hide_seed();
+    REQUIRE(c->globals.seed_hidden());
+
+    // Stands in for an application editing the database, or a damaged one: libsession never
+    // removes the seed itself.
+    TestHelper::db_conn(*c).prepared_exec("DELETE FROM globals WHERE key = '_seed'");
+    c.core.reset();
+    c.core = std::make_unique<Core>(c.path);
+
+    REQUIRE(c->globals.have_account());
+    CHECK(c->globals.session_id_hex() != old_id);
+    CHECK_FALSE(c->globals.seed_hidden());
+    CHECK_NOTHROW(c->globals.seed_mnemonic());
+}
+
+TEST_CASE("Globals: a seed stored by any path clears a leftover hidden flag", "[core][globals]") {
+    constexpr auto seed = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"_hex_b;
+
+    // A flag with no seed behind it, as an edited or damaged database might hold.
+    TempCore c{defer_account{}};
+    TestHelper::db_conn(*c).prepared_exec(
+            "INSERT INTO globals (key, value) VALUES ('_seed_hidden', 1)");
+    REQUIRE(c->globals.seed_hidden());
+
+    SECTION("create_account") {
+        c->globals.create_account(await);
+    }
+    SECTION("restore_account") {
+        c->globals.restore_account(predefined_seed{seed}, await);
+    }
+    SECTION("the Core constructor") {
+        c.core.reset();
+        c.core = std::make_unique<Core>(c.path, predefined_seed{seed});
+    }
+
+    REQUIRE(c->globals.have_account());
+    CHECK_FALSE(c->globals.seed_hidden());
+    CHECK_NOTHROW(c->globals.seed_mnemonic());
+}
+
+TEST_CASE("Globals: an adopted seed is hidden from the start only when asked", "[core][globals]") {
+    constexpr auto seed_bytes =
+            "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"_hex_b;
+    std::string id;
+    {
+        TempCore reference{predefined_seed{seed_bytes}};
+        id = reference->globals.session_id_hex();
+    }
+
+    auto hide = GENERATE(false, true);
+    predefined_seed seed{seed_bytes};
+    seed.hidden = hide;
+
+    auto check = [&](Core& core) {
+        REQUIRE(core.globals.have_account());
+        CHECK(core.globals.session_id_hex() == id);
+        {
+            auto acc = core.globals.account_seed();
+            CHECK(std::ranges::equal(acc.seed(), seed_bytes));
+        }
+        CHECK(core.globals.seed_hidden() == hide);
+        if (hide)
+            CHECK_THROWS_AS(core.globals.seed_mnemonic(), seed_hidden_error);
+        else
+            CHECK_NOTHROW(core.globals.seed_mnemonic());
+    };
+
+    std::optional<TempCore> c;
+    SECTION("restore_account") {
+        c.emplace(defer_account{});
+        REQUIRE_FALSE((*c)->globals.have_account());
+        (*c)->globals.restore_account(seed, await);
+    }
+    SECTION("the Core constructor") {
+        c.emplace(seed);
+    }
+    check(**c);
+
+    c->core.reset();
+    c->core = std::make_unique<Core>(c->path);
+    check(**c);
 }
 
 TEST_CASE("Globals: a hidden seed is per database, not per account", "[core][globals]") {
