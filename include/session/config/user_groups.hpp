@@ -682,9 +682,9 @@ class UserGroups : public ConfigBase {
         iterator() = default;  // Constructs an end tombstone
         explicit iterator(
                 const DictFieldRoot& data,
+                bool groups = true,
                 bool communities = true,
-                bool legacy_closed = true,
-                bool groups = true);
+                bool legacy_groups = true);
         friend class UserGroups;
         template <typename GroupInfo>
         bool check_it();
