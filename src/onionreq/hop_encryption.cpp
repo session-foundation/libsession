@@ -77,13 +77,20 @@ namespace {
         return key;
     }
 
+    void require_long_enough(EncryptType type, size_t ciphertext_size) {
+        if (!HopEncryption::response_long_enough(type, ciphertext_size))
+            throw std::invalid_argument{fmt::format(
+                    "{} ciphertext is too short: {} bytes", to_string(type), ciphertext_size)};
+    }
+
 }  // namespace
 
 bool HopEncryption::response_long_enough(EncryptType type, size_t response_size) {
     switch (type) {
         case EncryptType::xchacha20:
-            return (response_size >= crypto_aead_xchacha20poly1305_ietf_ABYTES);
-        case EncryptType::aes_gcm: return (response_size >= GCM_IV_SIZE + GCM_DIGEST_SIZE);
+            return response_size >= crypto_aead_xchacha20poly1305_ietf_NPUBBYTES +
+                                            crypto_aead_xchacha20poly1305_ietf_ABYTES;
+        case EncryptType::aes_gcm: return response_size >= GCM_IV_SIZE + GCM_DIGEST_SIZE;
     }
     return false;
 }
@@ -143,10 +150,7 @@ std::vector<std::byte> HopEncryption::encrypt_aesgcm(
 
 std::vector<std::byte> HopEncryption::decrypt_aesgcm(
         std::span<const std::byte> ciphertext, const network::x25519_pubkey& pubKey) const {
-
-    if (!response_long_enough(EncryptType::aes_gcm, ciphertext.size()))
-        throw std::invalid_argument{
-                fmt::format("Ciphertext data is too short: {}", ciphertext.size())};
+    require_long_enough(EncryptType::aes_gcm, ciphertext.size());
 
     auto key = derive_symmetric_key(private_key_, pubKey);
 
@@ -209,17 +213,11 @@ std::vector<std::byte> HopEncryption::encrypt_xchacha20(
 }
 
 std::vector<std::byte> HopEncryption::decrypt_xchacha20(
-        std::span<const std::byte> ciphertext_, const network::x25519_pubkey& pubKey) const {
-    auto ciphertext = ciphertext_;
+        std::span<const std::byte> ciphertext, const network::x25519_pubkey& pubKey) const {
+    require_long_enough(EncryptType::xchacha20, ciphertext.size());
 
-    // Extract nonce from the beginning of the ciphertext:
-    auto nonce = ciphertext.subspan(0, crypto_aead_xchacha20poly1305_ietf_NPUBBYTES);
+    auto nonce = ciphertext.first<crypto_aead_xchacha20poly1305_ietf_NPUBBYTES>();
     ciphertext = ciphertext.subspan(nonce.size());
-
-    if (!response_long_enough(EncryptType::xchacha20, ciphertext.size()))
-        throw std::invalid_argument{
-                "Ciphertext data is too short: " +
-                std::string(reinterpret_cast<const char*>(ciphertext_.data()))};
 
     const auto key = xchacha20_shared_key(public_key_, private_key_, pubKey, !server_);
 

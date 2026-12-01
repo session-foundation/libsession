@@ -19,7 +19,9 @@ class HopEncryption {
             public_key_{std::move(public_key)},
             server_{server} {}
 
-    // Returns true if the response is long enough to be a valid response.
+    // Returns true if `response_size` is long enough to be a whole encrypted blob of the given
+    // type: at least its nonce (or IV) and authentication tag, which is what encrypting an empty
+    // message produces.  The decrypt functions throw `std::invalid_argument` for anything shorter.
     static bool response_long_enough(EncryptType type, size_t response_size);
 
     // Encrypts `plaintext` message using encryption `type`. `pubkey` is the recipients public key.

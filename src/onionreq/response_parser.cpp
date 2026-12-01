@@ -61,10 +61,10 @@ std::vector<std::byte> ResponseParser::decrypt(std::vector<std::byte> ciphertext
 }
 
 DecryptedResponse ResponseParser::decrypted_response(const std::string& encrypted_response) {
-    // Ensure the response is long enough to be processed, if not then handle it as an error
     if (!response_long_enough(enc_type_, encrypted_response.size()))
         throw std::runtime_error{
-                "Response is too short to be an onion request response: " + encrypted_response};
+                "Response is too short to be an onion request response: {} bytes"_format(
+                        encrypted_response.size())};
 
     if (v4_request_)
         return _decrypt_v4_response(encrypted_response);

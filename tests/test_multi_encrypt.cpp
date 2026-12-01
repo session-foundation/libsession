@@ -351,3 +351,31 @@ TEST_CASE("Multi-recipient encryption, simpler interface", "[encrypt][multi][sim
             x_keys[0].second,
             "test suite"));
 }
+
+TEST_CASE(
+        "Multi-recipient encryption from an Ed25519 key generates a random nonce",
+        "[encrypt][multi][simple]") {
+    auto sender_seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    auto recipient_seed = "0123456789abcdef111111111111111100000000000000000000000000000000"_hex_b;
+
+    auto [sender_ed_pk, sender_ed_sk] = ed25519::keypair(sender_seed);
+    auto sender_x = to_x_keys(sender_seed);
+    auto recipient_x = to_x_keys(recipient_seed);
+    std::vector<std::span<const std::byte>> recipients{recipient_x.second};
+
+    auto first = encrypt_for_multiple_simple("hello", recipients, sender_ed_sk, "test suite");
+    auto second = encrypt_for_multiple_simple("hello", recipients, sender_ed_sk, "test suite");
+    CHECK(first != second);
+
+    for (const auto& encrypted : {first, second}) {
+        auto decrypted = decrypt_for_multiple_simple(
+                encrypted, recipient_x.first, recipient_x.second, sender_x.second, "test suite");
+        REQUIRE(decrypted);
+        CHECK(session::to_string(*decrypted) == "hello");
+    }
+
+    auto nonce = "32ab4bb45d6df5cc14e1c330fb1a8b68ea3826a8c2213a49"_hex_b;
+    CHECK(encrypt_for_multiple_simple("hello", recipients, sender_ed_sk, "test suite", nonce) ==
+          encrypt_for_multiple_simple(
+                  "hello", recipients, sender_x.first, sender_x.second, "test suite", nonce));
+}

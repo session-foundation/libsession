@@ -1,6 +1,8 @@
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
 #include <session/onionreq/hop_encryption.hpp>
 #include <session/onionreq/parser.hpp>
+#include <session/onionreq/response_parser.hpp>
 
 #include "utils.hpp"
 
@@ -42,6 +44,38 @@ TEST_CASE("Onion request encryption", "[encryption][onionreq]") {
     CHECK_THROWS(e.decrypt_aesgcm(enc_xchacha20_broken2, x25519_pubkey::from_bytes(A)));
     CHECK_THROWS(e.decrypt_xchacha20(enc_xchacha20_broken1, x25519_pubkey::from_bytes(A)));
     CHECK_THROWS(e.decrypt_xchacha20(enc_xchacha20_broken2, x25519_pubkey::from_bytes(A)));
+
+    const auto remote = x25519_pubkey::from_bytes(A);
+
+    // The shortest valid ciphertexts are the encryption of nothing: the nonce (or IV) and the tag.
+    auto enc_xchacha20_empty = e.encrypt_xchacha20({}, remote);
+    CHECK(enc_xchacha20_empty.size() == 24 + 16);
+    CHECK(e.decrypt_xchacha20(enc_xchacha20_empty, remote).empty());
+    auto enc_gcm_empty = e.encrypt_aesgcm({}, remote);
+    CHECK(enc_gcm_empty.size() == 12 + 16);
+    CHECK(e.decrypt_aesgcm(enc_gcm_empty, remote).empty());
+
+    // Anything shorter has to be rejected before it is split into its parts, not read past its end.
+    for (size_t size : {0, 1, 15, 16, 23, 24, 39}) {
+        INFO("XChaCha20 ciphertext size: " << size);
+        CHECK_THROWS_AS(
+                e.decrypt_xchacha20(std::vector<std::byte>(size, std::byte{0x41}), remote),
+                std::invalid_argument);
+    }
+    for (size_t size : {0, 1, 11, 12, 15, 16, 27}) {
+        INFO("AES-GCM ciphertext size: " << size);
+        CHECK_THROWS_AS(
+                e.decrypt_aesgcm(std::vector<std::byte>(size, std::byte{0x41}), remote),
+                std::invalid_argument);
+    }
+    CHECK_THROWS_WITH(
+            e.decrypt_xchacha20(std::vector<std::byte>(39, std::byte{0x41}), remote),
+            "xchacha20 ciphertext is too short: 39 bytes");
+
+    CHECK_FALSE(HopEncryption::response_long_enough(EncryptType::xchacha20, 39));
+    CHECK(HopEncryption::response_long_enough(EncryptType::xchacha20, 40));
+    CHECK_FALSE(HopEncryption::response_long_enough(EncryptType::aes_gcm, 27));
+    CHECK(HopEncryption::response_long_enough(EncryptType::aes_gcm, 28));
 }
 
 TEST_CASE("Onion request parser", "[onionreq][parser]") {
@@ -78,4 +112,28 @@ TEST_CASE("Onion request parser", "[onionreq][parser]") {
     CHECK(xcha_reply.size() == 16 + 13 + 24);
     CHECK(to_string(e.decrypt_xchacha20(xcha_reply, x25519_pubkey::from_bytes(B))) ==
           "Goodbye world");
+
+    // The client's side of the same exchanges, for a v4 request: the reply is a bencoded list of
+    // the response info and the body.
+    ResponseParser response_parser{
+            x25519_pubkey::from_bytes(B),
+            {x25519_pubkey::from_bytes(A), x25519_seckey::from_bytes(a)},
+            EncryptType::xchacha20,
+            true};
+    constexpr auto v4_reply = R"(l12:{"code":200}5:helloe)"sv;
+    auto decrypted = response_parser.decrypted_response(
+            to_string(parser_xchacha20.encrypt_reply(to_span(v4_reply))));
+    CHECK(decrypted.status_code == 200);
+    CHECK(decrypted.body == "hello");
+
+    // An AES-GCM reply to an XChaCha20 request decrypts too, for the legacy push notification
+    // server (see `ResponseParser::decrypt`).
+    decrypted = response_parser.decrypted_response(
+            to_string(parser_gcm.encrypt_reply(to_span(v4_reply))));
+    CHECK(decrypted.status_code == 200);
+    CHECK(decrypted.body == "hello");
+
+    CHECK_THROWS_WITH(
+            response_parser.decrypted_response(std::string(39, '\0')),
+            "Response is too short to be an onion request response: 39 bytes");
 }

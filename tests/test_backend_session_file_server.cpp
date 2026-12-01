@@ -2,11 +2,16 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/matchers/catch_matchers_exception.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 #include <session/network/backends/session_file_server.hpp>
+#include <utility>
 
 #include "utils.hpp"
 
 using namespace session::network;
+using Catch::Matchers::MessageMatches;
+using Catch::Matchers::StartsWith;
 
 TEST_CASE("Download url parsing", "[backend][session_file_server]") {
 
@@ -328,4 +333,77 @@ TEST_CASE("Built-in file server onion pubkeys", "[backend][session_file_server]"
 
     CHECK(compute_x25519_pubkey(ed25519_pubkey::from_hex(file_server::TESTNET_CONFIG.pubkey_hex))
                   .hex() == "16d6c60aebb0851de7e6f4dc0a4734671dbf80f73664c008596511454cb6576d");
+}
+
+TEST_CASE("File server requests reject oversized pubkeys", "[backend][session_file_server]") {
+    auto config = file_server::DEFAULT_CONFIG;
+    config.pubkey_hex += "00";
+
+    DownloadRequest request{};
+    request.download_url = "https://example.com/file/abc123";
+
+    CHECK_THROWS_AS(
+            file_server::to_request("download", config, std::move(request)), std::runtime_error);
+}
+
+TEST_CASE("File server requests reject malformed pubkeys", "[backend][session_file_server]") {
+    // The file server key can be set by the application, and the request builders are what parse
+    // it.  The message is matched, not just the type, because the builders throw
+    // `std::runtime_error` for unrelated reasons too, as does the key conversion for a well-formed
+    // key that is not a valid point.
+    const auto key_rejected = MessageMatches(StartsWith("Hex key data is invalid: "));
+    const auto& good_hex = file_server::DEFAULT_CONFIG.pubkey_hex;
+    const std::pair<std::string_view, std::string> bad_keys[] = {
+            {"one byte short", good_hex.substr(0, 62)},
+            {"odd length", good_hex.substr(0, 63)},
+            {"empty", ""},
+            {"not hex", std::string(64, 'z')},
+            {"one byte long", good_hex + "00"},
+    };
+
+    for (const auto& [name, hex] : bad_keys) {
+        DYNAMIC_SECTION(name) {
+            auto config = file_server::DEFAULT_CONFIG;
+            config.pubkey_hex = hex;
+
+            DownloadRequest download{};
+            download.download_url = "https://example.com/file/abc123";
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("download", config, std::move(download)),
+                    std::runtime_error,
+                    key_rejected);
+
+            // An upload with no data is rejected before the key is looked at.
+            UploadRequest upload{};
+            upload.next_data =
+                    [chunk = std::vector<std::byte>{std::byte{1}, std::byte{2}}]() mutable {
+                        return std::exchange(chunk, {});
+                    };
+            CHECK_THROWS_MATCHES(
+                    file_server::to_request("upload", config, std::move(upload)),
+                    std::runtime_error,
+                    key_rejected);
+
+            CHECK_THROWS_MATCHES(
+                    file_server::extend_ttl(
+                            "abc123", std::chrono::hours{1}, config, std::chrono::seconds{10}),
+                    std::runtime_error,
+                    key_rejected);
+        }
+    }
+
+    SECTION("the message counts hex digits") {
+        auto config = file_server::DEFAULT_CONFIG;
+        config.pubkey_hex = good_hex.substr(0, 62);
+        CHECK_THROWS_WITH(
+                file_server::extend_ttl(
+                        "abc123", std::chrono::hours{1}, config, std::chrono::seconds{10}),
+                "Hex key data is invalid: expected 64 hex digits, received 62");
+
+        config.pubkey_hex = good_hex.substr(0, 63);
+        CHECK_THROWS_WITH(
+                file_server::extend_ttl(
+                        "abc123", std::chrono::hours{1}, config, std::chrono::seconds{10}),
+                "Hex key data is invalid: expected 64 hex digits, received 63");
+    }
 }
