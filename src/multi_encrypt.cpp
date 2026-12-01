@@ -99,8 +99,6 @@ std::vector<std::byte> encrypt_for_multiple_simple(
     if (!nonce) {
         random::fill(random_nonce);
         nonce.emplace(random_nonce);
-    } else if (nonce->size() != 24) {
-        throw std::invalid_argument{"Invalid nonce: nonce must be 24 bytes"};
     }
 
     d.append("#", *nonce);

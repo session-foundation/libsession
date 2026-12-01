@@ -280,10 +280,9 @@ std::optional<std::vector<std::byte>> decrypt_for_multiple(
 ///   recipient use the same value.  Max length is 64 bytes.  Using a domain is encouraged so that
 ///   the resulting encryption key between a sender and recipient will be different if the same keys
 ///   are used for encryption of unrelated data types.
-/// - `nonce` -- optional; if omitted or empty a random nonce will be generated.  If non-empty this
-///   should be a 24-byte value; this can be used with a cryptographically secure hash function to
-///   construct a deterministic encrypted value.  If you don't need that, omit it to use a random
-///   one.
+/// - `nonce` -- optional 24-byte nonce; if omitted a random nonce will be generated.  A given nonce
+///   can be used with a cryptographically secure hash function to construct a deterministic
+///   encrypted value.  If you don't need that, omit it to use a random one.
 /// - `pad` -- if given and greater than 1 then junk encrypted values will be added until there are
 ///   a multiple of this many encrypted values in total.  The size of each junk entry will be the
 ///   same as the (encrypted) size of the first message; this padding is most useful when all
