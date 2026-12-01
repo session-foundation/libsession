@@ -207,6 +207,23 @@ TEST_CASE("Network", "[network][quic_transport][handshake_timeout]") {
     ::close(silent);
 }
 
+TEST_CASE("Network", "[network][quic_transport][failure_listener]") {
+    int notified = 0;
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto transport = make_transport(loop);
+
+    // A suspended transport fails the connection attempt at once, without going to the network
+    transport->suspend();
+    transport->add_failure_listener(test_node().remote_pubkey, [&notified] { ++notified; });
+    transport->verify_connectivity(
+            test_node(), 3s, "AAAA", RequestCategory::standard, [](bool, std::optional<uint64_t>) {
+            });
+
+    loop->call_get([] {});
+    CHECK(notified == 1);
+}
+
 TEST_CASE("Network", "[network][c_api][resume]") {
     // Devnet with a local seed node keeps the network's own startup requests off the internet
     network_service_node seed{};
