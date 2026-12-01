@@ -159,6 +159,23 @@ TEST_CASE("config diff", "[config][diff]") {
                                    {"", bt_list{{bt_list{{99, "c"s}}, bt_list{{"b"s}}}}}}}});
 }
 
+TEST_CASE("config apply_changes with an empty dict or set", "[config][diff]") {
+    // Unpruned data, as a config holds it between an erase and its next dump: erasing a dict's only
+    // entry leaves the dict behind, empty.
+    config::dict base{{"keep", 1}, {"gone", config::dict{}}, {"gone_set", config::set{}}};
+    config::dict changed{{"keep", 1}, {"new", config::dict{}}, {"new_set", config::set{}}};
+
+    // An empty container appearing or disappearing is not a change.
+    config::dict data{{"keep", 1}, {"theirs", 2}};
+    CHECK_FALSE(config::apply_changes(data, base, changed));
+    CHECK(data == config::dict{{"keep", 1}, {"theirs", 2}});
+
+    // Next to a real change, which still applies.
+    changed["keep"] = 3;
+    CHECK(config::apply_changes(data, base, changed));
+    CHECK(data == config::dict{{"keep", 3}, {"theirs", 2}});
+}
+
 TEST_CASE("config message serialization", "[config][serialization]") {
     MutableConfigMessage m;
     m.seqno(10);
