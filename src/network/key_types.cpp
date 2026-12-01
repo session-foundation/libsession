@@ -15,12 +15,14 @@ namespace session::network {
 namespace detail {
 
     void load_from_hex(void* buffer, size_t length, std::string_view hex) {
-        if (!oxenc::is_hex(hex))
-            throw std::runtime_error{"Hex key data is invalid: data is not hex"};
-        if (hex.size() != 2 * length)
+        // The length goes first: `is_hex` also rejects an odd number of digits, which is a length
+        // problem rather than one of the digits.
+        if (const auto expected = oxenc::to_hex_size(length); hex.size() != expected)
             throw std::runtime_error{
                     "Hex key data is invalid: expected {} hex digits, received {}"_format(
-                            length, hex.size())};
+                            expected, hex.size())};
+        if (!oxenc::is_hex(hex))
+            throw std::runtime_error{"Hex key data is invalid: data is not hex"};
         oxenc::from_hex(hex.begin(), hex.end(), reinterpret_cast<unsigned char*>(buffer));
     }
 

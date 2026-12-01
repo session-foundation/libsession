@@ -391,4 +391,19 @@ TEST_CASE("File server requests reject malformed pubkeys", "[backend][session_fi
                     key_rejected);
         }
     }
+
+    SECTION("the message counts hex digits") {
+        auto config = file_server::DEFAULT_CONFIG;
+        config.pubkey_hex = good_hex.substr(0, 62);
+        CHECK_THROWS_WITH(
+                file_server::extend_ttl(
+                        "abc123", std::chrono::hours{1}, config, std::chrono::seconds{10}),
+                "Hex key data is invalid: expected 64 hex digits, received 62");
+
+        config.pubkey_hex = good_hex.substr(0, 63);
+        CHECK_THROWS_WITH(
+                file_server::extend_ttl(
+                        "abc123", std::chrono::hours{1}, config, std::chrono::seconds{10}),
+                "Hex key data is invalid: expected 64 hex digits, received 63");
+    }
 }
