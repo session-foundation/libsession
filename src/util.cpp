@@ -1,6 +1,5 @@
 #include <assert.h>
 #include <fmt/format.h>
-#include <simdutf.h>
 #include <zstd.h>
 
 #include <charconv>
@@ -176,54 +175,6 @@ std::optional<std::vector<std::byte>> zstd_decompress(
     } while (ret > 0 || input.pos < input.size);
 
     return decompressed;
-}
-
-std::u16string_view utf16_truncate(std::u16string_view in, size_t max_codepoints) {
-    // If the requested codepoint length is longer than the UTF-16 string length,
-    // we can safely assume the entire string is needed.
-    if (in.size() <= max_codepoints) {
-        return in;
-    }
-
-    if (max_codepoints == 0) {
-        return {};
-    }
-
-    // Call simdutf to count the codepoint for the entirety of the UTF-16 string.
-    // This is an optimistic optimisation: if we don't need to do the truncation, we can leverage
-    // simdutf's optimized counting.
-    // However if the truncation is needed, we will fall back to a slower version that
-    // iterates through the UTF-16 string properly handling surrogate pairs.
-    //
-    // Hence the overall cost to pay for the optimization:
-    // * Truncation not needed: fast simdutf counting.
-    // * Truncation needed: fast simdutf counting + slower iteration.
-    auto current_codepoint_len = simdutf::count_utf16(in.data(), in.size());
-    if (current_codepoint_len <= max_codepoints) {
-        return in;
-    }
-
-    // Fallback: iterate through the UTF-16 string and count codepoints properly, taking care not
-    // to split a surrogate pair.
-    size_t counted_codepoints = 0;
-    for (size_t i = 0; i < in.size(); ++i) {
-        // A high surrogate is the leading half of a surrogate pair: skip it so a pair is only
-        // counted (and only ever truncated) at its trailing low surrogate.
-        if (const char16_t c = in[i]; c >= 0xD800 && c <= 0xDBFF)
-            continue;
-
-        if (++counted_codepoints == max_codepoints)
-            return in.substr(0, i + 1);
-    }
-
-    // Should not be here, as the case of max_codepoints >= actual codepoint count should have
-    // been handled at the start of the function. As this indicates an invalid UTF-16 string,
-    // we will treat it as UB and return the whole string.
-    return in;
-}
-
-size_t utf16_count(std::u16string_view utf16_string) {
-    return simdutf::count_utf16(utf16_string.data(), utf16_string.size());
 }
 
 }  // namespace session

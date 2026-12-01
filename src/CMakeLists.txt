@@ -99,7 +99,6 @@ target_link_libraries(util
     oxen::logging
     PRIVATE
     sessiondep::libzstd
-    sessiondep::simdutf
 )
 
 target_link_libraries(crypto
@@ -112,7 +111,6 @@ target_link_libraries(crypto
     # AES-CBC for legacy attachment decryption, which libsodium has no equivalent of: it exposes
     # AES only as GCM, and only where the hardware supports it.
     sessiondep::nettle
-    sessiondep::simdutf
     sessiondep::libutf8proc
     # session::mlkem768
     session-router::core

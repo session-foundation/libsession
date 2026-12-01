@@ -48,7 +48,7 @@ This is **libsession-util**, the C++20 utility library for Session clients. It p
 ### Library Targets and Dependencies
 
 ```
-util     ← file, logging, util (uses zstd, simdutf)
+util     ← file, logging, util (uses zstd)
 crypto   ← util + libsodium + session-router (blinding, ed25519, session_encrypt, etc.)
 config   ← crypto + libsodium + protos (all config types)
 core     ← crypto + SQLite + session-router (ML-KEM-768 PQC key encapsulation)

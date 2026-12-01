@@ -344,13 +344,6 @@ inline std::string utf8_truncate(std::string val, size_t max_bytes) {
     return val;
 }
 
-/// Truncates a UTF-16 encoded string view and returns that same string view truncated to be no more
-/// than `max_codepoints` codepoints long.
-std::u16string_view utf16_truncate(std::u16string_view in, size_t max_codepoints);
-
-/// Returns the number of unicode codepoints in a utf-16 encoded string.
-size_t utf16_count(std::u16string_view utf16_string);
-
 // Takes a timestamp as unix epoch seconds (not ms, µs) and wraps it in a sys_seconds containing it.
 inline std::chrono::sys_seconds as_sys_seconds(int64_t timestamp) {
     return std::chrono::sys_seconds{std::chrono::seconds{timestamp}};

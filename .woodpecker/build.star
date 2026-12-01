@@ -49,7 +49,7 @@ test_deps = ngtcp2_deps + system_deps
 s390x_libs = [
     p + ":s390x"
     for p in sorted([d for d in test_deps if d not in ["liboxen-quic-dev", "liboxenc-dev"]]) +
-             ["libsimdutf-dev", "pkgconf"]
+             ["pkgconf"]
 ]
 s390x_test_deps = s390x_libs + ["qemu-user"]
 s390x_deps = ["crossbuild-essential-s390x", "libcli11-dev", "nlohmann-json3-dev"] + s390x_test_deps

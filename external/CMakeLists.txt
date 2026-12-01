@@ -135,8 +135,6 @@ if(NOT TARGET nlohmann_json::nlohmann_json)
 endif()
 
 
-session_dep(simdutf 7)
-
 # 8.13 added vips_operation_block_set(), which the loader whitelist in src/image/vips.cpp needs: a
 # system libvips may carry loaders (svg, pdf, tiff, ...) that our static build leaves out.
 session_dep(vips 8.13)
