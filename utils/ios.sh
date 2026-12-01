@@ -195,6 +195,12 @@ fi
 
 if [ "${SHOULD_CREATE_FRAMEWORK}" == "SHOULD_CREATE_FRAMEWORK" ]; then
     # Create a '.xcframework' so XCode can deal with the different architectures
+    #
+    # The archive leaves the system libraries it needs to whatever links it, and an xcframework has
+    # no way to name them: they are the "Static bundle libsession-util.a also needs" list that the
+    # configure step prints, which static-bundle-test links with.  Besides frameworks that list
+    # holds iconv (called by glib and by libunistring) and resolv (glib's DNS resolver), which a
+    # consumer has to link explicitly because nothing in the archive autolinks them.
     rm -rf "${OUTPUT_DIR}/libsession-util.xcframework"
     sim_files=( "${BUILD_DIR}/sim-"* )
     ios_files=( "${BUILD_DIR}/ios-"* )
@@ -220,27 +226,6 @@ if [ "${SHOULD_CREATE_FRAMEWORK}" == "SHOULD_CREATE_FRAMEWORK" ]; then
         echo "No static libraries to turn into framework"
         exit 1
     fi
-
-    # The 'module.modulemap' is needed for XCode to be able to find the headers
-    modmap="${OUTPUT_DIR}/module.modulemap"
-    echo "module SessionUtil {" >"$modmap"
-    # libunistring (via gnutls -> libidn2) calls iconv, which session-deps takes from the system on
-    # Apple rather than bundling.  An SPM binary target can't declare linker flags, so autolink it
-    # from the module instead.
-    echo "  link \"iconv\"" >>"$modmap"
-    echo "  module capi {" >>"$modmap"
-    for x in $(cd include && find session -name '*.h'); do
-        echo "    header \"$x\"" >>"$modmap"
-    done
-    echo -e "    export *\n  }" >>"$modmap"
-    echo "}" >>"$modmap"
-
-    # Need to add the module.modulemap into each architecture directory in the xcframework
-    for dir in "${OUTPUT_DIR}/libsession-util.xcframework"/*/; do
-        cp "${modmap}" "${dir}/Headers/module.modulemap"
-    done
-
-    rm -rf "${modmap}"
 
     if [ $FINAL_SHOULD_ACHIVE = "SHOULD_ACHIVE" ]; then
         (cd "${OUTPUT_DIR}/.." && tar cvJf "${UNIQUE_NAME}.tar.xz" "${UNIQUE_NAME}")

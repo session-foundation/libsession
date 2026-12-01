@@ -246,7 +246,7 @@ if(LIBSESSION_INSTALL)
     )
 
     install(DIRECTORY include/session DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-        PATTERN *.h PATTERN *.hpp)
+        FILES_MATCHING PATTERN *.hpp)
 
     set(libsession_target_links)
     foreach(tgt ${libsession_export_targets})
