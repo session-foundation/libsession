@@ -1,7 +1,5 @@
 #include <oxenc/endian.h>
 #include <oxenc/hex.h>
-#include <session/config/contacts.h>
-#include <session/config/groups/info.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers.hpp>
@@ -390,23 +388,10 @@ TEST_CASE("Group Info timestamps stored in ms or µs", "[config][groups][info][t
     CHECK(loaded.get_delete_before() == t + 1s);
     CHECK(loaded.get_delete_attach_before() == t + 2s);
 
-    // The C API still takes raw integers, and so still has to work out their unit:
-    config_object* conf;
-    REQUIRE(groups_info_init(
-                    &conf,
-                    to_unsigned(ed_pk.data()),
-                    to_unsigned(ed_sk.data()),
-                    nullptr,
-                    0,
-                    nullptr) == 0);
-    CHECK(groups_info_get_created(conf) == 0);
-    groups_info_set_created(conf, epoch_seconds(t) * 1'000);
-    groups_info_set_delete_before(conf, epoch_seconds(t + 1s) * 1'000'000);
-    groups_info_set_attach_delete_before(conf, epoch_seconds(t + 2s));
-    CHECK(groups_info_get_created(conf) == epoch_seconds(t));
-    CHECK(groups_info_get_delete_before(conf) == epoch_seconds(t + 1s));
-    CHECK(groups_info_get_attach_delete_before(conf) == epoch_seconds(t + 2s));
-    groups_info_set_delete_before(conf, -1);
-    CHECK(groups_info_get_delete_before(conf) == 0);
-    config_free(conf);
+    groups::Info fresh{ed_pk, ed_sk, std::nullopt};
+    CHECK_FALSE(fresh.get_created());
+    fresh.set_delete_before(t);
+    CHECK(fresh.get_delete_before() == t);
+    fresh.set_delete_before(std::chrono::sys_seconds{-1s});
+    CHECK_FALSE(fresh.get_delete_before());
 }

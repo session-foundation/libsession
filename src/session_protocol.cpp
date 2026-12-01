@@ -1,11 +1,11 @@
 #include <fmt/format.h>
 #include <oxenc/hex.h>
-#include <session/config/groups/keys.h>
 #include <sodium/crypto_sign_ed25519.h>
 #include <sodium/randombytes.h>
 
 #include <charconv>
 #include <oxen/log.hpp>
+#include <session/config/groups/keys.hpp>
 #include <session/pro_backend.hpp>
 #include <session/session_encrypt.hpp>
 #include <session/session_protocol.hpp>

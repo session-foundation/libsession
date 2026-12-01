@@ -2,9 +2,6 @@
 #include <oxenc/base64.h>
 #include <oxenc/endian.h>
 #include <oxenc/hex.h>
-#include <session/config/groups/info.h>
-#include <session/config/groups/keys.h>
-#include <session/config/groups/members.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <algorithm>
