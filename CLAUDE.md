@@ -61,7 +61,7 @@ All targets are aliased as `libsession::util`, `libsession::crypto`, etc.
 ### Header Layout
 
 Public headers are in `include/session/`:
-- `include/session/config/` — config type headers (`.h` = C API, `.hpp` = C++ API)
+- `include/session/config/` — config type headers
 - `include/session/config/groups/` — closed group configs (keys, info, members)
 - `include/session/core/` — Core persistent state components
 - `include/session/image/` — image processing: thumbhash, libvips setup and its loader whitelist,
@@ -78,9 +78,10 @@ session-router provides the onion router and `session::mlkem768` (`session/crypt
 
 Tests use Catch2. Most tests are compiled into `testAll`; logging tests are isolated in `testLogging` because they modify global sink/level state. Filter tests with Catch2 tag syntax, e.g. `./Build/tests/testAll "[config]"`.
 
-### Dual C/C++ API
+### C++ API only
 
-Many headers come in pairs: `foo.h` (C API for FFI use) and `foo.hpp` (C++ API).  The C API generally is a wrapper around the primary C++ API.  When adding new public functionality, consider whether a C API is needed.
+The library's API is the C++ API in namespace `session`; it has no C API, and every public header is
+a `.hpp`.  Do not add C wrappers, `extern "C"` functions or `.h` headers.
 
 ## Code Style
 
