@@ -62,6 +62,14 @@ std::shared_ptr<QuicTransport> make_transport(std::shared_ptr<oxen::quic::Loop> 
             std::move(loop));
 }
 
+// A callback that has just answered the test can still be holding the transport on the loop
+// thread.  Were the last reference dropped there, the transport would take the loop's last
+// reference with it, and a loop cannot join its own thread; inside a loop job no callback can be
+// holding it.
+void release_on_loop(oxen::quic::Loop& loop, std::shared_ptr<QuicTransport>& transport) {
+    loop.call_get([&transport] { transport.reset(); });
+}
+
 service_node test_node(uint16_t omq_port = 30001) {
     auto pubkey = "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7"sv;
     return service_node{
@@ -91,6 +99,8 @@ TEST_CASE("Network", "[network][quic_transport][suspend]") {
     auto answer = status.get_future();
     REQUIRE(answer.wait_for(5s) == std::future_status::ready);
     CHECK(answer.get() == ERROR_NETWORK_SUSPENDED);
+
+    release_on_loop(*loop, transport);
 }
 
 TEST_CASE("Network", "[network][quic_transport][close_connections]") {
@@ -156,6 +166,8 @@ TEST_CASE("Network", "[network][quic_transport][resume]") {
     auto answer = error_code.get_future();
     REQUIRE(answer.wait_for(10s) == std::future_status::ready);
     CHECK(answer.get().has_value());
+
+    release_on_loop(*loop, transport);
 }
 
 TEST_CASE("Network", "[network][quic_transport][handshake_timeout]") {
@@ -203,6 +215,8 @@ TEST_CASE("Network", "[network][quic_transport][handshake_timeout]") {
     auto struck = strike.get_future();
     REQUIRE(struck.wait_for(1s) == std::future_status::ready);
     CHECK_FALSE(struck.get());
+
+    release_on_loop(*loop, transport);
 
     ::close(silent);
 }
