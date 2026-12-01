@@ -632,6 +632,9 @@ class UserGroups : public ConfigBase {
 
     /// API: user_groups/UserGroups::begin_groups
     ///
+    /// Iterator for the start of the groups alone, skipping communities and legacy groups; it
+    /// visits them in the same order as `begin()` does.
+    ///
     /// Inputs: None
     ///
     /// Outputs:
@@ -641,6 +644,9 @@ class UserGroups : public ConfigBase {
 
     /// API: user_groups/UserGroups::begin_communities
     ///
+    /// Iterator for the start of the communities alone, skipping groups and legacy groups; it
+    /// visits them in the same order as `begin()` does.
+    ///
     /// Inputs: None
     ///
     /// Outputs:
@@ -649,6 +655,9 @@ class UserGroups : public ConfigBase {
     subtype_iterator<community_info> begin_communities() const { return {data}; }
 
     /// API: user_groups/UserGroups::begin_legacy_groups
+    ///
+    /// Iterator for the start of the legacy groups alone, skipping groups and communities; it
+    /// visits them in the same order as `begin()` does.
     ///
     /// Inputs: None
     ///
