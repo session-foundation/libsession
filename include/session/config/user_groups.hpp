@@ -82,11 +82,13 @@ namespace session::config {
 struct base_group_info {
     static constexpr size_t NAME_MAX_LENGTH = 100;  // in bytes; name will be truncated if exceeded
 
-    int priority = 0;       // The priority; 0 means unpinned, -1 means hidden, positive means
-                            // pinned higher (i.e.  higher priority conversations come first).
-    int64_t joined_at = 0;  // unix timestamp (seconds) when the group was joined (or re-joined)
+    int priority = 0;  // The priority; 0 means unpinned, -1 means hidden, positive means
+                       // pinned higher (i.e.  higher priority conversations come first).
+    std::chrono::sys_seconds joined_at{};  // When the group was joined (or re-joined); the epoch if
+                                           // unknown.
     notify_mode notifications = notify_mode::defaulted;  // When the user wants notifications
-    int64_t mute_until = 0;  // unix timestamp (seconds) until which notifications are disabled
+    std::chrono::sys_seconds mute_until{};  // If after the epoch, notifications are disabled until
+                                            // this time.
 
     std::string name;  // human-readable; always set for a legacy group, only used before
                        // joining a new group (after joining the group info provide the name)
@@ -630,6 +632,9 @@ class UserGroups : public ConfigBase {
 
     /// API: user_groups/UserGroups::begin_groups
     ///
+    /// Iterator for the start of the groups alone, skipping communities and legacy groups; it
+    /// visits them in the same order as `begin()` does.
+    ///
     /// Inputs: None
     ///
     /// Outputs:
@@ -639,6 +644,9 @@ class UserGroups : public ConfigBase {
 
     /// API: user_groups/UserGroups::begin_communities
     ///
+    /// Iterator for the start of the communities alone, skipping groups and legacy groups; it
+    /// visits them in the same order as `begin()` does.
+    ///
     /// Inputs: None
     ///
     /// Outputs:
@@ -647,6 +655,9 @@ class UserGroups : public ConfigBase {
     subtype_iterator<community_info> begin_communities() const { return {data}; }
 
     /// API: user_groups/UserGroups::begin_legacy_groups
+    ///
+    /// Iterator for the start of the legacy groups alone, skipping groups and communities; it
+    /// visits them in the same order as `begin()` does.
     ///
     /// Inputs: None
     ///
@@ -671,9 +682,9 @@ class UserGroups : public ConfigBase {
         iterator() = default;  // Constructs an end tombstone
         explicit iterator(
                 const DictFieldRoot& data,
+                bool groups = true,
                 bool communities = true,
-                bool legacy_closed = true,
-                bool groups = true);
+                bool legacy_groups = true);
         friend class UserGroups;
         template <typename GroupInfo>
         bool check_it();

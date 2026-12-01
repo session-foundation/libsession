@@ -4,6 +4,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include "session/blinding.h"
 #include "session/blinding.hpp"
 #include "session/hash.hpp"
 #include "session/util.hpp"
@@ -214,7 +215,8 @@ TEST_CASE("Version 07xxx-blinded pubkey derivation", "[blinding07][key_pair]") {
 TEST_CASE("Version 07xxx-blinded signing", "[blinding07][sign]") {
     REQUIRE(sodium_init() >= 0);
 
-    auto signature = blind_version_sign(seed1, Platform::desktop, 1234567890);
+    auto signature =
+            blind_version_sign(seed1, Platform::desktop, std::chrono::sys_seconds{1234567890s});
     CHECK(oxenc::to_hex(signature.begin(), signature.end()) ==
           "143c2c9828f7680ee81e6247bc7aa4777c4991add87cd724149b00452bed4e92"
           "0fa57daf4627c68f43fcbddb2d465d5ea11def523f3befb2bbee39c769676305");
@@ -224,8 +226,8 @@ TEST_CASE("Version 07xxx-blinded signing", "[blinding07][sign]") {
     auto path = "/path/to/somewhere"sv;
     auto body = to_span("some body (once told me)");
 
-    uint64_t timestamp = 1234567890;
-    std::vector<std::byte> full_message = to_vector("{}{}{}"_format(timestamp, method, path));
+    constexpr std::chrono::sys_seconds timestamp{1234567890s};
+    std::vector<std::byte> full_message = to_vector("{}{}{}"_format(1234567890, method, path));
 
     auto req_sig_no_body = blind_version_sign_request(seed1, timestamp, method, path, std::nullopt);
     CHECK(ed25519::verify(req_sig_no_body, pk, full_message));
@@ -233,6 +235,29 @@ TEST_CASE("Version 07xxx-blinded signing", "[blinding07][sign]") {
     full_message.insert(full_message.end(), body.begin(), body.end());
     auto req_sig = blind_version_sign_request(seed1, timestamp, method, path, body);
     CHECK(ed25519::verify(req_sig, pk, full_message));
+
+    // The C API signs exactly the number it is given: a millisecond value is not taken for seconds,
+    // because the caller sends that same number in the request beside the signature.
+    std::array<unsigned char, 64> c_sig;
+    REQUIRE(session_blind_version_sign(
+            to_unsigned(seed1.data()), CLIENT_PLATFORM_DESKTOP, 1234567890, c_sig.data()));
+    CHECK(oxenc::to_hex(c_sig.begin(), c_sig.end()) ==
+          oxenc::to_hex(signature.begin(), signature.end()));
+    REQUIRE(session_blind_version_sign(
+            to_unsigned(seed1.data()), CLIENT_PLATFORM_DESKTOP, 1234567890000, c_sig.data()));
+    CHECK(oxenc::to_hex(c_sig.begin(), c_sig.end()) !=
+          oxenc::to_hex(signature.begin(), signature.end()));
+
+    REQUIRE(session_blind_version_sign_request(
+            to_unsigned(seed1.data()),
+            1234567890,
+            "GET",
+            "/path/to/somewhere",
+            to_unsigned(body.data()),
+            body.size(),
+            c_sig.data()));
+    CHECK(oxenc::to_hex(c_sig.begin(), c_sig.end()) ==
+          oxenc::to_hex(req_sig.begin(), req_sig.end()));
 }
 
 TEST_CASE("Communities session id blinded id matching", "[blinding][matching]") {

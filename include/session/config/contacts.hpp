@@ -94,12 +94,12 @@ struct contact_info {
                        // conversation is hidden.  Otherwise (0) this is a regular, unpinned
                        // conversation.
     notify_mode notifications = notify_mode::defaulted;
-    int64_t mute_until = 0;  // If non-zero, disable notifications until the given unix timestamp
-                             // (seconds, overriding whatever the current `notifications` value is
-                             // until the timestamp expires).
+    std::chrono::sys_seconds mute_until{};  // If after the epoch, disable notifications until
+                                            // this time (overriding whatever the current
+                                            // `notifications` value is until it passes).
     expiration_mode exp_mode = expiration_mode::none;  // The expiry time; none if not expiring.
     std::chrono::seconds exp_timer{0};                 // The expiration timer (in seconds)
-    int64_t created = 0;  // Unix timestamp (seconds) when this contact was added
+    std::chrono::sys_seconds created{};  // When this contact was added; the epoch if unknown.
 
     /// Messages in this conversation older than this are to be deleted, and arriving ones older
     /// than it dropped.  This is what makes clearing a conversation, and deleting one, mean the
@@ -192,6 +192,9 @@ std::optional<std::string> validate_contact_name(std::string_view name);
 /// For names we are *given* rather than told: a peer's profile name has to be stored whatever they
 /// set it to, and refusing it would leave us unable to hold their contact at all.  Never use it on
 /// something a person typed here -- see `validate_contact_name`.
+///
+/// Inputs:
+/// - `name` -- the name to make storable; it is modified in place
 void fixup_contact_name(std::string& name);
 
 struct blinded_contact_info {
@@ -499,8 +502,9 @@ class Contacts : public ConfigBase {
     ///
     /// Inputs:
     /// - `session_id` -- hex string of the session id
-    /// - `timestamp` -- standard unix timestamp of the time contact was created
-    void set_created(std::string_view session_id, int64_t timestamp);
+    /// - `timestamp` -- when the contact was created.  (To convert a raw s/ms/µs integer value, use
+    ///   session::to_sys_seconds).
+    void set_created(std::string_view session_id, std::chrono::sys_seconds timestamp);
 
     /// API: contacts/contacts::set_pro_features
     ///

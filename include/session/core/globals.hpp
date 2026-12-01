@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -7,6 +8,7 @@
 #include <session/network/key_types.hpp>
 #include <session/secure_buffer.hpp>
 #include <session/sodium_array.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -17,8 +19,39 @@
 namespace session::core {
 
 class Core;
-// Defined in core.hpp, which includes this header; only referenced here as a parameter type.
-struct predefined_seed;
+
+/// Wraps an existing 32-byte account seed to adopt, either through the Core constructor (adopted
+/// only when the database does not already hold a seed) or through Globals::restore_account().
+struct predefined_seed {
+    cleared_b32 bytes;
+
+    /// When true, the seed is stored hidden on this device from the start, exactly as though
+    /// Globals::hide_seed() had been called in the same transaction that stores it, so there is no
+    /// moment at which seed_mnemonic() would return it.  It concerns this device's database only.
+    ///
+    /// Like the seed itself, it is ignored when the Core constructor finds a seed already stored.
+    bool hidden = false;
+
+    explicit predefined_seed(std::span<const std::byte, 32> s) {
+        std::ranges::copy(s, bytes.begin());
+    }
+    explicit predefined_seed(std::span<const unsigned char, 32> s) {
+        std::ranges::copy(std::as_bytes(s), bytes.begin());
+    }
+
+    /// Constructs a predefined_seed from a mnemonic word list.
+    ///
+    /// Accepts 12 or 13 words (128-bit seed; the upper 16 bytes are set to zero), or 24 or 25
+    /// words (256-bit seed).  13- and 25-word inputs include a checksum word which is validated.
+    ///
+    /// @throws std::invalid_argument if the word count is not 12, 13, 24, or 25.
+    /// @throws mnemonics::unknown_word_error if a word is not found in the language dictionary.
+    /// @throws mnemonics::checksum_error if the checksum word (if present) does not match.
+    explicit predefined_seed(
+            std::span<const std::string_view> words, const mnemonics::Mnemonics& lang);
+    explicit predefined_seed(
+            std::span<const std::string_view> words, std::string_view lang_name = "English");
+};
 
 /// Thrown when something requiring the account's identity is used before there is one.  Only
 /// reachable when the Core was constructed with defer_account: without it, construction either
@@ -30,8 +63,9 @@ struct no_account : std::logic_error {
                     "restore_account() first"} {}
 };
 
-/// Thrown by Globals::seed_mnemonic() once Globals::hide_seed() has been called on this device.
-/// Check Globals::seed_hidden() first to avoid it.
+/// Thrown by Globals::seed_mnemonic() when the seed is hidden on this device: by
+/// Globals::hide_seed(), or because it was adopted with predefined_seed::hidden.  Check
+/// Globals::seed_hidden() first to avoid it.
 struct seed_hidden_error : std::runtime_error {
     seed_hidden_error() :
             std::runtime_error{
@@ -48,8 +82,8 @@ struct seed_hidden_error : std::runtime_error {
 // are unlikely to conflict with other uses.  For example, "session_ios_dark_mode" is a decent name,
 // but "pubkey" is a terrible one.  All internal libsession keys in this table begin with an
 // underscore, and the public accessors below refuse them, throwing std::invalid_argument: they
-// hold the account seed and the flag hide_seed() sets, which nothing outside libsession may read
-// or change.
+// hold the account seed and the flag hiding it, which nothing outside libsession may read or
+// change.
 class Globals final : detail::CoreComponent {
 
   private:
@@ -74,9 +108,9 @@ class Globals final : detail::CoreComponent {
 
     void init() override;
 
-    // If set by the Core constructor before init(), used as the initial account seed when the
-    // database does not yet contain one.  Cleared after use in init().
-    std::optional<cleared_b32> _predefined_seed;
+    // If set by the Core constructor before init(), adopted as the account seed, hidden or not as
+    // it says, when the database does not yet contain one.  Cleared after use in init().
+    std::optional<predefined_seed> _predefined_seed;
 
     // Set by the Core constructor from the defer_account option: suppresses generating an account
     // during init() when the database has none.
@@ -86,12 +120,16 @@ class Globals final : detail::CoreComponent {
     // defer_account was given and the database held no seed.
     bool _have_account = false;
 
-    // Derives and caches the key material for `seed`, and stores the seed if `persist`.
-    void _adopt_seed(const cleared_b32& seed, bool persist);
+    // Derives and caches the key material for `seed`.
+    void _cache_seed(const cleared_b32& seed);
 
-    // Records that a freshly *generated* account owes a device group.  Not called for a restored
-    // account: that one may already have a group belonging to devices we have not met.
-    void _mark_new_account();
+    // Stores `seed` as this database's account seed, hidden from seed_mnemonic() or not, then
+    // caches its key material.  Runs inside the caller's transaction, which is what makes the seed
+    // and its hidden flag a single write.
+    void _store_seed(const cleared_b32& seed, bool hidden);
+
+    // Generates and stores a new account seed, and sets up what a new account needs.
+    void _generate_account();
 
     // What both public forms of each dispatch onto the loop; each asserts it got there.
     void _create_account();
@@ -148,6 +186,10 @@ class Globals final : detail::CoreComponent {
     /// This is also the first half of linking a new device to an existing account: a link request
     /// is encrypted to the account root key, so the seed must be adopted before
     /// devices.build_link_request() can be called.
+    ///
+    /// If `seed.hidden` is set, the seed is stored hidden on this device in the same transaction,
+    /// so seed_mnemonic() throws seed_hidden_error from the moment the account exists.  Calling
+    /// hide_seed() afterwards instead leaves a gap in which the recovery password can be read.
     ///
     /// The handler form takes the seed by value because it outlives the call: it is carried to the
     /// loop and zeroed with the job, rather than borrowed from a caller that has already returned.
@@ -255,7 +297,7 @@ class Globals final : detail::CoreComponent {
     /// seed are all zero (128-bit entropy), or 25 words otherwise.  If `force_24` is true,
     /// always returns 25 words.
     ///
-    /// @throws seed_hidden_error once hide_seed() has been called on this device.
+    /// @throws seed_hidden_error if the seed is hidden on this device; see seed_hidden().
     /// @throws no_account if there is no identity yet.
     mnemonics::secure_mnemonic seed_mnemonic(
             const mnemonics::Mnemonics& lang, bool force_24 = false);
@@ -269,6 +311,10 @@ class Globals final : detail::CoreComponent {
     /// the account's other devices, and this account restored onto a fresh database, are
     /// unaffected.  Calling it again is harmless.
     ///
+    /// To adopt an existing seed that is hidden from the start, set predefined_seed::hidden rather
+    /// than calling this after restore_account(): only that leaves no moment in which the recovery
+    /// password can be read.
+    ///
     /// Like `get` and `set`, safe to call from any thread, subject to have_account()'s rule on
     /// reading the identity while create_account() or restore_account() is in flight.
     ///
@@ -276,7 +322,8 @@ class Globals final : detail::CoreComponent {
     /// would silently apply to whichever account is created later.
     void hide_seed();
 
-    /// Whether hide_seed() has been called on this device.
+    /// Whether the seed is hidden on this device: hide_seed() has been called, or the seed was
+    /// adopted with predefined_seed::hidden set.
     ///
     /// This only gates seed_mnemonic(): account_seed() keeps working, since libsession derives keys
     /// from it, so a client exporting the raw seed in any other form must check this itself.

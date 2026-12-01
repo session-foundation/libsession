@@ -9,6 +9,7 @@
 #include <stdexcept>
 
 #include "session/blinding.h"
+#include "session/clock.hpp"
 #include "session/crypto/ed25519.hpp"
 #include "session/export.h"
 #include "session/hash.hpp"
@@ -340,14 +341,14 @@ b64 blind15_sign(
 
 b64 blind_version_sign_request(
         const ed25519::PrivKeySpan& ed25519_sk,
-        uint64_t timestamp,
+        std::chrono::sys_seconds timestamp,
         std::string_view method,
         std::string_view path,
         std::optional<std::span<const std::byte>> body) {
     auto [pk, sk] = blind_version_key_pair(ed25519_sk);
 
     // Signature should be on `TIMESTAMP || METHOD || PATH || BODY`
-    auto ts = "{}"_format(timestamp);
+    auto ts = "{}"_format(epoch_seconds(timestamp));
     std::vector<std::byte> buf;
     buf.reserve(ts.size() + method.size() + path.size() + (body ? body->size() : 0));
     auto app = [&](std::string_view sv) {
@@ -364,7 +365,9 @@ b64 blind_version_sign_request(
 }
 
 b64 blind_version_sign(
-        const ed25519::PrivKeySpan& ed25519_sk, Platform platform, uint64_t timestamp) {
+        const ed25519::PrivKeySpan& ed25519_sk,
+        Platform platform,
+        std::chrono::sys_seconds timestamp) {
     std::string_view url;
     switch (platform) {
         case Platform::android: url = "/session_version?platform=android"; break;
@@ -509,8 +512,14 @@ LIBSESSION_C_API bool session_blind_version_sign_request(
         body_sv = to_byte_span(body, body_len);
 
     try {
+        // Exactly the seconds given, with no guess at the unit: the caller sends this same number
+        // in the request, and signing any other number would make the signature fail to verify.
         auto sig = session::blind_version_sign_request(
-                {ed25519_seckey, 64}, timestamp, method_sv, path_sv, body_sv);
+                {ed25519_seckey, 64},
+                from_epoch_s(static_cast<int64_t>(timestamp)),
+                method_sv,
+                path_sv,
+                body_sv);
         std::memcpy(blinded_sig_out, sig.data(), sig.size());
         return true;
     } catch (...) {
@@ -524,8 +533,11 @@ LIBSESSION_C_API bool session_blind_version_sign(
         uint64_t timestamp,
         unsigned char* blinded_sig_out) {
     try {
+        // Exact, as in session_blind_version_sign_request.
         auto sig = session::blind_version_sign(
-                {ed25519_seckey, 64}, static_cast<Platform>(platform), timestamp);
+                {ed25519_seckey, 64},
+                static_cast<Platform>(platform),
+                from_epoch_s(static_cast<int64_t>(timestamp)));
         std::memcpy(blinded_sig_out, sig.data(), sig.size());
         return true;
     } catch (...) {

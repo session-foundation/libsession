@@ -84,34 +84,28 @@ void Info::set_expiry_timer(std::chrono::seconds expiration_timer) {
     set_positive_int(data["E"], expiration_timer.count());
 }
 
-void Info::set_created(int64_t timestamp) {
-    set_positive_int(data["c"], to_epoch_seconds(timestamp));
+void Info::set_created(std::chrono::sys_seconds timestamp) {
+    set_ts(data["c"], timestamp);
 }
 
-std::optional<int64_t> Info::get_created() const {
-    if (auto* ts = data["c"].integer())
-        return to_epoch_seconds(*ts);
-    return std::nullopt;
+std::optional<std::chrono::sys_seconds> Info::get_created() const {
+    return maybe_ts(data["c"]);
 }
 
-void Info::set_delete_before(int64_t timestamp) {
-    set_positive_int(data["d"], to_epoch_seconds(timestamp));
+void Info::set_delete_before(std::chrono::sys_seconds timestamp) {
+    set_ts(data["d"], timestamp);
 }
 
-std::optional<int64_t> Info::get_delete_before() const {
-    if (auto* ts = data["d"].integer())
-        return to_epoch_seconds(*ts);
-    return std::nullopt;
+std::optional<std::chrono::sys_seconds> Info::get_delete_before() const {
+    return maybe_ts(data["d"]);
 }
 
-void Info::set_delete_attach_before(int64_t timestamp) {
-    set_positive_int(data["D"], to_epoch_seconds(timestamp));
+void Info::set_delete_attach_before(std::chrono::sys_seconds timestamp) {
+    set_ts(data["D"], timestamp);
 }
 
-std::optional<int64_t> Info::get_delete_attach_before() const {
-    if (auto* ts = data["D"].integer())
-        return to_epoch_seconds(*ts);
-    return std::nullopt;
+std::optional<std::chrono::sys_seconds> Info::get_delete_attach_before() const {
+    return maybe_ts(data["D"]);
 }
 
 void Info::destroy_group() {
@@ -132,6 +126,10 @@ using namespace session::config;
 LIBSESSION_C_API const size_t GROUP_INFO_NAME_MAX_LENGTH = groups::Info::NAME_MAX_LENGTH;
 LIBSESSION_C_API const size_t GROUP_INFO_DESCRIPTION_MAX_LENGTH =
         groups::Info::DESCRIPTION_MAX_LENGTH;
+
+static int64_t epoch_seconds_or_0(std::optional<std::chrono::sys_seconds> ts) {
+    return epoch_seconds(ts.value_or(std::chrono::sys_seconds{}));
+}
 
 LIBSESSION_C_API int groups_info_init(
         config_object** conf,
@@ -306,7 +304,7 @@ LIBSESSION_C_API void groups_info_set_expiry_timer(config_object* conf, int expi
 /// Outputs:
 /// - `int64_t` -- Unix timestamp when the group was created (if set by an admin).
 LIBSESSION_C_API int64_t groups_info_get_created(const config_object* conf) {
-    return unbox<groups::Info>(conf)->get_created().value_or(0);
+    return epoch_seconds_or_0(unbox<groups::Info>(conf)->get_created());
 }
 
 /// API: groups_info/groups_info_set_created
@@ -318,7 +316,7 @@ LIBSESSION_C_API int64_t groups_info_get_created(const config_object* conf) {
 /// - `conf` -- [in] Pointer to the config object
 /// - `ts` -- [in] the unix timestamp, or 0 to clear a current value.
 LIBSESSION_C_API void groups_info_set_created(config_object* conf, int64_t ts) {
-    unbox<groups::Info>(conf)->set_created(std::max<int64_t>(0, ts));
+    unbox<groups::Info>(conf)->set_created(to_sys_seconds(ts));
 }
 
 /// API: groups_info/groups_info_get_delete_before
@@ -332,7 +330,7 @@ LIBSESSION_C_API void groups_info_set_created(config_object* conf, int64_t ts) {
 /// Outputs:
 /// - `int64_t` -- Unix timestamp before which messages should be deleted.  Returns 0 if not set.
 LIBSESSION_C_API int64_t groups_info_get_delete_before(const config_object* conf) {
-    return unbox<groups::Info>(conf)->get_delete_before().value_or(0);
+    return epoch_seconds_or_0(unbox<groups::Info>(conf)->get_delete_before());
 }
 
 /// API: groups_info/groups_info_set_delete_before
@@ -344,7 +342,7 @@ LIBSESSION_C_API int64_t groups_info_get_delete_before(const config_object* conf
 /// - `conf` -- [in] Pointer to the config object
 /// - `ts` -- [in] the unix timestamp, or 0 to clear a current value.
 LIBSESSION_C_API void groups_info_set_delete_before(config_object* conf, int64_t ts) {
-    unbox<groups::Info>(conf)->set_delete_before(std::max<int64_t>(0, ts));
+    unbox<groups::Info>(conf)->set_delete_before(to_sys_seconds(ts));
 }
 
 /// API: groups_info/groups_info_get_attach_delete_before
@@ -358,7 +356,7 @@ LIBSESSION_C_API void groups_info_set_delete_before(config_object* conf, int64_t
 /// Outputs:
 /// - `int64_t` -- Unix timestamp before which messages should be deleted.  Returns 0 if not set.
 LIBSESSION_C_API int64_t groups_info_get_attach_delete_before(const config_object* conf) {
-    return unbox<groups::Info>(conf)->get_delete_attach_before().value_or(0);
+    return epoch_seconds_or_0(unbox<groups::Info>(conf)->get_delete_attach_before());
 }
 
 /// API: groups_info/groups_info_set_attach_delete_before
@@ -370,7 +368,7 @@ LIBSESSION_C_API int64_t groups_info_get_attach_delete_before(const config_objec
 /// - `conf` -- [in] Pointer to the config object
 /// - `ts` -- [in] the unix timestamp, or 0 to clear a current value.
 LIBSESSION_C_API void groups_info_set_attach_delete_before(config_object* conf, int64_t ts) {
-    unbox<groups::Info>(conf)->set_delete_attach_before(std::max<int64_t>(0, ts));
+    unbox<groups::Info>(conf)->set_delete_attach_before(to_sys_seconds(ts));
 }
 
 /// API: groups_info/groups_info_is_destroyed(const config_object* conf);

@@ -22,6 +22,14 @@ UserProfile::UserProfile(
     load_key(ed25519_secretkey);
 }
 
+bool UserProfile::primary_profile_is_newer() const {
+    return ts_or_epoch(data["t"]) >= ts_or_epoch(data["T"]);
+}
+
+void UserProfile::stamp_profile_updated() {
+    data[primary_profile_is_newer() ? "t" : "T"] = clock_now_s();
+}
+
 std::optional<std::string_view> UserProfile::get_name() const {
     if (auto* s = data["n"].string(); s && !s->empty())
         return *s;
@@ -38,8 +46,7 @@ void UserProfile::set_name(std::string_view new_name) {
 
     set_nonempty_str(data["n"], new_name);
 
-    const auto target_timestamp = (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-    data[target_timestamp] = clock_now_s();
+    stamp_profile_updated();
 }
 void UserProfile::set_name_truncated(std::string new_name) {
     set_name(utf8_truncate(std::move(new_name), contact_info::MAX_NAME_LENGTH));
@@ -48,7 +55,7 @@ void UserProfile::set_name_truncated(std::string new_name) {
 profile_pic UserProfile::get_profile_pic() const {
     profile_pic pic{};
 
-    const bool use_primary_keys = (data["t"].integer_or(0) >= data["T"].integer_or(0));
+    const bool use_primary_keys = primary_profile_is_newer();
     const auto url_key = (use_primary_keys ? "p" : "P");
     const auto key_key = (use_primary_keys ? "q" : "Q");
 
@@ -128,9 +135,7 @@ void UserProfile::set_nts_delete_before(std::chrono::sys_seconds before) {
 }
 
 std::chrono::sys_seconds UserProfile::get_nts_delete_before() const {
-    if (auto* d = data["d"].integer(); d && *d > 0)
-        return as_sys_seconds(*d);
-    return {};
+    return ts_or_epoch(data["d"]);
 }
 
 void UserProfile::set_nts_delete_attach_before(std::chrono::sys_seconds before) {
@@ -140,9 +145,7 @@ void UserProfile::set_nts_delete_attach_before(std::chrono::sys_seconds before) 
 }
 
 std::chrono::sys_seconds UserProfile::get_nts_delete_attach_before() const {
-    if (auto* d = data["D"].integer(); d && *d > 0)
-        return as_sys_seconds(*d);
-    return {};
+    return ts_or_epoch(data["D"]);
 }
 
 void UserProfile::set_blinded_msgreqs(std::optional<bool> value) {
@@ -158,8 +161,7 @@ void UserProfile::set_blinded_msgreqs(std::optional<bool> value) {
     else
         data["M"] = static_cast<int>(*value);
 
-    const auto target_timestamp = (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-    data[target_timestamp] = clock_now_s();
+    stamp_profile_updated();
 }
 
 std::optional<bool> UserProfile::get_blinded_msgreqs() const {
@@ -179,8 +181,8 @@ void UserProfile::set_notify_media_saved(bool notify) {
 }
 
 std::chrono::sys_seconds UserProfile::get_profile_updated() const {
-    if (auto t = data["t"].sys_seconds()) {
-        if (auto T = data["T"].sys_seconds(); T && *T > *t)
+    if (auto t = maybe_ts(data["t"])) {
+        if (auto T = maybe_ts(data["T"]); T && *T > *t)
             return *T;
         return *t;
     }
@@ -205,9 +207,7 @@ void UserProfile::set_pro_config(const ProConfig& pro) {
         // update's fields (see ProConfig). A single string swap can't slice.
         data["s"] = pro.serialize();
 
-        const auto target_timestamp =
-                (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-        data[target_timestamp] = clock_now_s();
+        stamp_profile_updated();
     }
 
     // A live proof means any in-flight purchase has resolved: clear the prepaid marker.
@@ -234,9 +234,7 @@ void UserProfile::set_profile_feature(ProProfileFlags flag, bool enabled) {
     auto position = std::countr_zero(static_cast<uint64_t>(flag));
     bool dirtied = enabled ? data["f"].set_insert(position) : data["f"].set_erase(position);
     if (dirtied) {
-        const auto target_timestamp =
-                (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-        data[target_timestamp] = clock_now_s();
+        stamp_profile_updated();
     }
 }
 
@@ -249,16 +247,7 @@ void UserProfile::set_animated_avatar(bool enabled) {
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_pro_access_expiry() const {
-    if (auto* E = data["E"].integer()) {
-        int64_t secs = *E;
-        // Backwards compatibility: older clients stored this as epoch *milliseconds*. A seconds
-        // value won't reach 1e12 until the year ~33658, while a millisecond value is ~1.7e12 today,
-        // so treat anything past that threshold as milliseconds and convert.
-        if (secs > 1'000'000'000'000)
-            secs /= 1000;
-        return std::chrono::sys_seconds{std::chrono::seconds{secs}};
-    }
-    return std::nullopt;
+    return maybe_ts(data["E"]);
 }
 
 void UserProfile::set_pro_access_expiry(std::optional<std::chrono::sys_seconds> access_expiry_ts) {
@@ -291,8 +280,7 @@ void UserProfile::set_pro_access_expiry(std::optional<std::chrono::sys_seconds> 
     if (access_expiry_ts && *access_expiry_ts > clock_now_s()) {
         if (data["I"].exists())
             data["I"].erase();
-        if (auto* R = data["R"].integer(); R && std::chrono::sys_seconds{std::chrono::seconds{*R}} <
-                                                        clock_now_s() - std::chrono::weeks{1})
+        if (auto R = maybe_ts(data["R"]); R && *R < clock_now_s() - std::chrono::weeks{1})
             data["R"].erase();
     }
 }
@@ -320,11 +308,10 @@ void UserProfile::set_pro_grace_period(std::chrono::seconds grace) {
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_refund_requested() const {
-    if (auto* R = data["R"].integer()) {
-        std::chrono::sys_seconds when{std::chrono::seconds{*R}};
+    if (auto when = maybe_ts(data["R"])) {
         // Ignore stale values: a request more than a week old is treated as absent, so a flag some
         // client forgot to clear cannot linger indefinitely across the account's devices.
-        if (when >= clock_now_s() - std::chrono::weeks{1})
+        if (*when >= clock_now_s() - std::chrono::weeks{1})
             return when;
     }
     return std::nullopt;
@@ -337,15 +324,13 @@ void UserProfile::set_refund_requested(std::optional<std::chrono::sys_seconds> w
         data["R"].erase();
 
     // Stamp the profile-updated timestamp so the change is time-ordered across devices.
-    const auto target_timestamp = (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-    data[target_timestamp] = clock_now_s();
+    stamp_profile_updated();
 }
 
 std::optional<std::chrono::sys_seconds> UserProfile::get_pro_prepaid() const {
-    if (auto* I = data["I"].integer()) {
-        std::chrono::sys_seconds when{std::chrono::seconds{*I}};
+    if (auto when = maybe_ts(data["I"])) {
         // Ignore a stale marker (a purchase that never propagated) so devices don't poll forever.
-        if (when >= clock_now_s() - std::chrono::weeks{1})
+        if (*when >= clock_now_s() - std::chrono::weeks{1})
             return when;
     }
     return std::nullopt;
@@ -371,9 +356,7 @@ void UserProfile::set_pro_prepaid(std::optional<std::chrono::sys_seconds> when) 
         }
     }
     if (changed) {
-        const auto target_timestamp =
-                (data["t"].integer_or(0) >= data["T"].integer_or(0) ? "t" : "T");
-        data[target_timestamp] = clock_now_s();
+        stamp_profile_updated();
     }
 }
 

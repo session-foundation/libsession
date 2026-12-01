@@ -173,7 +173,34 @@ bool Globals::erase(std::string_view key) {
     return _erase(public_field(key));
 }
 
-void Globals::_adopt_seed(const cleared_b32& seed, bool persist) {
+static cleared_b32 seed_from_words(
+        std::span<const std::string_view> words, const mnemonics::Mnemonics& lang) {
+    auto n = words.size();
+    if (n != 12 && n != 13 && n != 24 && n != 25)
+        throw std::invalid_argument{
+                "Seed phrase must be 12, 13, 24, or 25 words (got {})"_format(n)};
+
+    cleared_b32 result;
+    if (n <= 13) {
+        // 12 or 13 words → 16-byte seed in the lower half; upper 16 bytes are zeroed
+        mnemonics::words_to_bytes(words, lang, std::span<std::byte>(result.data(), 16));
+        std::memset(result.data() + 16, 0, 16);
+    } else {
+        // 24 or 25 words → full 32-byte seed
+        mnemonics::words_to_bytes(words, lang, std::span<std::byte>(result.data(), 32));
+    }
+    return result;
+}
+
+predefined_seed::predefined_seed(
+        std::span<const std::string_view> words, const mnemonics::Mnemonics& lang) :
+        predefined_seed{seed_from_words(words, lang)} {}
+
+predefined_seed::predefined_seed(
+        std::span<const std::string_view> words, std::string_view lang_name) :
+        predefined_seed{words, mnemonics::get_language(lang_name)} {}
+
+void Globals::_cache_seed(const cleared_b32& seed) {
     // Everything below this line is cached state that Core's loop reads while receiving, rewritten
     // in place: the secure buffer reallocates and `_session_id_hex` is reassigned.  Reached from
     // init() during construction, which on_loop() excuses, and otherwise only from the two public
@@ -192,12 +219,20 @@ void Globals::_adopt_seed(const cleared_b32& seed, bool persist) {
     std::copy(_pubkey_x25519.begin(), _pubkey_x25519.end(), _session_id.data() + 1);
     _session_id_hex = oxenc::to_hex(_session_id);
 
-    if (persist)
-        _set("_seed", rw.buf.first(32));
-
     _have_account = true;
 
     log::info(cat, "Initialized with Session ID: {}", _session_id_hex);
+}
+
+void Globals::_store_seed(const cleared_b32& seed, bool hidden) {
+    _set("_seed", std::span<const std::byte>{seed});
+    // Always written, never left as it was: a new seed is a new account on this database, and a
+    // flag left over from an earlier one would hide this account's recovery password for good.
+    if (hidden)
+        _set("_seed_hidden", int64_t{1});
+    else
+        _erase("_seed_hidden");
+    _cache_seed(seed);
 }
 
 // Generates the 16-byte/128-bit seed that Session accounts use: 16 random bytes followed by 16
@@ -210,21 +245,31 @@ static cleared_b32 generate_seed() {
     return seed;
 }
 
+void Globals::_generate_account() {
+    log::info(cat, "Generated new Session account seed");
+    // Never hidden: an account whose recovery password cannot be shown even once could never be
+    // backed up.
+    _store_seed(generate_seed(), false);
+    core.configs.initialise_new_account();
+
+    // A generated account owes a device group; a restored one does not, since it may already have
+    // one belonging to devices that are simply offline.  Recorded rather than acted on here because
+    // Devices initialises after this component and has no device id yet during init.
+    core.devices._mark_group_owed();
+}
+
 void Globals::init() {
     auto c = conn();
     auto tx = c.begin_immediate();
 
     cleared_b32 seed;
     if (_get_blob_to("_seed", seed)) {
-        _adopt_seed(seed, false);
+        _cache_seed(seed);
     } else if (_predefined_seed) {
-        _adopt_seed(*_predefined_seed, true);
+        _store_seed(_predefined_seed->bytes, _predefined_seed->hidden);
         _predefined_seed.reset();  // Clear now that it has been consumed
     } else if (!_defer_account) {
-        log::info(cat, "Generated new Session account seed");
-        _adopt_seed(generate_seed(), true);
-        core.configs.initialise_new_account();
-        _mark_new_account();
+        _generate_account();
     } else {
         // defer_account, and nothing stored: the application chooses an identity before this
         // account can do anything.  Nothing else in Core needs the seed at init time -- Devices
@@ -249,23 +294,13 @@ void Globals::_create_account() {
         throw std::logic_error{"This account already has an identity"};
     auto c = conn();
     auto tx = c.begin_immediate();
-    log::info(cat, "Generated new Session account seed");
-    _adopt_seed(generate_seed(), true);
-    core.configs.initialise_new_account();
-    _mark_new_account();
+    _generate_account();
     tx.commit();
 
     // After the commit, not inside it: establishing the group opens transactions of its own, and
     // this connection is thread-unique, so nesting would fail.  Safe to defer -- the flag written
     // above is what survives a crash here, and Devices::init() acts on it next time.
     core.devices.establish_group();
-}
-
-// A generated account owes a device group; a restored one does not, since it may already have one
-// belonging to devices that are simply offline.  Recorded rather than acted on here because Devices
-// initialises after this component and has no device id yet during init.
-void Globals::_mark_new_account() {
-    core.devices._mark_group_owed();
 }
 
 void Globals::restore_account(predefined_seed seed, result_function<> cb) {
@@ -282,20 +317,17 @@ void Globals::_restore_account(const predefined_seed& seed) {
         throw std::logic_error{"This account already has an identity"};
     auto c = conn();
     auto tx = c.begin_immediate();
-    _adopt_seed(seed.bytes, true);
+    _store_seed(seed.bytes, seed.hidden);
     tx.commit();
 }
 
-// Set, never cleared, by hide_seed().
-static constexpr auto seed_hidden_key = "_seed_hidden"sv;
-
 void Globals::hide_seed() {
     _require_account();
-    _set(seed_hidden_key, int64_t{1});
+    _set("_seed_hidden", int64_t{1});
 }
 
 bool Globals::seed_hidden() {
-    return _get_integer(seed_hidden_key).value_or(0) != 0;
+    return _get_integer("_seed_hidden").value_or(0) != 0;
 }
 
 mnemonics::secure_mnemonic Globals::seed_mnemonic(const mnemonics::Mnemonics& lang, bool force_24) {

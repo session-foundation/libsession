@@ -32,18 +32,18 @@ namespace session::config {
 template <typename T>
 static void base_into(const base_group_info& self, T& c) {
     c.priority = self.priority;
-    c.joined_at = to_epoch_seconds(self.joined_at);
+    c.joined_at = epoch_seconds(self.joined_at);
     c.notifications = static_cast<CONVO_NOTIFY_MODE>(self.notifications);
-    c.mute_until = to_epoch_seconds(self.mute_until);
+    c.mute_until = epoch_seconds(self.mute_until);
     c.invited = self.invited;
 }
 
 template <typename T>
 static void base_from(base_group_info& self, const T& c) {
     self.priority = c.priority;
-    self.joined_at = to_epoch_seconds(c.joined_at);
+    self.joined_at = to_sys_seconds(c.joined_at);
     self.notifications = static_cast<notify_mode>(c.notifications);
-    self.mute_until = to_epoch_seconds(c.mute_until);
+    self.mute_until = to_sys_seconds(c.mute_until);
     self.invited = c.invited;
 }
 
@@ -125,7 +125,7 @@ void legacy_group_info::into(ugroups_legacy_group_info& c) && {
 
 void base_group_info::load(const dict& info_dict) {
     priority = int_or_0(info_dict, "+");
-    joined_at = to_epoch_seconds(std::max<int64_t>(0, int_or_0(info_dict, "j")));
+    joined_at = ts_or_epoch(info_dict, "j");
 
     int notify = int_or_0(info_dict, "@");
     if (notify >= 0 && notify <= 3)
@@ -133,7 +133,7 @@ void base_group_info::load(const dict& info_dict) {
     else
         notifications = notify_mode::defaulted;
 
-    mute_until = to_epoch_seconds(int_or_0(info_dict, "!"));
+    mute_until = ts_or_epoch(info_dict, "!");
 
     invited = int_or_0(info_dict, "i");
 }
@@ -394,9 +394,9 @@ void UserGroups::set(const community_info& c) {
 
 void UserGroups::set_base(const base_group_info& bg, DictFieldProxy& info) const {
     set_nonzero_int(info["+"], bg.priority);
-    set_positive_int(info["j"], to_epoch_seconds(bg.joined_at));
+    set_ts(info["j"], bg.joined_at);
     set_positive_int(info["@"], static_cast<int>(bg.notifications));
-    set_positive_int(info["!"], to_epoch_seconds(bg.mute_until));
+    set_ts(info["!"], bg.mute_until);
     set_flag(info["i"], bg.invited);
     // We don't set n here because it's subtly different in the three group types
 }

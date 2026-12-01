@@ -217,31 +217,6 @@ struct network_already_attached : std::logic_error {
                     "supported"} {}
 };
 
-/// Wraps a predefined 32-byte account seed to pass to the Core constructor, overriding any seed
-/// already stored in the database.  Used when restoring an existing account from a seed.
-struct predefined_seed {
-    cleared_b32 bytes;
-    explicit predefined_seed(std::span<const std::byte, 32> s) {
-        std::ranges::copy(s, bytes.begin());
-    }
-    explicit predefined_seed(std::span<const unsigned char, 32> s) {
-        std::ranges::copy(std::as_bytes(s), bytes.begin());
-    }
-
-    /// Constructs a predefined_seed from a mnemonic word list.
-    ///
-    /// Accepts 12 or 13 words (128-bit seed; the upper 16 bytes are set to zero), or 24 or 25
-    /// words (256-bit seed).  13- and 25-word inputs include a checksum word which is validated.
-    ///
-    /// @throws std::invalid_argument if the word count is not 12, 13, 24, or 25.
-    /// @throws mnemonics::unknown_word_error if a word is not found in the language dictionary.
-    /// @throws mnemonics::checksum_error if the checksum word (if present) does not match.
-    explicit predefined_seed(
-            std::span<const std::string_view> words, const mnemonics::Mnemonics& lang);
-    explicit predefined_seed(
-            std::span<const std::string_view> words, std::string_view lang_name = "English");
-};
-
 /// Opens the account without inventing an identity for it.
 ///
 /// Ordinarily a Core with no stored seed and no predefined_seed generates one, which gives an
@@ -614,7 +589,8 @@ class Core {
   public:
     // Constructor taking a db path and any mix of Core and database options in any order.
     // - callbacks (optional, defaults to empty): event callbacks for the application
-    // - predefined_seed (optional): overrides any seed stored in the database
+    // - predefined_seed (optional): the account seed to adopt if the database holds none, stored
+    //   hidden on this device if its `hidden` is set (see predefined_seed)
     // - database options: see sqlite::DatabaseOption (encryption, behaviour flags, etc.)
     template <CoreOption... Opts>
     Core(std::filesystem::path db_path, Opts&&... opts) :
@@ -623,7 +599,7 @@ class Core {
             db{_make_db(std::move(db_path), std::forward<Opts>(opts)...)} {
         _schema_extensions = detail::all_instances<schema_extension>(std::forward<Opts>(opts)...);
         if (auto s = detail::maybe_instance<predefined_seed>(std::forward<Opts>(opts)...))
-            globals._predefined_seed = std::move(s->bytes);
+            globals._predefined_seed = std::move(*s);
         globals._defer_account =
                 detail::maybe_instance<defer_account>(std::forward<Opts>(opts)...).has_value();
         init();

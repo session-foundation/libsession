@@ -50,10 +50,10 @@ TEST_CASE("Client: re-deriving a contact changes nothing", "[client][configs]") 
         e.blocked = false;
         e.priority = 7;
         e.notifications = config::notify_mode::disabled;
-        e.mute_until = 1700000000;
+        e.mute_until = std::chrono::sys_seconds{1700000000s};
         e.exp_mode = config::expiration_mode::after_send;
         e.exp_timer = std::chrono::seconds{600};
-        e.created = 1690000000;
+        e.created = std::chrono::sys_seconds{1690000000s};
         e.profile_updated = std::chrono::sys_seconds{std::chrono::seconds{1695000000}};
     });
     merge_contacts(*c.client, pushed);

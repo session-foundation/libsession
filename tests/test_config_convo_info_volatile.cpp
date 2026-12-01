@@ -8,6 +8,8 @@
 #include <string_view>
 #include <variant>
 
+#include "../src/config/internal.hpp"
+#include "config_utils.hpp"
 #include "utils.hpp"
 
 TEST_CASE("Conversations", "[config][conversations]") {
@@ -44,15 +46,13 @@ TEST_CASE("Conversations", "[config][conversations]") {
     auto c = convos.get_or_construct_1to1(definitely_real_id);
 
     CHECK(c.session_id == definitely_real_id);
-    CHECK(c.last_read == 0);
+    CHECK(c.last_read == session::sys_ms{});
 
     CHECK_FALSE(convos.needs_push());
     CHECK_FALSE(convos.needs_dump());
     CHECK(std::get<seqno_t>(convos.push()) == 0);
 
-    auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::system_clock::now().time_since_epoch())
-                          .count();
+    const auto now_ms = session::clock_now_ms();
 
     c.last_read = now_ms;
 
@@ -84,7 +84,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
 
     auto g = convos.get_or_construct_group(benders_nightmare_group);
     CHECK(g.id == benders_nightmare_group);
-    CHECK(g.last_read == 0);
+    CHECK(g.last_read == session::sys_ms{});
     CHECK_FALSE(g.unread);
 
     g.last_read = now_ms;
@@ -96,7 +96,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
 
     auto lb = convos.get_or_construct_blinded_1to1(legacy_blinded_id);
     CHECK(lb.blinded_session_id == legacy_blinded_id);
-    CHECK(lb.last_read == 0);
+    CHECK(lb.last_read == session::sys_ms{});
     CHECK_FALSE(lb.unread);
 
     lb.last_read = now_ms;
@@ -105,7 +105,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
 
     auto b = convos.get_or_construct_blinded_1to1(blinded_id);
     CHECK(b.blinded_session_id == blinded_id);
-    CHECK(b.last_read == 0);
+    CHECK(b.last_read == session::sys_ms{});
     CHECK_FALSE(b.unread);
 
     b.last_read = now_ms;
@@ -170,7 +170,7 @@ TEST_CASE("Conversations", "[config][conversations]") {
 
     auto c3 = convos2.get_or_construct_legacy_group(
             "05cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc");
-    c3.last_read = now_ms - 50;
+    c3.last_read = now_ms - 50ms;
     convos2.set(c3);
 
     auto c4 = convos2.get_or_construct_blinded_1to1(
@@ -594,24 +594,18 @@ TEST_CASE("Conversation pruning", "[config][conversations][pruning]") {
         auto pk = some_pubkey(x);
         return "05" + oxenc::to_hex(pk.begin(), pk.end());
     };
-    const auto now = std::chrono::system_clock::now() - 1ms;
-    auto unix_timestamp = [&now](int days_ago) -> int64_t {
-        return std::chrono::duration_cast<std::chrono::milliseconds>(
-                       (now - days_ago * 24h).time_since_epoch())
-                .count();
-    };
+    const auto now = session::clock_now_ms() - 1ms;
+    auto days_ago = [&now](int days) { return now - days * 24h; };
 
     for (int i = 0; i <= 65; i++) {
         if (i % 3 == 0) {
             auto c = convos.get_or_construct_1to1(some_session_id(i));
-            c.last_read = unix_timestamp(i);
+            c.last_read = days_ago(i);
             if (i % 5 == 0)
                 c.unread = true;
 
             if (i % 7 == 0) {
-                c.pro_expiry_at =
-                        std::chrono::sys_seconds{std::chrono::duration_cast<std::chrono::seconds>(
-                                std::chrono::milliseconds{unix_timestamp(i)})};
+                c.pro_expiry_at = std::chrono::floor<std::chrono::seconds>(days_ago(i));
 
                 auto& hash = c.pro_revocation_tag.emplace();
                 std::fill(hash.begin(), hash.end(), static_cast<std::byte>(i % 256));
@@ -620,14 +614,14 @@ TEST_CASE("Conversation pruning", "[config][conversations][pruning]") {
             convos.set(c);
         } else if (i % 3 == 1) {
             auto c = convos.get_or_construct_legacy_group(some_session_id(i));
-            c.last_read = unix_timestamp(i);
+            c.last_read = days_ago(i);
             if (i % 5 == 0)
                 c.unread = true;
             convos.set(c);
         } else {
             auto c = convos.get_or_construct_community(
                     "https://example.org", "room{}"_format(i), some_pubkey(i));
-            c.last_read = unix_timestamp(i);
+            c.last_read = days_ago(i);
             if (i % 5 == 0)
                 c.unread = true;
             convos.set(c);
@@ -655,13 +649,13 @@ TEST_CASE("Conversation pruning", "[config][conversations][pruning]") {
     // internals like this!)
 
     // These ones wouldn't be stored by the normal `set()` interface, but won't get pruned either:
-    convos.data["1"][oxenc::from_hex(some_session_id(80))]["r"] = unix_timestamp(33);
-    convos.data["1"][oxenc::from_hex(some_session_id(81))]["r"] = unix_timestamp(40);
-    convos.data["1"][oxenc::from_hex(some_session_id(82))]["r"] = unix_timestamp(44);
+    convos.data["1"][oxenc::from_hex(some_session_id(80))]["r"] = epoch_ms(days_ago(33));
+    convos.data["1"][oxenc::from_hex(some_session_id(81))]["r"] = epoch_ms(days_ago(40));
+    convos.data["1"][oxenc::from_hex(some_session_id(82))]["r"] = epoch_ms(days_ago(44));
     // These ones should get pruned as soon as we push:
-    convos.data["1"][oxenc::from_hex(some_session_id(83))]["r"] = unix_timestamp(45);
-    convos.data["1"][oxenc::from_hex(some_session_id(84))]["r"] = unix_timestamp(46);
-    convos.data["1"][oxenc::from_hex(some_session_id(85))]["r"] = unix_timestamp(1000);
+    convos.data["1"][oxenc::from_hex(some_session_id(83))]["r"] = epoch_ms(days_ago(45));
+    convos.data["1"][oxenc::from_hex(some_session_id(84))]["r"] = epoch_ms(days_ago(46));
+    convos.data["1"][oxenc::from_hex(some_session_id(85))]["r"] = epoch_ms(days_ago(1000));
 
     // 6 additional 1-to-1s got added unconditionally
     CHECK(convos.size_1to1() == 21);
@@ -852,4 +846,82 @@ TEST_CASE("Conversation pro data", "[config][conversations][pro]") {
     CHECK(c.has_pro_revocation_tag);
     CHECK(c2.has_pro_revocation_tag);
     CHECK(oxenc::to_hex(c2.pro_revocation_tag.data) == oxenc::to_hex(c.pro_revocation_tag.data));
+}
+
+TEST_CASE("Conversation timestamps load as stored", "[config][conversations][timestamps]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    constexpr auto sid = "05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"sv;
+    const auto read = session::clock_now_ms() - 1h - 234ms;
+    const auto pro_expiry = std::chrono::floor<std::chrono::seconds>(read) + 7 * 24h;
+
+    session::config::ConvoInfoVolatile convos{seed, std::nullopt};
+    auto c = convos.get_or_construct_1to1(sid);
+    c.last_read = read;
+    c.pro_expiry_at = pro_expiry;
+    c.pro_revocation_tag.emplace().fill(std::byte{0x42});
+    convos.set(c);
+
+    // An old client's Pro expiry in µs, which has to load as the right time; last_read has always
+    // been milliseconds and must load as exactly what was stored.
+    convos.data["1"][oxenc::from_hex(sid)]["e"] = epoch_seconds(pro_expiry) * 1'000'000;
+
+    auto [seqno, to_push, obs] = convos.push();
+    convos.confirm_pushed(seqno, {"fakehash1"});
+    auto dump = convos.dump();
+
+    session::config::ConvoInfoVolatile loaded{seed, dump};
+    check_loaded_clean(loaded, dump);
+    auto l = loaded.get_1to1(sid);
+    REQUIRE(l);
+    CHECK(l->last_read == read);
+    CHECK(l->pro_expiry_at == pro_expiry);
+}
+
+TEST_CASE("Conversation pro expiry from the C API", "[config][conversations][pro][c]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
+
+    config_object* conf;
+    REQUIRE(0 == convo_info_volatile_init(&conf, to_unsigned(ed_sk.data()), nullptr, 0, nullptr));
+
+    const auto now_ms = session::clock_now_ms();
+    const auto expiry = std::chrono::floor<std::chrono::seconds>(now_ms) + 7 * 24h;
+
+    // The C API takes raw integers, so it has to work out their unit as it does for every other
+    // incoming timestamp.
+    constexpr auto sid = "05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    convo_info_volatile_1to1 c;
+    REQUIRE(convo_info_volatile_get_or_construct_1to1(conf, &c, sid));
+    c.last_read = epoch_ms(now_ms);
+    c.has_pro_revocation_tag = true;
+    std::fill(std::begin(c.pro_revocation_tag.data), std::end(c.pro_revocation_tag.data), 1);
+    c.pro_expiry_ts = epoch_seconds(expiry) * 1'000;
+    REQUIRE(convo_info_volatile_set_1to1(conf, &c));
+
+    constexpr auto bid = "25bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    convo_info_volatile_blinded_1to1 b;
+    REQUIRE(convo_info_volatile_get_or_construct_blinded_1to1(conf, &b, bid));
+    b.last_read = epoch_ms(now_ms);
+    b.has_pro_revocation_tag = true;
+    std::fill(std::begin(b.pro_revocation_tag.data), std::end(b.pro_revocation_tag.data), 2);
+    b.pro_expiry_ts = epoch_seconds(expiry) * 1'000'000;
+    REQUIRE(convo_info_volatile_set_blinded_1to1(conf, &b));
+
+    // What is stored is what has to be in seconds: reading back would hide a wrong unit, since
+    // loading a stored value makes the same guess.
+    auto& convos = *session::config::unbox<session::config::ConvoInfoVolatile>(conf);
+    CHECK(convos.data["1"][oxenc::from_hex(sid)]["e"].integer_or(0) == epoch_seconds(expiry));
+    CHECK(convos.data["b"][oxenc::from_hex(bid)]["e"].integer_or(0) == epoch_seconds(expiry));
+
+    convo_info_volatile_1to1 c2;
+    REQUIRE(convo_info_volatile_get_1to1(conf, &c2, sid));
+    CHECK(c2.has_pro_revocation_tag);
+    CHECK(c2.pro_expiry_ts == epoch_seconds(expiry));
+
+    convo_info_volatile_blinded_1to1 b2;
+    REQUIRE(convo_info_volatile_get_blinded_1to1(conf, &b2, bid));
+    CHECK(b2.has_pro_revocation_tag);
+    CHECK(b2.pro_expiry_ts == epoch_seconds(expiry));
+
+    config_free(conf);
 }
