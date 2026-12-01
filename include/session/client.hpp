@@ -120,7 +120,18 @@ class Client {
         _init();
     }
 
+    /// Destroying a Client drops whatever work is still queued: only the config dumps are written
+    /// on the way out.  See `work_pending()`.
     ~Client();
+
+    /// Whether this Client or its Core holds work that has not finished: a job queued or running on
+    /// either one's queue or on the disk queue, not counting timers and delayed calls.  Safe to
+    /// call from any thread.
+    ///
+    /// For an application about to be suspended, which wants what is already queued -- a message
+    /// being stored, a conversation being cleared -- to finish before it destroys this.  Work out
+    /// on the network is not counted until its answer comes back.
+    bool work_pending() const;
 
     // -- Conversations and messages ---------------------------------------------------------------
     //
@@ -1100,7 +1111,7 @@ class Client {
     // to go before its loop does.  Emplaced in _init, since `core` does not exist yet when the
     // members declared before it are built.
     std::shared_ptr<oxen::quic::Loop> _disk_loop;
-    std::optional<oxen::quic::JobQueue> _disk_jq;
+    std::optional<CountedJobQueue> _disk_jq;
 
     // Posts onto `_disk_jq`, or drops the job once it has stopped: a Client going away wants none
     // of what is left.
@@ -1755,7 +1766,7 @@ class Client {
     //
     // Declared after `core` -- the one thing that belongs below it -- because a JobQueue needs its
     // loop alive in order to stop, so it has to be destroyed while Core still exists.
-    oxen::quic::JobQueue _jq{core.loop()};
+    CountedJobQueue _jq{core.loop()};
 };
 
 }  // namespace session::client

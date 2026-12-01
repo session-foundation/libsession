@@ -734,9 +734,19 @@ void Client::set_cache_dir(std::filesystem::path dir) {
     _sweep_cache();
 }
 
+bool Client::work_pending() const {
+    return core.work_pending() || _jq.pending() > 0 || (_disk_jq && _disk_jq->pending() > 0);
+}
+
 Client::~Client() {
-    // First, while everything a disk job reaches is still here.  On the disk loop, so that a job
-    // already running there finishes before the queue stops rather than alongside it.
+    // Nothing queued here or on the disk queue that has not started runs from now on: dropped at
+    // once, rather than at a stop that has to wait its turn on the loop (see CountedJobQueue).
+    // Core does the same with its own when it is destroyed below.
+    _jq.drop();
+    _disk_jq->drop();
+
+    // While everything a disk job reaches is still here.  On the disk loop, so that a job already
+    // running there finishes before the queue stops rather than alongside it.
     _disk_loop->call_get([this] { _disk_jq->stop(); });
 }
 
