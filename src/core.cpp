@@ -1439,6 +1439,9 @@ void Core::_handle_pfs_response(std::span<const std::byte, 33> sid, std::string 
                     cat,
                     "prefetch_pfs_keys: response missing or invalid "
                     "'messages' array");
+            // A body that is not a retrieve, including a node status, must still release the
+            // send that is waiting on this fetch. Leaving it queued never stores the message.
+            _pfs_fetch_done(sid, PfsKeyFetch::failed);
             return;
         }
 
@@ -1500,6 +1503,9 @@ void Core::_handle_pfs_response(std::span<const std::byte, 33> sid, std::string 
         _pfs_fetch_done(sid, changed ? PfsKeyFetch::new_key : PfsKeyFetch::unchanged);
     } catch (const std::exception& e) {
         log::warning(cat, "Failed to process PFS key fetch response: {}", e.what());
+        // The queued send is released on every other outcome. A parse error has to do the same,
+        // or the first message to a new conversation stays pending and is never stored.
+        _pfs_fetch_done(sid, PfsKeyFetch::failed);
     }
 }
 
