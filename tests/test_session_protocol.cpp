@@ -1,5 +1,4 @@
 #include <oxenc/hex.h>
-#include <session/blinding.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -18,7 +17,6 @@ struct SerialisedProtobufContentWithProForTesting {
     ProProof proof;
     std::string plaintext;
     b64 sig_over_plaintext_with_user_pro_key;
-    cbytes64 sig_over_plaintext_with_user_pro_key_c;
 };
 
 static SerialisedProtobufContentWithProForTesting build_protobuf_content_with_session_pro(
@@ -76,65 +74,53 @@ static SerialisedProtobufContentWithProForTesting build_protobuf_content_with_se
     // Sign the plaintext with the user's pro key
     result.sig_over_plaintext_with_user_pro_key =
             ed25519::sign(user_rotating_privkey, to_span(result.plaintext));
-
-    // Setup the C versions for convenience
-    std::memcpy(
-            result.sig_over_plaintext_with_user_pro_key_c.data,
-            result.sig_over_plaintext_with_user_pro_key.data(),
-            sizeof(result.sig_over_plaintext_with_user_pro_key_c.data));
     return result;
 }
 
-TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
+// Parses `content` as a protobuf `Content` and returns its data message body.
+static std::string content_body(std::span<const std::byte> content) {
+    SessionProtos::Content decoded = {};
+    REQUIRE(decoded.ParseFromArray(content.data(), content.size()));
+    REQUIRE(decoded.has_datamessage());
+    return decoded.datamessage().body();
+}
+
+TEST_CASE("Session protocol helpers", "[session-protocol][helpers]") {
 
     // Do tests that require no setup
     SECTION("Ensure get pro features detects large message") {
         // Below the size threshold
-        {
-            session_protocol_pro_features_for_msg pro_msg =
-                    session_protocol_pro_features_for_message(
-                            SESSION_PROTOCOL_STANDARD_CHARACTER_LIMIT);
-            REQUIRE(pro_msg.status == SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_SUCCESS);
-            REQUIRE(pro_msg.bitset == 0);
-        }
+        auto pro_msg = pro_features_for_message(STANDARD_CHARACTER_LIMIT);
+        CHECK(pro_msg.status == ProFeaturesForMsgStatus::Success);
+        CHECK(pro_msg.flags == ProMessageFlags::None);
 
         // Exceeding the standard size threshold
-        {
-            session_protocol_pro_features_for_msg pro_msg =
-                    session_protocol_pro_features_for_message(
-                            SESSION_PROTOCOL_STANDARD_CHARACTER_LIMIT + 1);
-            REQUIRE(pro_msg.status == SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_SUCCESS);
-            REQUIRE((pro_msg.bitset & SESSION_PROTOCOL_PRO_MESSAGE_FEATURE_10K_CHARACTER_LIMIT));
-        }
+        pro_msg = pro_features_for_message(STANDARD_CHARACTER_LIMIT + 1);
+        CHECK(pro_msg.status == ProFeaturesForMsgStatus::Success);
+        CHECK(contains(pro_msg.flags, ProMessageFlags::CharLimit10k));
 
         // At the max size threshold
-        {
-            session_protocol_pro_features_for_msg pro_msg =
-                    session_protocol_pro_features_for_message(
-                            SESSION_PROTOCOL_PRO_HIGHER_CHARACTER_LIMIT);
-            REQUIRE(pro_msg.status == SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_SUCCESS);
-            REQUIRE((pro_msg.bitset & SESSION_PROTOCOL_PRO_MESSAGE_FEATURE_10K_CHARACTER_LIMIT));
-        }
+        pro_msg = pro_features_for_message(PRO_HIGHER_CHARACTER_LIMIT);
+        CHECK(pro_msg.status == ProFeaturesForMsgStatus::Success);
+        CHECK(contains(pro_msg.flags, ProMessageFlags::CharLimit10k));
 
         // Over the max size threshold
-        {
-            session_protocol_pro_features_for_msg pro_msg =
-                    session_protocol_pro_features_for_message(
-                            SESSION_PROTOCOL_PRO_HIGHER_CHARACTER_LIMIT + 1);
-            REQUIRE(pro_msg.status ==
-                    SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_EXCEEDS_CHARACTER_LIMIT);
-            REQUIRE(pro_msg.bitset == 0);
-        }
+        pro_msg = pro_features_for_message(PRO_HIGHER_CHARACTER_LIMIT + 1);
+        CHECK(pro_msg.status == ProFeaturesForMsgStatus::ExceedsCharacterLimit);
+        CHECK(pro_msg.flags == ProMessageFlags::None);
+        CHECK_FALSE(pro_msg.error.empty());
     }
 
     // Tests that require some setup code
-    using namespace session;
     TestKeys keys = get_deterministic_test_keys();
+    const auto recipient_pubkey = std::as_bytes(std::span{keys.session_pk1});
+    // We reuse test key 1 as the "Session Pro" backend key that signs the proofs as it doesn't
+    // matter what key really, just that we have one available for signing.
+    const auto pro_backend_pubkey = std::as_bytes(std::span{keys.ed_pk1});
 
     // Tuesday, 12 August 2025 03:58:21 UTC
-    const std::chrono::sys_seconds timestamp_s =
-            std::chrono::sys_seconds(std::chrono::seconds(1754971101));
-    const std::chrono::sys_time<std::chrono::milliseconds> timestamp_ms = timestamp_s;
+    const std::chrono::sys_seconds timestamp_s{1754971101s};
+    const sys_ms timestamp_ms = timestamp_s;
     const std::string_view data_body = "hello";
 
     // Generate the user's Session Pro rotating key for testing encrypted payloads with Session
@@ -146,126 +132,29 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
     SECTION("Encrypt with and w/o pro sig produce same payload size") {
         // Same payload size because the encrypt function should put in a dummy signature if one
         // wasn't specific to make pro and non-pro envelopes indistinguishable.
-        cbytes33 recipient_pubkey = {};
-        std::memcpy(recipient_pubkey.data, keys.session_pk1.data(), sizeof(recipient_pubkey.data));
-
-        // Written only on failure, but printed by INFO after successful calls too.
-        char error[256] = {};
-
-        // Withhold the pro signature
-        session_protocol_encoded_for_destination encrypt_without_pro_sig =
-                session_protocol_encode_dm_v1(
-                        data_body.data(),
-                        data_body.size(),
-                        keys.ed_sk0.data(),
-                        keys.ed_sk0.size(),
-                        timestamp_ms.time_since_epoch().count(),
-                        &recipient_pubkey,
-                        nullptr,
-                        0,
-                        error,
-                        sizeof(error));
-        INFO(error);
-        REQUIRE(encrypt_without_pro_sig.error_len_incl_null_terminator == 0);
-
-        // Set the pro signature
-        session_protocol_encoded_for_destination encrypt_with_pro_sig =
-                session_protocol_encode_dm_v1(
-                        data_body.data(),
-                        data_body.size(),
-                        keys.ed_sk0.data(),
-                        keys.ed_sk0.size(),
-                        timestamp_ms.time_since_epoch().count(),
-                        &recipient_pubkey,
-                        keys.ed_sk0.data(),  // Use random key, doesn't matter, we're checking size
-                        keys.ed_sk0.size(),
-                        error,
-                        sizeof(error));
-        REQUIRE(encrypt_with_pro_sig.error_len_incl_null_terminator == 0);
-
-        // Should have the same payload size
-        REQUIRE(encrypt_without_pro_sig.ciphertext.size == encrypt_with_pro_sig.ciphertext.size);
-        session_protocol_encode_for_destination_free(&encrypt_without_pro_sig);
-        session_protocol_encode_for_destination_free(&encrypt_with_pro_sig);
+        auto without_pro_sig = encode_dm_v1(
+                to_span(data_body), keys.ed_sk0, timestamp_ms, recipient_pubkey, std::nullopt);
+        // Use random key, doesn't matter, we're checking size
+        auto with_pro_sig = encode_dm_v1(
+                to_span(data_body), keys.ed_sk0, timestamp_ms, recipient_pubkey, keys.ed_sk0);
+        CHECK(without_pro_sig.size() == with_pro_sig.size());
     }
-
-    // Setup a dummy "Session Pro Backend" key
-    // We reuse test key 1 as the "Session Pro" backend key that signs the proofs as it
-    // doesn't matter what key really, just that we have one available for signing.
-
-    // Written only on failure, but printed by INFO after successful calls too.
-    char error[256] = {};
 
     SECTION("Encrypt/decrypt for contact in default namespace w/o pro attached") {
         // Build content without pro attached
-        std::string plaintext;
-        {
-            SessionProtos::Content content = {};
-            content.set_sigtimestamp(timestamp_ms.time_since_epoch().count());
+        SessionProtos::Content content = {};
+        content.set_sigtimestamp(epoch_ms(timestamp_ms));
+        content.mutable_datamessage()->set_body(std::string(data_body));
+        std::string plaintext = content.SerializeAsString();
+        REQUIRE(plaintext.size() > data_body.size());
 
-            SessionProtos::DataMessage* data = content.mutable_datamessage();
-            data->set_body(std::string(data_body));
-            plaintext = content.SerializeAsString();
-            REQUIRE(plaintext.size() > data_body.size());
-        }
+        auto encoded = encode_dm_v1(
+                to_span(plaintext), keys.ed_sk0, timestamp_ms, recipient_pubkey, std::nullopt);
+        auto decoded = decode_dm_v1(keys.ed_sk1, encoded, pro_backend_pubkey);
 
-        // Encrypt
-        session_protocol_encoded_for_destination encrypt_result = {};
-        {
-            cbytes33 recipient_pubkey = {};
-            std::memcpy(recipient_pubkey.data, keys.session_pk1.data(), keys.session_pk1.size());
-            encrypt_result = session_protocol_encode_dm_v1(
-                    plaintext.data(),
-                    plaintext.size(),
-                    keys.ed_sk0.data(),
-                    keys.ed_sk0.size(),
-                    timestamp_ms.time_since_epoch().count(),
-                    &recipient_pubkey,
-                    nullptr,
-                    0,
-                    error,
-                    sizeof(error));
-            REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
-        }
-
-        // Decrypt envelope
-        span_u8 key = {keys.ed_sk1.data(), keys.ed_sk1.size()};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
-        session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                &decrypt_keys,
-                encrypt_result.ciphertext.data,
-                encrypt_result.ciphertext.size,
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        INFO("ERROR: " << error);
-        REQUIRE(decrypt_result.success);
-        REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-        session_protocol_encode_for_destination_free(&encrypt_result);
-
-        // Verify pro
-        ProProof nil_proof = {};
-        REQUIRE(decrypt_result.pro.status ==
-                SESSION_PROTOCOL_PRO_STATUS_NIL);  // Pro was not attached
-        REQUIRE(decrypt_result.pro.msg_bitset == 0);
-        REQUIRE(decrypt_result.pro.profile_bitset == 0);
-        // No proof was attached, so the decoded proof is empty (matches a default-constructed one).
-        REQUIRE(std::memcmp(
-                        decrypt_result.pro.proof.sig.data,
-                        nil_proof.sig.data(),
-                        sizeof(decrypt_result.pro.proof.sig.data)) == 0);
-
-        // Verify it is decryptable
-        SessionProtos::Content decrypt_content = {};
-        REQUIRE(decrypt_content.ParseFromArray(
-                decrypt_result.content_plaintext.data, decrypt_result.content_plaintext.size));
-        REQUIRE(decrypt_content.has_datamessage());
-        const SessionProtos::DataMessage& data = decrypt_content.datamessage();
-        REQUIRE(data.body() == data_body);
-        session_protocol_decode_envelope_free(&decrypt_result);
+        CHECK_FALSE(decoded.pro);
+        CHECK_FALSE(decoded.pro_sig);
+        CHECK(content_body(decoded.content) == data_body);
     }
 
     // Build protobuf `Content` message, serialise to `plaintext` and get it signed by the user's
@@ -279,117 +168,42 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                     /*pro_expiry_at*/ timestamp_s,
                     /*msg_bitset*/ {},
                     /*profile_bitset*/ {});
+    const auto plaintext = to_span(protobuf_content.plaintext);
 
-    // Setup base destination object with the pro signature w/ Session pubkey 1 as the recipient
-    cbytes64 base_pro_sig = {};
-    std::memcpy(
-            base_pro_sig.data,
-            protobuf_content.sig_over_plaintext_with_user_pro_key.data(),
-            sizeof(base_pro_sig.data));
+    SECTION("Encoding to a community inbox with a Pro key") {
+        auto [blind15_pk, blind15_sk] = session::blind15_key_pair(
+                keys.ed_sk1, to_byte_span<32>(keys.ed_pk1.data()), /*blind factor*/ nullptr);
+        b33 blind15_recipient;
+        blind15_recipient[0] = std::byte{0x15};
+        std::ranges::copy(blind15_pk, blind15_recipient.begin() + 1);
+        b32 community_pubkey{};
 
-    uint64_t base_sent_timestamp_ms = timestamp_ms.time_since_epoch().count();
-    cbytes33 base_recipient_pubkey = {};
-    REQUIRE(sizeof(base_recipient_pubkey.data) == keys.session_pk1.size());
-    std::memcpy(base_recipient_pubkey.data, keys.session_pk1.data(), keys.session_pk1.size());
-
-    SECTION("Check non-encryptable messages produce only plaintext") {
-        SECTION("Community inbox") {
-            auto [blind15_pk, blind15_sk] = session::blind15_key_pair(
-                    keys.ed_sk1, to_byte_span<32>(keys.ed_pk1.data()), /*blind factor*/ nullptr);
-            cbytes33 blind15_recipient = {};
-            blind15_recipient.data[0] = 0x15;
-            std::memcpy(blind15_recipient.data + 1, blind15_pk.data(), blind15_pk.size());
-            cbytes32 community_pubkey = {};
-
-            session_protocol_encoded_for_destination encrypt_result =
-                    session_protocol_encode_for_community_inbox(
-                            protobuf_content.plaintext.data(),
-                            protobuf_content.plaintext.size(),
-                            keys.ed_sk0.data(),
-                            keys.ed_sk0.size(),
-                            &blind15_recipient,
-                            &community_pubkey,
-                            user_pro_ed_sk.data(),
-                            user_pro_ed_sk.size(),
-                            error,
-                            sizeof(error));
-            INFO("ERROR: " << error);
-            REQUIRE(encrypt_result.ciphertext.size > 0);
-            REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
-            session_protocol_encode_for_destination_free(&encrypt_result);
-        }
-
-        SECTION("Contact in non-default namespace") {
-            session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_dm_v1(
-                    protobuf_content.plaintext.data(),
-                    protobuf_content.plaintext.size(),
-                    keys.ed_sk0.data(),
-                    keys.ed_sk0.size(),
-                    base_sent_timestamp_ms,
-                    &base_recipient_pubkey,
-                    user_pro_ed_sk.data(),
-                    user_pro_ed_sk.size(),
-                    error,
-                    sizeof(error));
-            INFO("ERROR: " << error);
-            REQUIRE(encrypt_result.ciphertext.size > 0);
-            REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
-            session_protocol_encode_for_destination_free(&encrypt_result);
-        }
+        std::vector<std::byte> encoded;
+        REQUIRE_NOTHROW(
+                encoded = encode_for_community_inbox(
+                        plaintext,
+                        keys.ed_sk0,
+                        blind15_recipient,
+                        community_pubkey,
+                        user_pro_ed_sk));
+        CHECK_FALSE(encoded.empty());
     }
 
     SECTION("Encrypt/decrypt for contact in default namespace with Pro") {
-        // Encrypt content
-        session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_dm_v1(
-                protobuf_content.plaintext.data(),
-                protobuf_content.plaintext.size(),
-                keys.ed_sk0.data(),
-                keys.ed_sk0.size(),
-                base_sent_timestamp_ms,
-                &base_recipient_pubkey,
-                user_pro_ed_sk.data(),
-                user_pro_ed_sk.size(),
-                error,
-                sizeof(error));
-        REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
+        auto encoded = encode_dm_v1(
+                plaintext, keys.ed_sk0, timestamp_ms, recipient_pubkey, user_pro_ed_sk);
+        auto decoded = decode_dm_v1(keys.ed_sk1, encoded, pro_backend_pubkey);
 
-        // Decrypt envelope
-        span_u8 key = {keys.ed_sk1.data(), keys.ed_sk1.size()};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
-        session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                &decrypt_keys,
-                encrypt_result.ciphertext.data,
-                encrypt_result.ciphertext.size,
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        REQUIRE(decrypt_result.success);
-        REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-        session_protocol_encode_for_destination_free(&encrypt_result);
-
-        // Verify pro
-        REQUIRE(decrypt_result.pro.status ==
-                SESSION_PROTOCOL_PRO_STATUS_VALID);  // Pro was attached
+        // The proof's expiry is the content's signing time, which still counts as active.
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
+        CHECK(decoded.pro_sig);
         // The proof survived the encode/decode round-trip: its authenticating signature is
         // unchanged (Ed25519 is deterministic over the canonical message).
-        REQUIRE(std::memcmp(
-                        decrypt_result.pro.proof.sig.data,
-                        protobuf_content.proof.sig.data(),
-                        sizeof(decrypt_result.pro.proof.sig.data)) == 0);
-        REQUIRE(decrypt_result.pro.msg_bitset == 0);      // No features requested
-        REQUIRE(decrypt_result.pro.profile_bitset == 0);  // No features requested
-
-        // Verify the content can be parsed w/ protobufs
-        SessionProtos::Content decrypt_content = {};
-        REQUIRE(decrypt_content.ParseFromArray(
-                decrypt_result.content_plaintext.data, decrypt_result.content_plaintext.size));
-        REQUIRE(decrypt_content.has_datamessage());
-        const SessionProtos::DataMessage& data = decrypt_content.datamessage();
-        REQUIRE(data.body() == data_body);
-        session_protocol_decode_envelope_free(&decrypt_result);
+        CHECK(decoded.pro->proof.sig == protobuf_content.proof.sig);
+        CHECK(decoded.pro->msg_flags == ProMessageFlags::None);      // No features requested
+        CHECK(decoded.pro->profile_flags == ProProfileFlags::None);  // No features requested
+        CHECK(content_body(decoded.content) == data_body);
     }
 
     SECTION("A proof we cannot read degrades to non-pro, not a dropped message") {
@@ -406,58 +220,30 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                         /*profile_bitset*/ {},
                         /*omit_proof*/ true);
 
-        session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_dm_v1(
-                future_content.plaintext.data(),
-                future_content.plaintext.size(),
-                keys.ed_sk0.data(),
-                keys.ed_sk0.size(),
-                base_sent_timestamp_ms,
-                &base_recipient_pubkey,
-                user_pro_ed_sk.data(),
-                user_pro_ed_sk.size(),
-                error,
-                sizeof(error));
-        REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
+        auto encoded = encode_dm_v1(
+                to_span(future_content.plaintext),
+                keys.ed_sk0,
+                timestamp_ms,
+                recipient_pubkey,
+                user_pro_ed_sk);
 
-        span_u8 key = {keys.ed_sk1.data(), keys.ed_sk1.size()};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
-        session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                &decrypt_keys,
-                encrypt_result.ciphertext.data,
-                encrypt_result.ciphertext.size,
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
         // The message is delivered rather than silently swallowed by the unreadable proof...
-        REQUIRE(decrypt_result.success);
-        REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-        session_protocol_encode_for_destination_free(&encrypt_result);
+        auto decoded = decode_dm_v1(keys.ed_sk1, encoded, pro_backend_pubkey);
 
         // ...but with nothing to evaluate the proof is flagged invalid, i.e. non-pro.
-        REQUIRE(decrypt_result.pro.status == SESSION_PROTOCOL_PRO_STATUS_INVALID);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Invalid);
 
         // The underlying message content survives intact.
-        SessionProtos::Content decrypt_content = {};
-        REQUIRE(decrypt_content.ParseFromArray(
-                decrypt_result.content_plaintext.data, decrypt_result.content_plaintext.size));
-        REQUIRE(decrypt_content.has_datamessage());
-        REQUIRE(decrypt_content.datamessage().body() == data_body);
-        session_protocol_decode_envelope_free(&decrypt_result);
+        CHECK(content_body(decoded.content) == data_body);
     }
 
     SECTION("Encrypt/decrypt for contact in default namespace with Pro + features") {
         std::string large_message;
-        large_message.resize(SESSION_PROTOCOL_STANDARD_CHARACTER_LIMIT + 1);
+        large_message.resize(STANDARD_CHARACTER_LIMIT + 1);
 
-        session_protocol_pro_features_for_msg pro_msg =
-                session_protocol_pro_features_for_message(large_message.size());
-        REQUIRE((pro_msg.bitset & SESSION_PROTOCOL_PRO_MESSAGE_FEATURE_10K_CHARACTER_LIMIT));
-
-        uint64_t profile_bitset = 0;
-        profile_bitset |= SESSION_PROTOCOL_PRO_PROFILE_FEATURE_PRO_BADGE;
+        auto pro_msg = pro_features_for_message(large_message.size());
+        REQUIRE(contains(pro_msg.flags, ProMessageFlags::CharLimit10k));
 
         SerialisedProtobufContentWithProForTesting protobuf_content_with_pro_and_features =
                 build_protobuf_content_with_session_pro(
@@ -466,381 +252,126 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                         /*pro_backend_privkey*/ keys.ed_sk1,
                         /*content_at*/ timestamp_s,
                         /*pro_expiry_at*/ timestamp_s,
-                        /*msg_bitset*/ pro_msg.bitset,
-                        /*proilfe_bitset*/ profile_bitset);
+                        /*msg_bitset*/ static_cast<uint64_t>(pro_msg.flags),
+                        /*profile_bitset*/ static_cast<uint64_t>(ProProfileFlags::ProBadge));
 
-        // Encrypt content
-        session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_dm_v1(
-                protobuf_content_with_pro_and_features.plaintext.data(),
-                protobuf_content_with_pro_and_features.plaintext.size(),
-                keys.ed_sk0.data(),
-                keys.ed_sk0.size(),
-                base_sent_timestamp_ms,
-                &base_recipient_pubkey,
-                user_pro_ed_sk.data(),
-                user_pro_ed_sk.size(),
-                error,
-                sizeof(error));
-        INFO("ERROR: " << error);
-        REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
+        auto encoded = encode_dm_v1(
+                to_span(protobuf_content_with_pro_and_features.plaintext),
+                keys.ed_sk0,
+                timestamp_ms,
+                recipient_pubkey,
+                user_pro_ed_sk);
+        auto decoded = decode_dm_v1(keys.ed_sk1, encoded, pro_backend_pubkey);
+        CHECK(decoded.sent_timestamp == timestamp_ms);
 
-        // Decrypt envelope
-        span_u8 key = {keys.ed_sk1.data(), keys.ed_sk1.size()};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
-        session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                &decrypt_keys,
-                encrypt_result.ciphertext.data,
-                encrypt_result.ciphertext.size,
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        INFO("ERROR: " << error);
-        REQUIRE(decrypt_result.success);
-        REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-        REQUIRE(decrypt_result.envelope.timestamp_ms == base_sent_timestamp_ms);
-        session_protocol_encode_for_destination_free(&encrypt_result);
-
-        // Verify pro
-        REQUIRE(decrypt_result.pro.status ==
-                SESSION_PROTOCOL_PRO_STATUS_VALID);  // Pro was attached
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
         // The proof survived the encode/decode round-trip: its authenticating signature is
         // unchanged (Ed25519 is deterministic over the canonical message).
-        REQUIRE(std::memcmp(
-                        decrypt_result.pro.proof.sig.data,
-                        protobuf_content.proof.sig.data(),
-                        sizeof(decrypt_result.pro.proof.sig.data)) == 0);
-        REQUIRE(
-                (decrypt_result.pro.profile_bitset &
-                 SESSION_PROTOCOL_PRO_PROFILE_FEATURE_PRO_BADGE));
-        REQUIRE(
-                (decrypt_result.pro.msg_bitset &
-                 SESSION_PROTOCOL_PRO_MESSAGE_FEATURE_10K_CHARACTER_LIMIT));
-
-        // Verify the content can be parsed w/ protobufs
-        SessionProtos::Content decrypt_content = {};
-        REQUIRE(decrypt_content.ParseFromArray(
-                decrypt_result.content_plaintext.data, decrypt_result.content_plaintext.size));
-        REQUIRE(decrypt_content.has_datamessage());
-        const SessionProtos::DataMessage& data = decrypt_content.datamessage();
-        REQUIRE(data.body() == large_message);
-        session_protocol_decode_envelope_free(&decrypt_result);
+        CHECK(decoded.pro->proof.sig == protobuf_content.proof.sig);
+        CHECK(contains(decoded.pro->profile_flags, ProProfileFlags::ProBadge));
+        CHECK(contains(decoded.pro->msg_flags, ProMessageFlags::CharLimit10k));
+        CHECK(content_body(decoded.content) == large_message);
     }
 
     SECTION("Encrypt/decrypt for legacy groups is rejected") {
-        CHECK(base_recipient_pubkey.data[0] == 0x05);
-        cbytes32 group_enc_key = {};
-
-        session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_for_group(
-                protobuf_content.plaintext.data(),
-                protobuf_content.plaintext.size(),
-                keys.ed_sk0.data(),
-                keys.ed_sk0.size(),
-                base_sent_timestamp_ms,
-                &base_recipient_pubkey,
-                &group_enc_key,
-                nullptr,
-                0,
-                error,
-                sizeof(error));
-        REQUIRE(encrypt_result.error_len_incl_null_terminator > 0);
-        REQUIRE(encrypt_result.error_len_incl_null_terminator <= sizeof(error));
-        REQUIRE(!encrypt_result.success);
-        session_protocol_encode_for_destination_free(&encrypt_result);
+        REQUIRE(recipient_pubkey[0] == std::byte{0x05});
+        b32 group_enc_key{};
+        CHECK_THROWS_AS(
+                encode_for_group(
+                        plaintext,
+                        keys.ed_sk0,
+                        timestamp_ms,
+                        recipient_pubkey,
+                        group_enc_key,
+                        std::nullopt),
+                std::runtime_error);
     }
 
     SECTION("Encrypt/decrypt for groups v2 (w/ encrypted envelope, plaintext content) with Pro") {
-        // TODO: Finish setting up a fake group
         const auto group_v2_seed =
                 "0123456789abcdef0123456789abcdeff00baadeadb33f000000000000000000"_hex_b;
         auto [group_v2_pk, group_v2_sk] = ed25519::keypair(group_v2_seed);
 
-        // Encrypt
-        session_protocol_encoded_for_destination encrypt_result = {};
-        {
-            cbytes33 group_v2_session_pk = {};
-            cbytes32 group_v2_session_sk = {};
-            group_v2_session_pk.data[0] = 0x03;
-            std::memcpy(
-                    group_v2_session_pk.data + 1,
-                    to_unsigned(group_v2_pk.data()),
-                    group_v2_pk.size());
-            std::memcpy(
-                    group_v2_session_sk.data,
-                    to_unsigned(group_v2_sk.data()),
-                    sizeof(group_v2_session_sk.data));
+        b33 group_v2_session_pk;
+        group_v2_session_pk[0] = std::byte{0x03};
+        std::ranges::copy(group_v2_pk, group_v2_session_pk.begin() + 1);
+        std::span<const std::byte, 32> group_enc_key{group_v2_sk.data(), 32};
 
-            encrypt_result = session_protocol_encode_for_group(
-                    protobuf_content.plaintext.data(),
-                    protobuf_content.plaintext.size(),
-                    keys.ed_sk0.data(),
-                    keys.ed_sk0.size(),
-                    base_sent_timestamp_ms,
-                    &group_v2_session_pk,
-                    &group_v2_session_sk,
-                    user_pro_ed_sk.data(),
-                    user_pro_ed_sk.size(),
-                    error,
-                    sizeof(error));
-            INFO("Encrypt for group error: " << error);
-            REQUIRE(encrypt_result.success);
-            REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
-        }
+        auto encoded = encode_for_group(
+                plaintext,
+                keys.ed_sk0,
+                timestamp_ms,
+                group_v2_session_pk,
+                group_enc_key,
+                user_pro_ed_sk);
 
-        // Decrypt envelope
-        span_u8 key = {to_unsigned(group_v2_sk.data()), 32};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.group_ed25519_pubkey = {to_unsigned(group_v2_pk.data()), group_v2_pk.size()};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
-
-        // TODO: Finish setting up a group so we can check the decrypted result for now this will
-        // throw because the keys aren't setup correctly.
-        session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                &decrypt_keys,
-                encrypt_result.ciphertext.data,
-                encrypt_result.ciphertext.size,
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        INFO("Decrypt for group error: " << error);
-        REQUIRE(decrypt_result.success);
-        REQUIRE(decrypt_result.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
-        REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-        static_assert(
-                sizeof(decrypt_result.sender_x25519_pubkey.data) == keys.curve_pk0.max_size());
-        REQUIRE(memcmp(decrypt_result.sender_x25519_pubkey.data,
-                       keys.curve_pk0.data(),
-                       keys.curve_pk0.size()) == 0);
-
-        session_protocol_encode_for_destination_free(&encrypt_result);
-        session_protocol_decode_envelope_free(&decrypt_result);
+        std::array<std::span<const std::byte, 32>, 1> group_keys{group_enc_key};
+        auto decoded = decode_for_group(group_keys, group_v2_pk, encoded, pro_backend_pubkey);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
+        CHECK(std::ranges::equal(
+                decoded.sender_x25519_pubkey, std::as_bytes(std::span{keys.curve_pk0})));
     }
 
-    SECTION("Encrypt/decrypt for sync messages with Pro") {
-        // Encrypt
-        session_protocol_encoded_for_destination encrypt_result = session_protocol_encode_dm_v1(
-                protobuf_content.plaintext.data(),
-                protobuf_content.plaintext.size(),
-                keys.ed_sk0.data(),
-                keys.ed_sk0.size(),
-                base_sent_timestamp_ms,
-                &base_recipient_pubkey,
-                user_pro_ed_sk.data(),
-                user_pro_ed_sk.size(),
-                error,
-                sizeof(error));
-        REQUIRE(encrypt_result.error_len_incl_null_terminator == 0);
+    SECTION("Decrypt for sync messages with Pro") {
+        auto encoded = encode_dm_v1(
+                plaintext, keys.ed_sk0, timestamp_ms, recipient_pubkey, user_pro_ed_sk);
 
-        // Decrypt
-        span_u8 key = {keys.ed_sk1.data(), keys.ed_sk1.size()};
-        session_protocol_decode_envelope_keys decrypt_keys = {};
-        decrypt_keys.decrypt_keys = &key;
-        decrypt_keys.decrypt_keys_len = 1;
+        // Try decrypt with a timestamp past the pro proof expiry date: expiry is judged against
+        // the time the content was signed.
         {
-            session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                    &decrypt_keys,
-                    encrypt_result.ciphertext.data,
-                    encrypt_result.ciphertext.size,
-                    keys.ed_pk1.data(),
-                    keys.ed_pk1.size(),
-                    error,
-                    sizeof(error));
-            REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-            REQUIRE(decrypt_result.success);
-
-            // Verify pro
-            REQUIRE(decrypt_result.pro.status ==
-                    SESSION_PROTOCOL_PRO_STATUS_VALID);  // Pro was attached
-            // The proof survived the encode/decode round-trip: its authenticating signature is
-            // unchanged (Ed25519 is deterministic over the canonical message).
-            REQUIRE(std::memcmp(
-                            decrypt_result.pro.proof.sig.data,
-                            protobuf_content.proof.sig.data(),
-                            sizeof(decrypt_result.pro.proof.sig.data)) == 0);
-            REQUIRE(decrypt_result.pro.msg_bitset == 0);      // No features requested
-            REQUIRE(decrypt_result.pro.profile_bitset == 0);  // No features requested
-
-            // Verify the content can be parsed w/ protobufs
-            SessionProtos::Content decrypt_content = {};
-            REQUIRE(decrypt_content.ParseFromArray(
-                    decrypt_result.content_plaintext.data, decrypt_result.content_plaintext.size));
-            REQUIRE(decrypt_content.has_datamessage());
-            const SessionProtos::DataMessage& data = decrypt_content.datamessage();
-            REQUIRE(data.body() == data_body);
-            session_protocol_decode_envelope_free(&decrypt_result);
-        }
-
-        // Try decrypt with a timestamp past the pro proof expiry date
-        {
-            // Build protobuf `Content` message, serialise to `plaintext` and get it signed by the
-            // user's "Session Pro" key into `sig_over_plaintext_with_user_pro_key`
-            std::chrono::milliseconds bad_timestamp_ms =
-                    std::chrono::duration_cast<std::chrono::milliseconds>(
-                            protobuf_content.proof.expiry_at.time_since_epoch()) +
-                    std::chrono::seconds(1);
-
+            const auto bad_timestamp = protobuf_content.proof.expiry_at + 1s;
             SerialisedProtobufContentWithProForTesting bad_protobuf_content =
                     build_protobuf_content_with_session_pro(
                             /*data_body*/ data_body,
                             /*user_rotating_privkey*/ user_pro_ed_sk,
                             /*pro_backend_privkey*/ keys.ed_sk1,
-                            /*content_at=*/
-                            std::chrono::sys_seconds(
-                                    std::chrono::duration_cast<std::chrono::seconds>(
-                                            bad_timestamp_ms)),
+                            /*content_at=*/bad_timestamp,
                             /*pro_expiry_at*/ timestamp_s,
                             /*msg_bitset*/ {},
                             /*profile_bitset*/ {});
 
-            session_protocol_encoded_for_destination encrypt_bad_result =
-                    session_protocol_encode_dm_v1(
-                            bad_protobuf_content.plaintext.data(),
-                            bad_protobuf_content.plaintext.size(),
-                            keys.ed_sk0.data(),
-                            keys.ed_sk0.size(),
-                            bad_timestamp_ms.count(),
-                            &base_recipient_pubkey,
-                            user_pro_ed_sk.data(),
-                            user_pro_ed_sk.size(),
-                            error,
-                            sizeof(error));
-            REQUIRE(encrypt_bad_result.error_len_incl_null_terminator == 0);
-
-            session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                    &decrypt_keys,
-                    encrypt_bad_result.ciphertext.data,
-                    encrypt_bad_result.ciphertext.size,
-                    keys.ed_pk1.data(),
-                    keys.ed_pk1.size(),
-                    error,
-                    sizeof(error));
-            REQUIRE(decrypt_result.success);
-            REQUIRE(decrypt_result.pro.status == SESSION_PROTOCOL_PRO_STATUS_EXPIRED);
-            REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-            session_protocol_decode_envelope_free(&decrypt_result);
+            auto encoded_bad = encode_dm_v1(
+                    to_span(bad_protobuf_content.plaintext),
+                    keys.ed_sk0,
+                    bad_timestamp,
+                    recipient_pubkey,
+                    user_pro_ed_sk);
+            auto decoded = decode_dm_v1(keys.ed_sk1, encoded_bad, pro_backend_pubkey);
+            REQUIRE(decoded.pro);
+            CHECK(decoded.pro->status == ProStatus::Expired);
         }
 
         // Try decrypt with a bad backend key
         {
-            uc32 bad_pro_ed_pk = keys.ed_pk1;
-            bad_pro_ed_pk[0] ^= 1;
-            session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                    &decrypt_keys,
-                    encrypt_result.ciphertext.data,
-                    encrypt_result.ciphertext.size,
-                    bad_pro_ed_pk.data(),
-                    bad_pro_ed_pk.size(),
-                    error,
-                    sizeof(error));
-            REQUIRE(decrypt_result.success);
-            REQUIRE(decrypt_result.pro.status ==
-                    SESSION_PROTOCOL_PRO_STATUS_INVALID_PRO_BACKEND_SIG);
-            REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-            session_protocol_decode_envelope_free(&decrypt_result);
+            b32 bad_pro_ed_pk;
+            std::ranges::copy(pro_backend_pubkey, bad_pro_ed_pk.begin());
+            bad_pro_ed_pk[0] ^= std::byte{1};
+            auto decoded = decode_dm_v1(keys.ed_sk1, encoded, bad_pro_ed_pk);
+            REQUIRE(decoded.pro);
+            CHECK(decoded.pro->status == ProStatus::InvalidProBackendSig);
         }
 
         // Try decrypt with bad key (ed_sk0 which was the sender; ed_sk1 the recipient)
-        span_u8 bad_key = {keys.ed_sk0.data(), keys.ed_sk0.size()};
-        {
-            session_protocol_decode_envelope_keys bad_decrypt_keys = {};
-            bad_decrypt_keys.decrypt_keys = &bad_key;
-            bad_decrypt_keys.decrypt_keys_len = 1;
-            session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                    &bad_decrypt_keys,
-                    encrypt_result.ciphertext.data,
-                    encrypt_result.ciphertext.size,
-                    keys.ed_pk1.data(),
-                    keys.ed_pk1.size(),
-                    error,
-                    sizeof(error));
-            INFO("Checking error from bad envelope decryption: " << std::string_view(
-                         error, decrypt_result.error_len_incl_null_terminator - 1));
-            REQUIRE(!decrypt_result.success);
-            REQUIRE(decrypt_result.error_len_incl_null_terminator > 0);
-            REQUIRE(decrypt_result.error_len_incl_null_terminator <= sizeof(error));
-            // A failed decode reports no envelope fields at all.
-            CHECK(decrypt_result.envelope.flags == 0);
-            CHECK(decrypt_result.envelope.timestamp_ms == 0);
-            CHECK(std::ranges::equal(
-                    decrypt_result.envelope.pro_sig.data, std::array<unsigned char, 64>{}));
-            session_protocol_decode_envelope_free(&decrypt_result);
-        }
-
-        // Try decrypt with multiple keys, 1 bad, 1 good key
-        {
-            auto key_list = std::array{bad_key, key};
-            session_protocol_decode_envelope_keys multi_decrypt_keys = {};
-            multi_decrypt_keys.decrypt_keys = key_list.data();
-            multi_decrypt_keys.decrypt_keys_len = key_list.size();
-            session_protocol_decoded_envelope decrypt_result = session_protocol_decode_envelope(
-                    &multi_decrypt_keys,
-                    encrypt_result.ciphertext.data,
-                    encrypt_result.ciphertext.size,
-                    keys.ed_pk1.data(),
-                    keys.ed_pk1.size(),
-                    error,
-                    sizeof(error));
-            REQUIRE(decrypt_result.success);
-            REQUIRE(decrypt_result.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
-            REQUIRE(decrypt_result.error_len_incl_null_terminator == 0);
-            // Only the successful attempt's values, not anything from the failed one before it.
-            CHECK(decrypt_result.envelope.flags == (SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP |
-                                                    SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG));
-            CHECK(decrypt_result.envelope.timestamp_ms == base_sent_timestamp_ms);
-            session_protocol_decode_envelope_free(&decrypt_result);
-        }
-        session_protocol_encode_for_destination_free(&encrypt_result);
+        CHECK_THROWS(decode_dm_v1(keys.ed_sk0, encoded, pro_backend_pubkey));
     }
 
     SECTION("Encode/decode for community (content message)") {
-        session_protocol_encoded_for_destination encoded = session_protocol_encode_for_community(
-                protobuf_content.plaintext.data(),
-                protobuf_content.plaintext.size(),
-                nullptr,
-                0,
-                error,
-                sizeof(error));
-        scope_exit encoded_free{[&]() { session_protocol_encode_for_destination_free(&encoded); }};
-        REQUIRE(encoded.ciphertext.size % SESSION_PROTOCOL_COMMUNITY_OR_1O1_MSG_PADDING == 0);
+        auto encoded = encode_for_community(plaintext, std::nullopt);
+        CHECK(encoded.size() % COMMUNITY_OR_1O1_MSG_PADDING == 0);
 
-        session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
-                encoded.ciphertext.data,
-                encoded.ciphertext.size,
-                timestamp_s.time_since_epoch().count(),
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(!decoded.has_pro);
+        auto decoded = decode_for_community(encoded, timestamp_s, pro_backend_pubkey);
+        CHECK_FALSE(decoded.pro);
     }
 
     SECTION("Encode/decode for community (content message+pro)") {
-        session_protocol_encoded_for_destination encoded = session_protocol_encode_for_community(
-                protobuf_content.plaintext.data(),
-                protobuf_content.plaintext.size(),
-                user_pro_ed_sk.data(),
-                user_pro_ed_sk.size(),
-                error,
-                sizeof(error));
-        scope_exit encoded_free{[&]() { session_protocol_encode_for_destination_free(&encoded); }};
-        REQUIRE(encoded.ciphertext.size % SESSION_PROTOCOL_COMMUNITY_OR_1O1_MSG_PADDING == 0);
+        auto encoded = encode_for_community(plaintext, user_pro_ed_sk);
+        CHECK(encoded.size() % COMMUNITY_OR_1O1_MSG_PADDING == 0);
 
-        session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
-                encoded.ciphertext.data,
-                encoded.ciphertext.size,
-                timestamp_s.time_since_epoch().count(),
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(decoded.has_pro);
-        REQUIRE(decoded.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
+        auto decoded = decode_for_community(encoded, timestamp_s, pro_backend_pubkey);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
     }
 
     SECTION("Encode/decode for community inbox (content message)") {
@@ -848,59 +379,23 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                 "0123456789abcdef0123456789abcdeff00baadeadb33f000000000000000000"_hex_b;
         auto [community_pk, community_sk] = ed25519::keypair(community_seed);
 
-        cbytes32 session_blind15_sk0 = {};
-        cbytes33 session_blind15_pk0 = {};
-        session_blind15_pk0.data[0] = 0x15;
-        session_blind15_key_pair(
-                keys.ed_sk0.data(),
-                to_unsigned(community_pk.data()),
-                session_blind15_pk0.data + 1,
-                session_blind15_sk0.data);
+        auto blinded_id = [&](const uc64& ed_sk) {
+            b33 id;
+            id[0] = std::byte{0x15};
+            std::ranges::copy(session::blind15_key_pair(ed_sk, community_pk).first, id.begin() + 1);
+            return id;
+        };
+        auto sender_id = blinded_id(keys.ed_sk0);
+        auto recipient_id = blinded_id(keys.ed_sk1);
 
-        cbytes32 session_blind15_sk1 = {};
-        cbytes33 session_blind15_pk1 = {};
-        session_blind15_pk1.data[0] = 0x15;
-        session_blind15_key_pair(
-                keys.ed_sk1.data(),
-                to_unsigned(community_pk.data()),
-                session_blind15_pk1.data + 1,
-                session_blind15_sk1.data);
+        auto encoded = encode_for_community_inbox(
+                plaintext, keys.ed_sk0, recipient_id, community_pk, std::nullopt);
 
-        cbytes33 recipient_pubkey = session_blind15_pk1;
-        cbytes32 community_pubkey = {};
-        std::memcpy(community_pubkey.data, community_pk.data(), community_pk.size());
+        auto [decrypted, sender] = session::decrypt_from_blinded_recipient(
+                keys.ed_sk1, community_pk, sender_id, recipient_id, encoded);
 
-        session_protocol_encoded_for_destination encoded =
-                session_protocol_encode_for_community_inbox(
-                        protobuf_content.plaintext.data(),
-                        protobuf_content.plaintext.size(),
-                        keys.ed_sk0.data(),
-                        keys.ed_sk0.size(),
-                        &recipient_pubkey,
-                        &community_pubkey,
-                        nullptr,
-                        0,
-                        error,
-                        sizeof(error));
-        scope_exit encoded_free{[&]() { session_protocol_encode_for_destination_free(&encoded); }};
-
-        auto [decrypted_cipher, sender_id] = session::decrypt_from_blinded_recipient(
-                keys.ed_sk1,
-                community_pk,
-                to_byte_span(session_blind15_pk0.data),
-                to_byte_span(session_blind15_pk1.data),
-                to_byte_span(encoded.ciphertext.data, encoded.ciphertext.size));
-
-        session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
-                decrypted_cipher.data(),
-                decrypted_cipher.size(),
-                timestamp_s.time_since_epoch().count(),
-                keys.ed_pk1.data(),
-                keys.ed_pk1.size(),
-                error,
-                sizeof(error));
-        scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(!decoded.has_pro);
+        auto decoded = decode_for_community(decrypted, timestamp_s, pro_backend_pubkey);
+        CHECK_FALSE(decoded.pro);
     }
 }
 
@@ -928,56 +423,14 @@ TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     CHECK(seed_hex(1700604800) != seed_hex(1700000000));
 }
 
-// What a C envelope must hold: the timestamp, the Pro signature exactly when given one (and zero
-// otherwise), and nothing at all in the fields no C++ result carries, whatever the protobuf
-// envelope held.
-static void check_c_envelope(
-        sys_ms sent_timestamp,
-        const std::optional<b64>& pro_sig,
-        const session_protocol_envelope& c) {
-    CHECK(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_TIMESTAMP);
-    CHECK(c.timestamp_ms == static_cast<uint64_t>(epoch_ms(sent_timestamp)));
-
-    CHECK(bool(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG) == pro_sig.has_value());
-    CHECK(std::ranges::equal(std::as_bytes(std::span{c.pro_sig.data}), pro_sig.value_or(b64{})));
-
-    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE);
-    CHECK(std::ranges::equal(c.source.data, std::array<unsigned char, 33>{}));
-    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE_DEVICE);
-    CHECK(c.source_device == 0);
-    CHECK_FALSE(c.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_SERVER_TIMESTAMP);
-    CHECK(c.server_timestamp == 0);
-}
-
-// Decodes a community message through both APIs, checking that they agree.  Returns nullopt if the
-// message was rejected.
+// Decodes a community message, returning nullopt if it was rejected.
 static std::optional<DecodedCommunityMessage> decode_community(
         std::span<const std::byte> blob, std::chrono::sys_seconds now) {
-    auto c = session_protocol_decode_for_community(
-            blob.data(),
-            blob.size(),
-            epoch_seconds(now),
-            pro_backend::PUBKEY.data(),
-            pro_backend::PUBKEY.size(),
-            nullptr,
-            0);
-    scope_exit c_free{[&]() { session_protocol_decode_for_community_free(&c); }};
-
-    std::optional<DecodedCommunityMessage> decoded;
     try {
-        decoded = decode_for_community(blob, now, pro_backend::PUBKEY);
+        return decode_for_community(blob, now, pro_backend::PUBKEY);
     } catch (const std::exception&) {
+        return std::nullopt;
     }
-    REQUIRE(c.success == decoded.has_value());
-    if (decoded) {
-        CHECK(std::ranges::equal(
-                std::as_bytes(std::span{c.content_plaintext.data, c.content_plaintext.size}),
-                decoded->content));
-        CHECK(std::ranges::equal(
-                std::as_bytes(std::span{c.pro_sig.data}), decoded->pro_sig.value_or(b64{})));
-        CHECK(c.has_pro == decoded->pro.has_value());
-    }
-    return decoded;
 }
 
 TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelope]") {
@@ -1024,25 +477,6 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
         CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
         CHECK_FALSE(decoded.pro_sig);
         CHECK_FALSE(decoded.pro);
-
-        span_u8 key{to_unsigned(recip_sk.data()), recip_sk.size()};
-        session_protocol_decode_envelope_keys keys{};
-        keys.decrypt_keys = &key;
-        keys.decrypt_keys_len = 1;
-        auto c = session_protocol_decode_envelope(
-                &keys,
-                encoded.data(),
-                encoded.size(),
-                pro_backend::PUBKEY.data(),
-                pro_backend::PUBKEY.size(),
-                nullptr,
-                0);
-        scope_exit c_free{[&]() { session_protocol_decode_envelope_free(&c); }};
-        REQUIRE(c.success);
-        CHECK_FALSE(c.envelope.flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG);
-        check_c_envelope(decoded.sent_timestamp, decoded.pro_sig, c.envelope);
-        CHECK(std::ranges::equal(
-                std::as_bytes(std::span{c.sender_ed25519_pubkey.data}), sender_pk));
     }
 
     SECTION("Group message, which has no sender Ed25519 key") {
@@ -1066,27 +500,6 @@ TEST_CASE("Session protocol decoded message fields", "[session_protocol][envelop
         CHECK(decoded.sent_timestamp == ts);
         CHECK_FALSE(decoded.sender_ed25519_pubkey);
         CHECK(decoded.sender_x25519_pubkey == ed25519::pk_to_x25519(sender_pk));
-
-        span_u8 c_key{to_unsigned(group_key.data()), group_key.size()};
-        session_protocol_decode_envelope_keys c_keys{};
-        c_keys.group_ed25519_pubkey = {to_unsigned(group_pk.data()), group_pk.size()};
-        c_keys.decrypt_keys = &c_key;
-        c_keys.decrypt_keys_len = 1;
-        auto c = session_protocol_decode_envelope(
-                &c_keys,
-                encoded.data(),
-                encoded.size(),
-                pro_backend::PUBKEY.data(),
-                pro_backend::PUBKEY.size(),
-                nullptr,
-                0);
-        scope_exit c_free{[&]() { session_protocol_decode_envelope_free(&c); }};
-        REQUIRE(c.success);
-        CHECK(std::ranges::equal(c.sender_ed25519_pubkey.data, std::array<unsigned char, 32>{}));
-        CHECK(std::ranges::equal(
-                std::as_bytes(std::span{c.sender_x25519_pubkey.data}),
-                ed25519::pk_to_x25519(sender_pk)));
-        check_c_envelope(decoded.sent_timestamp, decoded.pro_sig, c.envelope);
     }
 }
 

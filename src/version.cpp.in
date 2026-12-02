@@ -1,0 +1,14 @@
+#include <session/version.hpp>
+
+namespace session {
+
+const std::array<std::uint16_t, 3> LIBSESSION_UTIL_VERSION{
+        @PROJECT_VERSION_MAJOR@, @PROJECT_VERSION_MINOR@, @PROJECT_VERSION_PATCH@};
+
+const std::string_view LIBSESSION_UTIL_VERSION_FULL =
+        "libsession-util v@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@-@PROJECT_VERSION_TAG@";
+
+const std::string_view LIBSESSION_UTIL_VERSION_STR =
+        "v@PROJECT_VERSION_MAJOR@.@PROJECT_VERSION_MINOR@.@PROJECT_VERSION_PATCH@-@PROJECT_VERSION_TAG@";
+
+}  // namespace session

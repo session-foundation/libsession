@@ -14,9 +14,6 @@
 #include "pro.hpp"
 #include "profile_pic.hpp"
 
-extern "C" struct contacts_contact;
-extern "C" struct contacts_blinded_contact;
-
 using namespace std::literals;
 
 namespace session::config {
@@ -119,17 +116,6 @@ struct contact_info {
 
     explicit contact_info(std::string sid);
 
-    // Internal ctor/method for C API implementations:
-    contact_info(const struct contacts_contact& c);  // From c struct
-                                                     //
-    /// API: contacts/contact_info::into
-    ///
-    /// converts the contact info into a c struct
-    ///
-    /// Inputs:
-    /// - `c` -- Return Parameter that will be filled with data in contact_info
-    void into(contacts_contact& c) const;
-
     /// API: contacts/contact_info::set_name
     ///
     /// Sets the contact's own name, as assigning to .name does, except that an over-long one is
@@ -218,17 +204,6 @@ struct blinded_contact_info {
             std::string_view community_base_url,
             std::span<const std::byte, 32> community_pubkey,
             std::string_view blinded_id);
-
-    // Internal ctor/method for C API implementations:
-    blinded_contact_info(const struct contacts_blinded_contact& c);  // From c struct
-
-    /// API: contacts/blinded_contact_info::into
-    ///
-    /// converts the contact info into a c struct
-    ///
-    /// Inputs:
-    /// - `c` -- Return Parameter that will be filled with data in blinded_contact_info
-    void into(contacts_blinded_contact& c) const;
 
     /// API: contacts/blinded_contact_info::set_name
     ///

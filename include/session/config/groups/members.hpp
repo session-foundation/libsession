@@ -8,8 +8,6 @@
 #include "../namespaces.hpp"
 #include "../profile_pic.hpp"
 
-struct config_group_member;
-
 namespace session::config::groups {
 
 using namespace std::literals;
@@ -73,9 +71,6 @@ struct member {
     static constexpr size_t MAX_NAME_LENGTH = 100;
 
     explicit member(std::string sid);
-
-    // Internal ctor/method for C API implementations:
-    explicit member(const config_group_member& c);  // From c struct
 
     /// API: groups/member::session_id
     ///
@@ -244,14 +239,6 @@ struct member {
         promotion_status = 0;
         removed_status = messages ? REMOVED_MEMBER_AND_MESSAGES : REMOVED_MEMBER;
     }
-
-    /// API: groups/member::into
-    ///
-    /// Converts the member info into a C struct.
-    ///
-    /// Inputs:
-    /// - `m` -- Reference to C struct to fill with group member info.
-    void into(config_group_member& m) const;
 
     /// API: groups/member::set_name
     ///

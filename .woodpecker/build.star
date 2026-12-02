@@ -49,7 +49,7 @@ test_deps = ngtcp2_deps + system_deps
 s390x_libs = [
     p + ":s390x"
     for p in sorted([d for d in test_deps if d not in ["liboxen-quic-dev", "liboxenc-dev"]]) +
-             ["libsimdutf-dev", "pkgconf"]
+             ["pkgconf"]
 ]
 s390x_test_deps = s390x_libs + ["qemu-user"]
 s390x_deps = ["crossbuild-essential-s390x", "libcli11-dev", "nlohmann-json3-dev"] + s390x_test_deps
@@ -292,8 +292,8 @@ def full_llvm(version, cxx = None, distro = "Debian sid", image = "debian-sid-cl
         checks = [tests(environment = {
             # llvm-N puts it on the PATH only as llvm-symbolizer-N, which the runtime does not look for.
             "ASAN_SYMBOLIZER_PATH": "/usr/lib/llvm-%d/bin/llvm-symbolizer" % version,
-            # The C API tests never free the objects they create, and some of a Client's download and
-            # save state is never freed, so LeakSanitizer would fail every run.
+            # Some of a Client's download and save state is never freed, so LeakSanitizer would fail
+            # every run.
             "ASAN_OPTIONS": "detect_leaks=0",
             "UBSAN_OPTIONS": "print_stacktrace=1",
         })]

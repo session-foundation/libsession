@@ -6,9 +6,7 @@
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
 
-#include "../session_network_internal.hpp"
 #include "session/network/backends/backend_util.hpp"
-#include "session/network/backends/session_open_group_server.h"
 
 using namespace oxen;
 using namespace std::literals;
@@ -86,50 +84,3 @@ std::string generate_download_url(uint64_t file_id, const config::OpenGroupServe
 }
 
 }  // namespace session::network::open_group_server
-
-extern "C" {
-
-using namespace session;
-using namespace session::network;
-
-LIBSESSION_C_API bool session_open_group_server_parse_download_url(
-        const char* url, open_group_server_parsed_download_url* out) {
-    auto info = open_group_server::parse_download_url(url);
-    if (!info)
-        return false;
-
-    auto copy = [](auto& dest, const std::string& src) {
-        auto len = std::min(src.size(), sizeof(dest) - 1);
-        std::memcpy(dest, src.c_str(), len);
-        dest[len] = '\0';
-    };
-
-    copy(out->base_url, info->base_url);
-    copy(out->room, info->room);
-    out->file_id = info->file_id;
-    out->wants_stream_decryption = info->wants_stream_decryption;
-    return true;
-}
-
-LIBSESSION_C_API bool session_open_group_server_generate_download_url(
-        uint64_t file_id,
-        const char* base_url,
-        const char* room,
-        const char* pubkey_hex,
-        bool use_stream_encryption,
-        char* out_url,
-        size_t out_url_len) {
-    if (!file_id || !base_url || !room)
-        return false;
-
-    auto result = open_group_server::generate_download_url(
-            file_id,
-            network::config::OpenGroupServer{base_url, room, pubkey_hex, use_stream_encryption});
-    if (result.size() >= out_url_len)
-        return false;
-
-    std::memcpy(out_url, result.c_str(), result.size() + 1);
-    return true;
-}
-
-}  // extern "C"

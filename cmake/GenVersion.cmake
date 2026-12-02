@@ -5,22 +5,22 @@
 #
 #    find_package(Git REQUIRED)
 #    add_custom_command(
-#        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.c"
+#        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.cpp"
 #        COMMAND
 #        "${CMAKE_COMMAND}"
 #        "-DGIT=${GIT_EXECUTABLE}"
 #        "-DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
 #        "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
 #        "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-#        "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/version.c.in"
-#        "-DDEST=${CMAKE_CURRENT_BINARY_DIR}/version.c"
+#        "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
+#        "-DDEST=${CMAKE_CURRENT_BINARY_DIR}/version.cpp"
 #        "-P" "${PROJECT_SOURCE_DIR}/cmake/GenVersion.cmake"
 #        DEPENDS
-#        "${CMAKE_CURRENT_SOURCE_DIR}/version.c.in"
+#        "${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
 #        "${PROJECT_SOURCE_DIR}/.git/index")
 #
-# to dynamically create build/.../version.c from src/.../version.c.in and have it get properly
-# recreated as part of the build whenever either version.c.in or the current git commit change.
+# to dynamically create build/.../version.cpp from src/.../version.cpp.in and have it get properly
+# recreated as part of the build whenever either version.cpp.in or the current git commit change.
 #
 
 

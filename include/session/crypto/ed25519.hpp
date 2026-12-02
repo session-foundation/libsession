@@ -42,7 +42,7 @@ struct PrivKeySpan {
         }
     }
 
-    // Constructor for runtime-known sizes (e.g. at C API boundaries).
+    // Constructor for a key whose size is only known at runtime.
     // Throws std::invalid_argument if size is not 32 or 64.
     PrivKeySpan(const std::byte* data, size_t size);
     PrivKeySpan(const unsigned char* data, size_t size) :
@@ -93,7 +93,7 @@ struct OptionalPrivKeySpan {
     template <Ed25519KeySpannable T>
     OptionalPrivKeySpan(const T& src) : key_{std::in_place, src} {}
 
-    // Constructor for runtime-known sizes (e.g. at C API boundaries).
+    // Constructor for a key whose size is only known at runtime.
     // size == 0 produces the null state; size == 32 or 64 constructs the key.
     // Throws std::invalid_argument if size is not 0, 32, or 64.
     OptionalPrivKeySpan(const unsigned char* data, size_t size) {

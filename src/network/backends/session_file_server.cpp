@@ -9,12 +9,10 @@
 #include <oxen/log/format.hpp>
 #include <session/format.hpp>
 
-#include "../session_network_internal.hpp"
 #include "session/blinding.hpp"
 #include "session/clock.hpp"
 #include "session/crypto/ed25519.hpp"
 #include "session/network/backends/backend_util.hpp"
-#include "session/network/backends/session_file_server.h"
 #include "session/network/key_types.hpp"
 #include "session/random.hpp"
 
@@ -452,81 +450,3 @@ Request get_client_version(
 }
 
 }  // namespace session::network::file_server
-
-extern "C" {
-
-using namespace session;
-using namespace session::network;
-
-LIBSESSION_C_API bool session_file_server_parse_download_url(
-        const char* url, file_server_parsed_download_url* out) {
-    auto info = file_server::parse_download_url(url);
-    if (!info)
-        return false;
-
-    auto copy = [](auto& dest, const std::string& src) {
-        auto len = std::min(src.size(), sizeof(dest) - 1);
-        std::memcpy(dest, src.c_str(), len);
-        dest[len] = '\0';
-    };
-
-    copy(out->scheme, info->scheme);
-    copy(out->host, info->host);
-    out->port = info->port.value_or(0);  // 0 means the scheme's default
-    copy(out->file_id, info->file_id);
-    copy(out->custom_pubkey_hex, info->custom_pubkey_hex.value_or(""));
-    out->wants_stream_decryption = info->wants_stream_decryption;
-    return true;
-}
-
-LIBSESSION_C_API bool session_file_server_generate_download_url(
-        const char* file_id,
-        const char* scheme,
-        const char* host,
-        uint16_t port,
-        const char* pubkey_hex,
-        bool use_stream_encryption,
-        char* out_url,
-        size_t out_url_len) {
-    if (!file_id)
-        return false;
-
-    network::config::FileServer config = file_server::DEFAULT_CONFIG;
-    if (scheme)
-        config.scheme = scheme;
-    if (host)
-        config.host = host;
-    if (port != 0)
-        config.port = port;
-    if (pubkey_hex)
-        config.pubkey_hex = pubkey_hex;
-
-    auto result = file_server::generate_download_url(file_id, config, use_stream_encryption);
-    if (result.size() >= out_url_len)
-        return false;
-
-    std::memcpy(out_url, result.c_str(), result.size() + 1);
-    return true;
-}
-
-LIBSESSION_C_API session_request_params* session_file_server_get_client_version(
-        CLIENT_PLATFORM platform,
-        const unsigned char* ed25519_secret, /* 64 bytes */
-        int64_t request_timeout_ms,
-        int64_t overall_timeout_ms) {
-    try {
-        auto req = file_server::get_client_version(
-                static_cast<Platform>(platform),
-                network::ed25519_seckey::from_bytes(to_byte_span<64>(ed25519_secret)),
-                std::chrono::milliseconds{request_timeout_ms},
-                (overall_timeout_ms > 0
-                         ? std::optional{std::chrono::milliseconds{overall_timeout_ms}}
-                         : std::nullopt));
-
-        return session::network::detail::convert_cpp_request_to_c(req);
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-}  // extern "C"

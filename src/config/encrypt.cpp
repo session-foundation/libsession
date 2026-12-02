@@ -7,8 +7,6 @@
 #include <array>
 #include <cassert>
 
-#include "session/config/encrypt.h"
-#include "session/export.h"
 #include "session/hash.hpp"
 #include "session/util.hpp"
 
@@ -150,56 +148,3 @@ void pad_message(std::vector<std::byte>& data, size_t overhead) {
 }
 
 }  // namespace session::config
-
-extern "C" {
-
-LIBSESSION_EXPORT unsigned char* config_encrypt(
-        const unsigned char* plaintext,
-        size_t len,
-        const unsigned char* key_base,
-        const char* domain,
-        size_t* ciphertext_size) {
-
-    std::vector<std::byte> ciphertext;
-    try {
-        ciphertext = session::config::encrypt(
-                std::span{reinterpret_cast<const std::byte*>(plaintext), len},
-                std::span<const std::byte, 32>{reinterpret_cast<const std::byte*>(key_base), 32},
-                domain);
-    } catch (...) {
-        return nullptr;
-    }
-
-    auto* data = static_cast<unsigned char*>(std::malloc(ciphertext.size()));
-    std::memcpy(data, ciphertext.data(), ciphertext.size());
-    *ciphertext_size = ciphertext.size();
-    return data;
-}
-
-LIBSESSION_EXPORT unsigned char* config_decrypt(
-        const unsigned char* ciphertext,
-        size_t clen,
-        const unsigned char* key_base,
-        const char* domain,
-        size_t* plaintext_size) {
-
-    std::vector<std::byte> plaintext;
-    try {
-        plaintext = session::config::decrypt(
-                std::span{reinterpret_cast<const std::byte*>(ciphertext), clen},
-                std::span<const std::byte, 32>{reinterpret_cast<const std::byte*>(key_base), 32},
-                domain);
-    } catch (const std::exception& e) {
-        return nullptr;
-    }
-
-    auto* data = static_cast<unsigned char*>(std::malloc(plaintext.size()));
-    std::memcpy(data, plaintext.data(), plaintext.size());
-    *plaintext_size = plaintext.size();
-    return data;
-}
-
-LIBSESSION_EXPORT size_t config_padded_size(size_t s, size_t overhead) {
-    return session::config::padded_size(s, overhead);
-}
-}

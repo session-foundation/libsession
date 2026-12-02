@@ -5,7 +5,6 @@
 
 #include "session/crypto/ed25519.hpp"
 #include "session/util.hpp"
-#include "session/xed25519.h"
 #include "session/xed25519.hpp"
 
 using namespace session;
@@ -106,41 +105,6 @@ TEST_CASE("XEd25519 string overloads reject invalid input sizes", "[xed25519]") 
     CHECK_THROWS_AS(xed25519::pubkey(long_key), std::invalid_argument);
 }
 
-TEST_CASE("XEd25519 pubkey conversion (C wrapper)", "[xed25519][pubkey][c]") {
-    auto xed1 = xed25519::pubkey(xpub1);
-    REQUIRE(oxenc::to_hex(xed1) == oxenc::to_hex(pub1));
-
-    // This one fails because the original Ed pubkey is negative
-    auto xed2 = xed25519::pubkey(xpub2);
-    REQUIRE(oxenc::to_hex(xed2) != oxenc::to_hex(pub2));
-    // After making the xed negative we should be okay:
-    xed2[31] |= std::byte{0x80};
-    REQUIRE(oxenc::to_hex(xed2) == oxenc::to_hex(pub2));
-}
-
-TEST_CASE("XEd25519 signing (C wrapper)", "[xed25519][sign][c]") {
-    auto xsk1 = ed25519::sk_to_x25519(ed25519::PrivKeySpan{seed1});
-    auto xsk2 = ed25519::sk_to_x25519(seed2.first<32>());
-
-    const auto msg = "hello world"_bytes;
-
-    b64 xed_sig1, xed_sig2;
-    REQUIRE(session_xed25519_sign(
-            to_unsigned(xed_sig1.data()),
-            to_unsigned(xsk1.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
-    REQUIRE(session_xed25519_sign(
-            to_unsigned(xed_sig2.data()),
-            to_unsigned(xsk2.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
-
-    REQUIRE(ed25519::verify(xed_sig1, pub1, msg));
-    REQUIRE_FALSE(ed25519::verify(xed_sig2, pub2, msg));  // Failure expected (pub2 is negative)
-    REQUIRE(ed25519::verify(xed_sig2, pub2_abs, msg));    // Flipped sign should work
-}
-
 TEST_CASE("XEd25519 std::byte overloads", "[xed25519][byte]") {
     auto xsk1 = ed25519::sk_to_x25519(ed25519::PrivKeySpan{seed1});
 
@@ -160,34 +124,4 @@ TEST_CASE("XEd25519 std::byte overloads", "[xed25519][byte]") {
     auto ed_pk_b = xed25519::pubkey(xpub1);
     static_assert(std::same_as<decltype(ed_pk_b), std::array<std::byte, 32>>);
     REQUIRE(oxenc::to_hex(ed_pk_b) == oxenc::to_hex(pub1));
-}
-
-TEST_CASE("XEd25519 verification (C wrapper)", "[xed25519][verify][c]") {
-    auto xsk1 = ed25519::sk_to_x25519(ed25519::PrivKeySpan{seed1});
-    auto xsk2 = ed25519::sk_to_x25519(seed2.first<32>());
-
-    const auto msg = "hello world"_bytes;
-
-    b64 xed_sig1, xed_sig2;
-    REQUIRE(session_xed25519_sign(
-            to_unsigned(xed_sig1.data()),
-            to_unsigned(xsk1.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
-    REQUIRE(session_xed25519_sign(
-            to_unsigned(xed_sig2.data()),
-            to_unsigned(xsk2.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
-
-    REQUIRE(session_xed25519_verify(
-            to_unsigned(xed_sig1.data()),
-            to_unsigned(xpub1.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
-    REQUIRE(session_xed25519_verify(
-            to_unsigned(xed_sig2.data()),
-            to_unsigned(xpub2.data()),
-            to_unsigned(msg.data()),
-            msg.size()));
 }

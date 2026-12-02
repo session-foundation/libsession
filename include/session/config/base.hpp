@@ -20,7 +20,6 @@
 #include "../hash.hpp"
 #include "../logging.hpp"
 #include "../sodium_array.hpp"
-#include "base.h"
 #include "namespaces.hpp"
 
 using namespace std::literals;
@@ -1459,39 +1458,6 @@ class ConfigBase : public ConfigSig {
         assert(i < _keys.size());
         return _keys[i];
     }
-};
-
-// The C++ struct we hold opaquely inside the C internals struct.  This is designed so that any
-// internals<T> has the same layout so that it doesn't matter whether we unbox to an
-// internals<ConfigBase> or internals<SubType>.
-template <
-        typename ConfigT = ConfigBase,
-        std::enable_if_t<std::is_base_of_v<ConfigBase, ConfigT>, int> = 0>
-struct internals final {
-    std::unique_ptr<ConfigBase> config;
-    std::string error;
-
-    /// Dereferencing falls through to the ConfigBase object
-    ConfigT* operator->() {
-        if constexpr (std::is_same_v<ConfigT, ConfigBase>)
-            return config.get();
-        else {
-            auto* c = dynamic_cast<ConfigT*>(config.get());
-            assert(c);
-            return c;
-        }
-    }
-    const ConfigT* operator->() const {
-        if constexpr (std::is_same_v<ConfigT, ConfigBase>)
-            return config.get();
-        else {
-            auto* c = dynamic_cast<ConfigT*>(config.get());
-            assert(c);
-            return c;
-        }
-    }
-    ConfigT& operator*() { return *operator->(); }
-    const ConfigT& operator*() const { return *operator->(); }
 };
 
 // Internal helper: attempts zstd compression of `msg` in-place (with a 'z' prefix byte); leaves

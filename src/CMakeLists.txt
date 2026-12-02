@@ -60,7 +60,6 @@ add_libsession_util_library(crypto
     blinding.cpp
     crypto/ed25519.cpp
     crypto/x25519.cpp
-    curve25519.cpp
     encrypt.cpp
     hash.cpp
     multi_encrypt.cpp
@@ -71,7 +70,6 @@ add_libsession_util_library(crypto
     xed25519.cpp
     xed25519-tweetnacl.cpp
     pro_backend.cpp
-    types.cpp
 )
 
 add_libsession_util_library(config
@@ -82,7 +80,6 @@ add_libsession_util_library(config
     config/contacts.cpp
     config/convo_info_volatile.cpp
     config/encrypt.cpp
-    config/error.c
     config/groups/info.cpp
     config/groups/keys.cpp
     config/groups/members.cpp
@@ -102,7 +99,6 @@ target_link_libraries(util
     oxen::logging
     PRIVATE
     sessiondep::libzstd
-    sessiondep::simdutf
 )
 
 target_link_libraries(crypto
@@ -115,7 +111,6 @@ target_link_libraries(crypto
     # AES-CBC for legacy attachment decryption, which libsodium has no equivalent of: it exposes
     # AES only as GCM, and only where the hardware supports it.
     sessiondep::nettle
-    sessiondep::simdutf
     sessiondep::libutf8proc
     # session::mlkem768
     session-router::core
@@ -193,7 +188,6 @@ add_libsession_util_library(network
     network/network_config.cpp
     network/request_queue.cpp
     network/service_node.cpp
-    network/session_network_internal.cpp
     network/session_network_types.cpp
     network/session_network.cpp
     network/snode_pool.cpp
@@ -291,33 +285,34 @@ endif()
 
 if(LIBSESSION_UTIL_VERSIONTAG)
     set(PROJECT_VERSION_TAG "${LIBSESSION_UTIL_VERSIONTAG}")
-    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.c.in" "${CMAKE_CURRENT_BINARY_DIR}/version.c")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
 else()
     find_package(Git)
     if(EXISTS "${PROJECT_SOURCE_DIR}/.git/index" AND GIT_FOUND)
         add_custom_command(
-            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.c"
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.cpp"
             COMMAND
             "${CMAKE_COMMAND}"
             "-DGIT=${GIT_EXECUTABLE}"
             "-DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
             "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
             "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
-            "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/version.c.in"
-            "-DDEST=${CMAKE_CURRENT_BINARY_DIR}/version.c"
+            "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
+            "-DDEST=${CMAKE_CURRENT_BINARY_DIR}/version.cpp"
             "-P" "${PROJECT_SOURCE_DIR}/cmake/GenVersion.cmake"
             DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/version.c.in"
+            "${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
             "${PROJECT_SOURCE_DIR}/.git/index")
     else()
         message(STATUS "Git was not found or this is not a git checkout. Setting version tag to 'unknown'")
         set(PROJECT_VERSION_TAG "nogit")
-        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.c.in" "${CMAKE_CURRENT_BINARY_DIR}/version.c")
+        configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
     endif()
 endif()
-add_library(version STATIC version.c)
-target_include_directories(version PRIVATE ../include)
-target_link_libraries(common INTERFACE version)
+# In libsession-util itself rather than a static library of its own: that would be linked into each
+# of our shared libraries but exported from none of them, leaving the version unreachable for
+# anything linking the installed libraries.
+target_sources(util PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
 
 
 foreach(tgt ${export_targets})

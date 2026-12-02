@@ -1,7 +1,5 @@
 #pragma once
 
-#include <session/session_protocol.h>
-
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -13,38 +11,32 @@
 #include <span>
 #include <string_view>
 
-/// A complimentary file to session encrypt (which has the low level encryption function for Session
-/// protocol types). This file contains high-level helper functions for decoding payloads on the
-/// Session protocol. Prefer functions here before resorting to the lower-level cryptography.
+/// Encoding and decoding of whole Session messages: what a client hands to the network to send a
+/// message, and what it makes of one it receives.
 ///
-/// The general overview is that this file introduces functionality to abstract away protobufs types
-/// on the Session Protocol from client implementations by wrapping the data structures where
-/// necessary in libsession. In general clients will use the functions in this file as follows:
+/// To send, a client builds a protobuf `Content` and passes it to the encode function for where the
+/// message is going (`encode_dm_v1`, `encode_for_group`, `encode_for_community`,
+/// `encode_for_community_inbox`), which pads, wraps, signs and encrypts it as that destination
+/// requires.  The decode functions (`decode_dm_v1`, `decode_for_group`, `decode_for_community`) do
+/// the reverse and return the `Content`, with the sender and sent time where the message itself
+/// carries them.  The envelope and websocket framing around a `Content` stays inside the library.
 ///
-/// - Derive Session Pro feature flags from a message for populating the new Pro fields for messages
+/// Session Pro lives here as well, because the encode functions sign a message with the sender's
+/// Pro rotating key and the decode functions check that signature and the proof the `Content`
+/// carries: `ProProof` and its verification, the limits and features that Pro changes
+/// (`pro_features_for_message`), and the Pro status that each decode function reports.
 ///
-/// - Wrap and/or encrypt a plaintext content message into an Envelope or Websocket message
-///   (depending on the configured namespace and destination) ready to be sent on the wire with
-///   `encode_for_destination`.
-///
-/// - Decrypt an incoming message in its websocket wrapped, and or encrypted envelope form with
-///   `decode_envelope`
-///
-/// TODO: In future the goal is to begin abstracting more protobuf types away from client
-/// implementations such that the only dependency clients need to encode and decode Session Protocol
-/// messages is libsession itself and that it will provide wrapper/proxy types for and handle
-/// converting those into the wire format.
+/// The encryption itself is in session_encrypt.hpp.  Use the functions here unless a primitive is
+/// what you need.
 
 namespace session {
 
 using namespace std::literals;
 
-/// Maximum number of UTF-16 code points a standard (non-Pro) message can use; a longer message must
-/// activate the Session Pro higher-character-limit feature. (The C `SESSION_PROTOCOL_*` symbols
-/// point at these.)
+/// Maximum number of Unicode code points in a standard (non-Pro) message; a longer message must
+/// activate the Session Pro higher-character-limit feature.
 inline constexpr int STANDARD_CHARACTER_LIMIT = 2000;
-/// Maximum number of UTF-16 code points a Session Pro entitled user can send. Not used internally;
-/// provided to centralise the protocol definition for library consumers.
+/// Maximum number of Unicode code points in a message from a Session Pro user.
 inline constexpr int PRO_HIGHER_CHARACTER_LIMIT = 10000;
 /// Number of conversations a user without Session Pro can pin.
 inline constexpr int STANDARD_PINNED_CONVERSATION_LIMIT = 5;
@@ -95,13 +87,15 @@ static_assert(BUILD_PROOF_DOMAIN.size() == 16);
 static_assert(GET_PRO_STATUS_DOMAIN.size() == 16);
 static_assert(GET_PAYMENT_DETAILS_DOMAIN.size() == 16);
 
+// The values are fixed: client glue passes them across language boundaries as plain integers, where
+// a renumbering would silently change their meaning rather than fail to compile.
 enum class ProStatus {
     // Pro proof sig was not signed by the Pro backend key
-    InvalidProBackendSig = SESSION_PROTOCOL_PRO_STATUS_INVALID_PRO_BACKEND_SIG,
+    InvalidProBackendSig = 1,
     // Pro sig in the envelope was not signed by the Rotating key
-    InvalidUserSig = SESSION_PROTOCOL_PRO_STATUS_INVALID_USER_SIG,
-    Valid = SESSION_PROTOCOL_PRO_STATUS_VALID,      // Proof is verified; has not expired
-    Expired = SESSION_PROTOCOL_PRO_STATUS_EXPIRED,  // Proof is verified; has expired
+    InvalidUserSig = 2,
+    Valid = 3,    // Proof is verified; has not expired
+    Expired = 4,  // Proof is verified; has expired
     // Nothing could be evaluated, so whatever is in DecodedPro::proof is not to be trusted. Today
     // this means the message carried no proof we can read: either the sender attached none, or it
     // is in a format this client does not know -- a new proof format is a new field/message rather
@@ -110,7 +104,7 @@ enum class ProStatus {
     // so a future unreadable-proof case needs no new status and no caller has to learn one. Such a
     // message is delivered as non-pro rather than dropped, so a future proof format costs the
     // sender their Pro affordances on old clients instead of costing them the whole message.
-    Invalid = SESSION_PROTOCOL_PRO_STATUS_INVALID,
+    Invalid = 5,
 };
 
 class ProProof {
@@ -242,16 +236,14 @@ class ProProof {
 };
 
 enum class ProFeaturesForMsgStatus {
-    Success = SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_SUCCESS,
+    Success,
 
     /// Message exceeded the maximum character limit allowed for Session Pro
-    ExceedsCharacterLimit = SESSION_PROTOCOL_PRO_FEATURES_FOR_MSG_STATUS_EXCEEDS_CHARACTER_LIMIT,
+    ExceedsCharacterLimit,
 };
 
 // Session Pro profile feature flags. The enumerator values are the single-bit masks (`1 <<
-// position`) and are the source of truth for these feature bits; the C API re-exposes the same
-// values as `extern const uint64_t SESSION_PROTOCOL_PRO_PROFILE_FEATURE_*` constants. Combine and
-// test them with the bitwise operators defined below.
+// position`). Combine and test them with the bitwise operators defined below.
 enum class ProProfileFlags : uint64_t {
     None = 0,
     ProBadge = 1ull << 0,
@@ -366,8 +358,10 @@ struct DecodedCommunityMessage {
 /// Determine the Pro features required for a conversation message of a given length.
 ///
 /// Inputs:
-/// - `codepoint_count` -- the number of Unicode codepoints in the message. Callers count this
-///   themselves (every platform's native string type counts codepoints directly).
+/// - `codepoint_count` -- the number of Unicode code points in the message, which the caller counts
+///   with its platform's own string API.  That is not the default length of a string on any
+///   client platform: Java, Kotlin and JavaScript count UTF-16 code units, and Swift counts
+///   grapheme clusters.
 ///
 /// Outputs (a ProFeaturesForMsg):
 /// - `status` -- Success, or ExceedsCharacterLimit if the message is over the maximum limit. When

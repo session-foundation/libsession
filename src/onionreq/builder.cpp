@@ -21,11 +21,9 @@
 #include <oxen/log/format.hpp>
 #include <oxen/quic/address.hpp>
 
-#include "session/export.h"
 #include "session/network/key_types.hpp"
 #include "session/network/service_node.hpp"
 #include "session/network/session_network_types.hpp"
-#include "session/onionreq/builder.h"
 #include "session/onionreq/hop_encryption.hpp"
 #include "session/util.hpp"
 #include "session/xed25519.hpp"
@@ -311,121 +309,3 @@ std::vector<std::byte> Builder::build(std::vector<std::byte> payload) {
     return result;
 }
 }  // namespace session::onionreq
-
-namespace {
-
-session::onionreq::Builder& unbox(onion_request_builder_object* builder) {
-    assert(builder && builder->internals);
-    return *static_cast<session::onionreq::Builder*>(builder->internals);
-}
-
-}  // namespace
-
-extern "C" {
-
-LIBSESSION_C_API void onion_request_builder_init(onion_request_builder_object** builder) {
-    auto c_builder = std::make_unique<onion_request_builder_object>();
-    c_builder->internals = new session::onionreq::Builder{};
-    *builder = c_builder.release();
-}
-
-LIBSESSION_C_API void onion_request_builder_free(onion_request_builder_object* builder) {
-    delete static_cast<session::onionreq::Builder*>(builder->internals);
-    delete builder;
-}
-
-LIBSESSION_C_API void onion_request_builder_set_enc_type(
-        onion_request_builder_object* builder, ENCRYPT_TYPE enc_type) {
-    assert(builder);
-
-    switch (enc_type) {
-        case ENCRYPT_TYPE::ENCRYPT_TYPE_AES_GCM:
-            unbox(builder).set_enc_type(session::onionreq::EncryptType::aes_gcm);
-            break;
-
-        case ENCRYPT_TYPE::ENCRYPT_TYPE_X_CHA_CHA_20:
-            unbox(builder).set_enc_type(session::onionreq::EncryptType::xchacha20);
-            break;
-
-        default: throw std::runtime_error{"Invalid encryption type"};
-    }
-}
-
-LIBSESSION_C_API void onion_request_builder_set_snode_destination(
-        onion_request_builder_object* builder,
-        const uint8_t ip[4],
-        const uint16_t quic_port,
-        const char* ed25519_pubkey) {
-    assert(builder && ip && ed25519_pubkey);
-
-    unbox(builder).set_destination(session::network::service_node{
-            session::network::ed25519_pubkey::from_hex({ed25519_pubkey, 64}),
-            oxen::quic::ipv4{std::span<const uint8_t, 4>(ip, 4)},
-            0,
-            quic_port,
-            {0, 0, 0},
-            session::network::INVALID_SWARM_ID});
-}
-
-LIBSESSION_C_API void onion_request_builder_set_server_destination(
-        onion_request_builder_object* builder,
-        const char* protocol,
-        const char* host,
-        const char* method,
-        uint16_t port,
-        const char* x25519_pubkey) {
-    assert(builder && protocol && host && protocol && x25519_pubkey);
-
-    unbox(builder).set_destination(session::network::ServerDestination{
-            protocol,
-            host,
-            session::network::x25519_pubkey::from_hex({x25519_pubkey, 64}),
-            port,
-            std::nullopt,
-            method});
-}
-
-LIBSESSION_C_API void onion_request_builder_add_hop(
-        onion_request_builder_object* builder,
-        const char* ed25519_pubkey,
-        const char* x25519_pubkey) {
-    assert(builder && ed25519_pubkey && x25519_pubkey);
-
-    unbox(builder).add_hop(
-            {session::network::ed25519_pubkey::from_hex({ed25519_pubkey, 64}),
-             session::network::x25519_pubkey::from_hex({x25519_pubkey, 64})});
-}
-
-LIBSESSION_C_API bool onion_request_builder_build(
-        onion_request_builder_object* builder,
-        const unsigned char* payload_in,
-        size_t payload_in_len,
-        unsigned char** payload_out,
-        size_t* payload_out_len,
-        unsigned char* final_x25519_pubkey_out,
-        unsigned char* final_x25519_seckey_out) {
-    assert(builder && payload_in);
-
-    try {
-        auto& unboxed_builder = unbox(builder);
-        auto payload =
-                unboxed_builder.build(session::to_vector(std::span{payload_in, payload_in_len}));
-
-        if (unboxed_builder.final_hop_x25519_keypair) {
-            auto key_pair = unboxed_builder.final_hop_x25519_keypair.value();
-            std::memcpy(final_x25519_pubkey_out, key_pair.first.data(), key_pair.first.size());
-            std::memcpy(final_x25519_seckey_out, key_pair.second.data(), key_pair.second.size());
-        } else {
-            throw std::runtime_error{"Final keypair not generated"};
-        }
-
-        *payload_out = static_cast<unsigned char*>(malloc(payload.size()));
-        *payload_out_len = payload.size();
-        std::memcpy(*payload_out, payload.data(), payload.size());
-
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-}

@@ -1,4 +1,3 @@
-#include <session/session_encrypt.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <session/blinding.hpp>
@@ -342,28 +341,6 @@ TEST_CASE("Session ONS response decryption", "[session-ons][decrypt]") {
     CHECK(decrypt_ons_response(name, ciphertext_legacy, std::nullopt) ==
           "05d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
     CHECK_THROWS(decrypt_ons_response(name, to_span("invalid"), nonce));
-}
-
-TEST_CASE("Session ONS response decryption C API", "[session-ons][session_decrypt_ons_response]") {
-    using namespace session;
-
-    auto name = "test\0";
-    auto ciphertext =
-            "3575802dd9bfea72672a208840f37ca289ceade5d3ffacabe2d231f109d204329fc33e28c33"
-            "1580d9a8c9b8a64cacfec97"_hex_u;
-    auto ciphertext_legacy =
-            "dbd4bc89bd2c9e5322fd9f4cadcaa66a0c38f15d0c927a86cc36e895fe1f3c532a3958d972563f52ca858e94eec22dc360"_hex_u;
-    auto nonce = "00112233445566778899aabbccddeeff00ffeeddccbbaa99"_hex_u;
-
-    char ons1[67];
-    CHECK(session_decrypt_ons_response(
-            name, ciphertext.data(), ciphertext.size(), nonce.data(), ons1));
-    CHECK(ons1 == "05d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72"sv);
-
-    char ons2[67];
-    CHECK(session_decrypt_ons_response(
-            name, ciphertext_legacy.data(), ciphertext_legacy.size(), nullptr, ons2));
-    CHECK(ons2 == "05d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72"sv);
 }
 
 TEST_CASE("Session push notification decryption", "[session-notification][decrypt]") {

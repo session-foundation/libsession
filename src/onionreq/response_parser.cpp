@@ -8,11 +8,8 @@
 #include <session/format.hpp>
 #include <stdexcept>
 
-#include "session/export.h"
-#include "session/onionreq/builder.h"
 #include "session/onionreq/builder.hpp"
 #include "session/onionreq/hop_encryption.hpp"
-#include "session/onionreq/response_parser.h"
 #include "session/util.hpp"
 
 using namespace session;
@@ -156,72 +153,3 @@ DecryptedResponse ResponseParser::_decrypt_v4_response(const std::string& respon
 }
 
 }  // namespace session::onionreq
-
-extern "C" {
-
-LIBSESSION_C_API bool onion_request_decrypt(
-        const unsigned char* ciphertext_,
-        size_t ciphertext_len,
-        ENCRYPT_TYPE enc_type_,
-        unsigned char* destination_x25519_pubkey,
-        unsigned char* final_x25519_pubkey,
-        unsigned char* final_x25519_seckey,
-        unsigned char** plaintext_out,
-        size_t* plaintext_out_len) {
-    assert(ciphertext_ && destination_x25519_pubkey && final_x25519_pubkey && final_x25519_seckey &&
-           ciphertext_len > 0);
-
-    try {
-        auto enc_type = session::onionreq::EncryptType::xchacha20;
-
-        switch (enc_type_) {
-            case ENCRYPT_TYPE::ENCRYPT_TYPE_AES_GCM:
-                enc_type = session::onionreq::EncryptType::aes_gcm;
-                break;
-
-            case ENCRYPT_TYPE::ENCRYPT_TYPE_X_CHA_CHA_20:
-                enc_type = session::onionreq::EncryptType::xchacha20;
-                break;
-
-            default:
-                throw std::runtime_error{
-                        "Invalid decryption type {}"_format(static_cast<int>(enc_type_))};
-        }
-
-        session::onionreq::HopEncryption d{
-                session::network::x25519_seckey::from_bytes(to_byte_span<32>(final_x25519_seckey)),
-                session::network::x25519_pubkey::from_bytes(to_byte_span<32>(final_x25519_pubkey)),
-                false};
-
-        std::vector<std::byte> result;
-        std::vector<std::byte> ciphertext{to_vector(to_byte_span(ciphertext_, ciphertext_len))};
-
-        // FIXME: The legacy PN server doesn't support 'xchacha20' onion requests so would return an
-        // error encrypted with 'aes_gcm' so try to decrypt in case that is what happened - this
-        // workaround can be removed once the legacy PN server is removed
-        try {
-            result = d.decrypt(
-                    enc_type,
-                    ciphertext,
-                    session::network::x25519_pubkey::from_bytes(
-                            to_byte_span<32>(destination_x25519_pubkey)));
-        } catch (...) {
-            if (enc_type == session::onionreq::EncryptType::xchacha20)
-                result = d.decrypt(
-                        session::onionreq::EncryptType::aes_gcm,
-                        ciphertext,
-                        session::network::x25519_pubkey::from_bytes(
-                                to_byte_span<32>(destination_x25519_pubkey)));
-            else
-                return false;
-        }
-
-        *plaintext_out = static_cast<unsigned char*>(malloc(result.size()));
-        *plaintext_out_len = result.size();
-        std::memcpy(*plaintext_out, result.data(), result.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-}

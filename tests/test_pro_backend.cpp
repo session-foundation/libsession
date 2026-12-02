@@ -1,6 +1,5 @@
 #include <oxenc/base64.h>
 #include <oxenc/hex.h>
-#include <session/pro_backend.h>
 #include <sodium.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,623 +14,276 @@ using namespace session::pro_backend;
 // NOTE: This is defined in main.cpp because it accepts a value from the CLI
 extern std::string g_test_pro_backend_dev_server_url;
 
-static bool span_u8_equals(span_u8 s, std::string_view str) {
-    return std::string_view{reinterpret_cast<const char*>(s.data), s.size} == str;
-}
-TEST_CASE("Pro Backend C API", "[pro_backend]") {
-    // Setup: Generate keys and payment token hash
-    cbytes32 master_pubkey = {};
-    cbytes64 master_privkey = {};
-    crypto_sign_ed25519_keypair(master_pubkey.data, master_privkey.data);
+TEST_CASE("Pro Backend response parsing", "[pro_backend]") {
+    auto [master_pubkey, master_privkey] = ed25519::keypair();
+    auto [rotating_pubkey, rotating_privkey] = ed25519::keypair();
 
-    cbytes32 rotating_pubkey = {};
-    cbytes64 rotating_privkey = {};
-    crypto_sign_ed25519_keypair(rotating_pubkey.data, rotating_privkey.data);
+    int64_t unix_ts = 1698765432;  // Arbitrary timestamp (unix epoch seconds)
 
-    {
-        int64_t unix_ts = 1698765432;  // Arbitrary timestamp (unix epoch seconds)
+    // Opaque, backend-owned payment identifier as it appears on a payment item (§5.2): the client
+    // stores and compares it for equality but never parses it.
+    std::string fake_payment_id = "DEV.opaque-payment-id-0123456789";
 
-        // Opaque, backend-owned payment identifier as it appears on a payment item (§5.2): the
-        // client stores and compares it for equality but never parses it.
-        std::string fake_payment_id = "DEV.opaque-payment-id-0123456789";
+    SECTION("parse_pro_proof") {
+        b32 fake_revocation_tag;
+        randombytes_buf(fake_revocation_tag.data(), fake_revocation_tag.size());
 
-        SECTION("session_pro_backend_generate_pro_proof_request_build") {
-            auto result = session_pro_backend_generate_pro_proof_request_build(
-                    master_privkey.data,
-                    sizeof(master_privkey.data),
-                    rotating_privkey.data,
-                    sizeof(rotating_privkey.data),
-                    unix_ts);
-            {
-                scope_exit result_free{[&]() { session_pro_backend_request_free(&result); }};
-                REQUIRE(result.success);
-                REQUIRE(result.data.size > 0);
+        // Any 64 bytes do for the signature: parsing does not verify it.
+        nlohmann::json j;
+        j["status"] = "ok";
+        j["result"] = {
+                {"expiry_ts", unix_ts},
+                {"revocation_tag", oxenc::to_hex(fake_revocation_tag)},
+                {"rotating_pkey", oxenc::to_hex(rotating_pubkey)},
+                {"sig", oxenc::to_hex(master_privkey)},
+                {"account_expiry_ts", unix_ts + 90 * 24 * 3600},
+                {"account_grace_period_duration", 14 * 24 * 3600},
+                {"account_auto_renewing", true}};
 
-                auto cpp = pro_proof_request(
-                        master_privkey.data,
-                        rotating_privkey.data,
-                        session::as_sys_seconds(unix_ts));
-                REQUIRE(std::string_view(result.endpoint) == cpp.endpoint);
-                REQUIRE(cpp.endpoint == SESSION_PRO_BACKEND_GENERATE_PRO_PROOF_ENDPOINT);
-                REQUIRE(span_u8_equals(result.data, cpp.data));
-            }
-            REQUIRE(result.data.data == nullptr);
+        auto result_cpp = parse_pro_proof(j.dump());
+        REQUIRE(result_cpp);
+        CHECK(result_cpp.status == ResponseStatus::Ok);
+        CHECK_FALSE(result_cpp.error);
+        CHECK(result_cpp.proof.expiry_at == session::as_sys_seconds(unix_ts));
+        CHECK(result_cpp.proof.revocation_tag == fake_revocation_tag);
+        CHECK(result_cpp.proof.rotating_pubkey == rotating_pubkey);
+        CHECK(std::ranges::equal(result_cpp.proof.sig, master_privkey));
 
-            // Invalid rotating key size
-            result = session_pro_backend_generate_pro_proof_request_build(
-                    master_privkey.data,
-                    sizeof(master_privkey.data),
-                    rotating_privkey.data,
-                    sizeof(rotating_privkey.data) - 1,
-                    unix_ts);
-            REQUIRE(!result.success);
-            REQUIRE(result.error_count > 0);
+        // account_expiry_ts (advisory, unsigned) is distinct from the proof's own expiry_ts.
+        REQUIRE(result_cpp.account_expiry.has_value());
+        CHECK(result_cpp.account_expiry->time_since_epoch().count() == unix_ts + 90 * 24 * 3600);
+
+        // Required on success: a proof response missing it is treated as malformed.
+        nlohmann::json j_no_ae = j;
+        j_no_ae["result"].erase("account_expiry_ts");
+        REQUIRE_THROWS_AS(parse_pro_proof(j_no_ae.dump()), session::parse_error_missing);
+
+        // The two fields that QUALIFY account_expiry_ts; `E + G` is the instant coverage ends.
+        REQUIRE(result_cpp.account_grace_period.count() == 14 * 24 * 3600);
+        REQUIRE(result_cpp.account_auto_renewing);
+        REQUIRE((*result_cpp.account_expiry + result_cpp.account_grace_period)
+                        .time_since_epoch()
+                        .count() == unix_ts + 90 * 24 * 3600 + 14 * 24 * 3600);
+
+        // Absent -> not applicable, defaulting to 0/false: never a throw, and never preserving a
+        // stale value. The backend omits these when grace/renewal don't apply, and a client
+        // refreshes all three together, so absence clears the cached grace/flag rather than
+        // keeping it. A present value is parsed; the other, still-present one is untouched.
+        {
+            nlohmann::json j_no_grace = j;
+            j_no_grace["result"].erase("account_grace_period_duration");
+            auto m = parse_pro_proof(j_no_grace.dump());
+            REQUIRE(static_cast<bool>(m));
+            REQUIRE(m.account_grace_period.count() == 0);
+            REQUIRE(m.account_auto_renewing);
+
+            nlohmann::json j_no_renew = j;
+            j_no_renew["result"].erase("account_auto_renewing");
+            m = parse_pro_proof(j_no_renew.dump());
+            REQUIRE(static_cast<bool>(m));
+            REQUIRE_FALSE(m.account_auto_renewing);
+            REQUIRE(m.account_grace_period.count() == 14 * 24 * 3600);
         }
 
-        SECTION("session_pro_backend_get_pro_revocations_request_build") {
-            auto result = session_pro_backend_get_pro_revocations_request_build(123);
-            {
-                scope_exit result_free{[&]() { session_pro_backend_request_free(&result); }};
-                REQUIRE(result.success);
-                REQUIRE(result.data.size > 0);
+        // A *present* value must still be well-formed: a wrong-typed field is a backend bug, not
+        // "not applicable", so it is a hard parse error rather than a silent default.
+        nlohmann::json j_bad = j;
+        j_bad["result"]["account_auto_renewing"] = 1;  // int, not bool
+        REQUIRE_THROWS_AS(parse_pro_proof(j_bad.dump()), session::parse_error_type);
 
-                auto cpp = revocations_request(123);
-                REQUIRE(std::string_view(result.endpoint) == cpp.endpoint);
-                REQUIRE(cpp.endpoint == SESSION_PRO_BACKEND_GET_PRO_REVOCATIONS_ENDPOINT);
-                REQUIRE(span_u8_equals(result.data, cpp.data));
-            }
-            REQUIRE(result.data.data == nullptr);
-        }
+        // Binary fields are accepted hex- or base64-encoded, padded or not, decoding to the same
+        // bytes. 32 bytes is 64 hex chars, 44 padded base64 or 43 unpadded, so the three are
+        // distinguishable by length alone.
+        nlohmann::json j_b64 = j;
+        j_b64["result"]["revocation_tag"] = oxenc::to_base64(fake_revocation_tag);
+        auto b64_padded = oxenc::to_base64(rotating_pubkey);
+        REQUIRE(b64_padded.size() == 44);
+        j_b64["result"]["rotating_pkey"] = b64_padded;
+        auto b64_unpadded = b64_padded.substr(0, 43);
+        REQUIRE(b64_unpadded.back() != '=');
+        j_b64["result"]["sig"] = oxenc::to_base64(master_privkey);
+        auto enc_cpp = parse_pro_proof(j_b64.dump());
+        REQUIRE(enc_cpp);
+        CHECK(enc_cpp.proof.revocation_tag == fake_revocation_tag);
+        CHECK(enc_cpp.proof.rotating_pubkey == rotating_pubkey);
 
-        SECTION("session_pro_backend_get_pro_status_request_build") {
-            auto result = session_pro_backend_get_pro_status_request_build(
-                    master_privkey.data, sizeof(master_privkey.data), unix_ts);
-            {
-                scope_exit result_free{[&]() { session_pro_backend_request_free(&result); }};
-                REQUIRE(result.success);
-                REQUIRE(result.data.size > 0);
+        // An unpadded value of the same field decodes identically.
+        nlohmann::json j_b64u = j_b64;
+        j_b64u["result"]["rotating_pkey"] = b64_unpadded;
+        auto unpadded_cpp = parse_pro_proof(j_b64u.dump());
+        REQUIRE(unpadded_cpp);
+        CHECK(unpadded_cpp.proof.rotating_pubkey == rotating_pubkey);
 
-                auto cpp =
-                        pro_status_request(master_privkey.data, session::as_sys_seconds(unix_ts));
-                REQUIRE(std::string_view(result.endpoint) == cpp.endpoint);
-                REQUIRE(cpp.endpoint == SESSION_PRO_BACKEND_GET_PRO_STATUS_ENDPOINT);
-                REQUIRE(span_u8_equals(result.data, cpp.data));
-            }
-            REQUIRE(result.data.data == nullptr);
+        // A length matching neither encoding is rejected, naming the field.
+        nlohmann::json j_short = j;
+        j_short["result"]["revocation_tag"] = oxenc::to_hex(fake_revocation_tag).substr(2);
+        REQUIRE_THROWS_AS(parse_pro_proof(j_short.dump()), session::parse_error_key);
 
-            // Invalid key size
-            result = session_pro_backend_get_pro_status_request_build(
-                    master_privkey.data, sizeof(master_privkey.data) - 1, unix_ts);
-            REQUIRE(!result.success);
-            REQUIRE(result.error_count > 0);
-        }
+        // The non-auto-renewing account: a genuine zero grace, and `E + 0 == E`.
+        nlohmann::json j_false = j;
+        j_false["result"]["account_grace_period_duration"] = 0;
+        j_false["result"]["account_auto_renewing"] = false;
+        auto f_cpp = parse_pro_proof(j_false.dump());
+        REQUIRE_FALSE(f_cpp.account_auto_renewing);
+        REQUIRE(f_cpp.account_grace_period.count() == 0);
 
-        SECTION("session_pro_backend_get_payment_details_request_build") {
-            auto result = session_pro_backend_get_payment_details_request_build(
-                    master_privkey.data, sizeof(master_privkey.data), unix_ts, 100, "");
-            {
-                scope_exit result_free{[&]() { session_pro_backend_request_free(&result); }};
-                REQUIRE(result.success);
-                REQUIRE(result.data.size > 0);
+        // It also rides a subscription_expired failure, carrying the same three account fields so
+        // the client refreshes all of them without a separate status call. A lapse can still be
+        // auto-renewing: the store keeps retrying the renewal past the grace window, so
+        // subscription_expired does NOT imply grace 0 / not-renewing -- the parser must surface
+        // whatever the backend sent, never assume defaults.
+        nlohmann::json j_exp;
+        j_exp["status"] = "fail";
+        j_exp["error_code"] = "subscription_expired";
+        j_exp["error"] = "expired";
+        j_exp["account_expiry_ts"] = unix_ts - 24 * 3600;
+        j_exp["account_grace_period_duration"] = 14 * 24 * 3600;
+        j_exp["account_auto_renewing"] = true;
+        auto exp = parse_pro_proof(j_exp.dump());
+        REQUIRE(exp.error_code == "subscription_expired");
+        REQUIRE(exp.account_expiry.has_value());
+        REQUIRE(exp.account_expiry->time_since_epoch().count() == unix_ts - 24 * 3600);
+        REQUIRE(exp.account_grace_period.count() == 14 * 24 * 3600);
+        REQUIRE(exp.account_auto_renewing);
 
-                auto cpp = payment_details_request(
-                        master_privkey.data, session::as_sys_seconds(unix_ts), 100, "");
-                REQUIRE(std::string_view(result.endpoint) == cpp.endpoint);
-                REQUIRE(cpp.endpoint == SESSION_PRO_BACKEND_GET_PAYMENT_DETAILS_ENDPOINT);
-                REQUIRE(span_u8_equals(result.data, cpp.data));
+        // An account-less failure (not_subscribed here; likewise revoked, protocol/transport
+        // errors) carries none of the three, so grace/renewal read as their truthful "not
+        // applicable" defaults of 0 / false -- always definite and safe to read, so a client
+        // refreshing config from them clears a stale grace/flag rather than being told to preserve
+        // one.  Nor does it carry a horizon.
+        nlohmann::json j_ns;
+        j_ns["status"] = "fail";
+        j_ns["error_code"] = "not_subscribed";
+        j_ns["error"] = "no";
+        auto ns = parse_pro_proof(j_ns.dump());
+        REQUIRE_FALSE(static_cast<bool>(ns));
+        REQUIRE(ns.error_code == "not_subscribed");
+        REQUIRE(ns.account_grace_period.count() == 0);
+        REQUIRE_FALSE(ns.account_auto_renewing);
+        REQUIRE_FALSE(ns.account_expiry.has_value());
 
-                // A NULL cursor is equivalent to the empty (newest-page) cursor.
-                auto result_null = session_pro_backend_get_payment_details_request_build(
-                        master_privkey.data, sizeof(master_privkey.data), unix_ts, 100, nullptr);
-                scope_exit result_null_free{
-                        [&]() { session_pro_backend_request_free(&result_null); }};
-                REQUIRE(result_null.success);
-                REQUIRE(span_u8_equals(result_null.data, cpp.data));
-            }
-            REQUIRE(result.data.data == nullptr);
+        CHECK_THROWS_AS(parse_pro_proof("{invalid}"), session::parse_error);
+    }
 
-            // Invalid key size
-            result = session_pro_backend_get_payment_details_request_build(
-                    master_privkey.data, sizeof(master_privkey.data) - 1, unix_ts, 100, "");
-            REQUIRE(!result.success);
-            REQUIRE(result.error_count > 0);
-        }
+    SECTION("parse_revocations") {
+        b32 fake_revocation_tag;
+        randombytes_buf(fake_revocation_tag.data(), fake_revocation_tag.size());
 
-        SECTION("session_pro_backend_pro_proof_response_parse") {
-            b32 fake_revocation_tag;
-            randombytes_buf(fake_revocation_tag.data(), fake_revocation_tag.size());
+        nlohmann::json j;
+        j["status"] = "ok";
+        j["result"]["ticket"] = 123;
+        j["result"]["retry_in"] = 3600;
+        j["result"]["retain_for"] = 2592000;
+        j["result"]["items"] = nlohmann::json::array();
+        auto obj = nlohmann::json::object();
+        obj["effective_ts"] = unix_ts;
+        obj["revocation_tag"] = oxenc::to_hex(fake_revocation_tag);
+        j["result"]["items"].push_back(obj);
 
-            nlohmann::json j;
-            j["status"] = "ok";
-            j["result"] = {
-                    {"expiry_ts", unix_ts},
-                    {"revocation_tag", oxenc::to_hex(fake_revocation_tag)},
-                    {"rotating_pkey", oxenc::to_hex(rotating_pubkey.data)},
-                    {"sig", oxenc::to_hex(master_privkey.data)},
-                    {"account_expiry_ts", unix_ts + 90 * 24 * 3600},
-                    {"account_grace_period_duration", 14 * 24 * 3600},
-                    {"account_auto_renewing", true}};
-            std::string json = j.dump();
+        auto result = parse_revocations(j.dump());
+        REQUIRE(result);
+        CHECK_FALSE(result.error);
+        CHECK(result.ticket == 123);
+        CHECK(result.retry_in == 3600s);
+        CHECK(result.retain_for == 2592000s);
+        REQUIRE(result.items.size() == 1);
+        CHECK(result.items[0].effective_at == session::as_sys_seconds(unix_ts));
+        CHECK(result.items[0].revocation_tag == fake_revocation_tag);
 
-            // Valid JSON
-            session_pro_backend_pro_proof_response result =
-                    session_pro_backend_pro_proof_response_parse(json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_pro_proof_response_free(&result); }};
+        CHECK_THROWS_AS(parse_revocations("{invalid}"), session::parse_error);
+    }
 
-                if (result.header.error)
-                    INFO(result.header.error);
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error == nullptr);
-                REQUIRE(result.proof.expiry_ts == unix_ts);
-                REQUIRE(std::memcmp(
-                                result.proof.revocation_tag.data,
-                                fake_revocation_tag.data(),
-                                fake_revocation_tag.size()) == 0);
-                REQUIRE(std::memcmp(
-                                result.proof.rotating_pubkey.data,
-                                rotating_pubkey.data,
-                                sizeof(rotating_pubkey.data)) == 0);
-                REQUIRE(std::memcmp(
-                                result.proof.sig.data,
-                                master_privkey.data,
-                                sizeof(master_privkey.data)) == 0);
+    // A single payment item (shared by the get-pro-status latest_payment and the
+    // get-payment-details items[] tests). purchased_ts/revoked_ts are floats on the wire
+    // (sub-second precision); the rest are whole-second integers.
+    auto make_payment_item = [&](std::string payment_id) {
+        return nlohmann::json{
+                {"status", "redeemed"},
+                {"plan", "1m"},
+                {"payment_provider", PAYMENT_PROVIDER_GOOGLE_PLAY},
+                {"auto_renewing", false},
+                {"purchased_ts", unix_ts - 3600 + 0.5},
+                {"expiry_ts", unix_ts},
+                {"grace_period_duration", 1001},
+                {"platform_refund_expiry_ts", unix_ts + 1},
+                {"revoked_ts", unix_ts + 3600 + 0.75},
+                {"payment_id", std::move(payment_id)}};
+    };
+    auto check_payment_item = [&](const ProPaymentItem& item, std::string_view payment_id) {
+        const auto ts = session::as_sys_seconds(unix_ts);
+        CHECK(item.status == "redeemed");
+        CHECK(item.plan.count == 1);
+        CHECK(item.plan.unit == ProPlanUnit::month);
+        CHECK(item.payment_provider == PAYMENT_PROVIDER_GOOGLE_PLAY);
+        CHECK_FALSE(item.auto_renewing);
+        // Sub-second precision preserved through sys_ms
+        CHECK(item.purchased_at == ts - 3600s + 500ms);
+        CHECK(item.expiry_at == ts);
+        CHECK(item.grace_period_duration == 1001s);
+        CHECK(item.platform_refund_expiry_at == ts + 1s);
+        CHECK(item.revoked_at == ts + 3600s + 750ms);
+        CHECK(item.payment_id == payment_id);
+    };
 
-                // Here we also create the CPP version, we will run the conversion functions into
-                // pro proofs (both C and CPP variants) and then compare the two structures to make
-                // sure the conversion functions are sound.
-                auto result_cpp = parse_pro_proof(json);
+    SECTION("parse_pro_status") {
+        nlohmann::json j;
+        j["status"] = "ok";
+        j["result"] = {
+                {"user_status", "expired"},
+                {"auto_renewing", true},
+                {"expiry_ts", unix_ts + 2},
+                {"grace_period_duration", 1000},
+                {"latest_payment", make_payment_item(fake_payment_id)}};
 
-                // Validate C and CPP variants
-                REQUIRE(std::memcmp(
-                                result.proof.revocation_tag.data,
-                                result_cpp.proof.revocation_tag.data(),
-                                result_cpp.proof.revocation_tag.size()) == 0);
-                REQUIRE(std::memcmp(
-                                result.proof.rotating_pubkey.data,
-                                result_cpp.proof.rotating_pubkey.data(),
-                                result_cpp.proof.rotating_pubkey.size()) == 0);
-                REQUIRE(result.proof.expiry_ts ==
-                        result_cpp.proof.expiry_at.time_since_epoch().count());
-                REQUIRE(std::memcmp(
-                                result.proof.sig.data,
-                                result_cpp.proof.sig.data(),
-                                result_cpp.proof.sig.size()) == 0);
+        auto result = parse_pro_status(j.dump());
+        REQUIRE(result);
+        CHECK_FALSE(result.error);
+        CHECK(result.user_status == "expired");
+        CHECK(result.auto_renewing);
+        CHECK(result.grace_period_duration == 1000s);
+        CHECK(result.expiry_at == session::as_sys_seconds(unix_ts + 2));
+        REQUIRE(result.latest_payment);
+        check_payment_item(*result.latest_payment, fake_payment_id);
 
-                // account_expiry_ts (advisory, unsigned): surfaced by both the C and C++ parses,
-                // and distinct from the proof's own expiry_ts.
-                REQUIRE(result.account_expiry_ts == unix_ts + 90 * 24 * 3600);
-                REQUIRE(result_cpp.account_expiry.has_value());
-                REQUIRE(result_cpp.account_expiry->time_since_epoch().count() ==
-                        result.account_expiry_ts);
+        // A null latest_payment (account with no payments)
+        j["result"]["latest_payment"] = nullptr;
+        auto result_empty = parse_pro_status(j.dump());
+        REQUIRE(result_empty);
+        CHECK_FALSE(result_empty.latest_payment);
 
-                // Required on success: a proof response missing it is treated as malformed.
-                nlohmann::json j_no_ae = j;
-                j_no_ae["result"].erase("account_expiry_ts");
-                REQUIRE_THROWS_AS(parse_pro_proof(j_no_ae.dump()), session::parse_error_missing);
+        CHECK_THROWS_AS(parse_pro_status("{invalid}"), session::parse_error);
+    }
 
-                // The two fields that QUALIFY account_expiry_ts: both surface through the C and
-                // C++ parses, and `E + G` is the instant coverage ends.
-                REQUIRE(result_cpp.account_grace_period.count() == 14 * 24 * 3600);
-                REQUIRE(result_cpp.account_auto_renewing);
-                REQUIRE((*result_cpp.account_expiry + result_cpp.account_grace_period)
-                                .time_since_epoch()
-                                .count() == unix_ts + 90 * 24 * 3600 + 14 * 24 * 3600);
-                REQUIRE(result.account_grace_period_duration == 14 * 24 * 3600);
-                REQUIRE(result.account_auto_renewing);
+    SECTION("parse_payment_details") {
+        nlohmann::json j;
+        j["status"] = "ok";
+        j["result"] = {
+                {"payments_total", 3},
+                {"items", nlohmann::json::array({make_payment_item(fake_payment_id)})},
+                {"next_cursor", "opaque-cursor-token"}};
 
-                // Absent -> not applicable, defaulting to 0/false: never a throw, and never
-                // preserving a stale value. The backend omits these when grace/renewal don't apply,
-                // and a client refreshes all three together, so absence clears the cached
-                // grace/flag rather than keeping it. A present value is parsed; the other,
-                // still-present one is untouched.
-                {
-                    nlohmann::json j_no_grace = j;
-                    j_no_grace["result"].erase("account_grace_period_duration");
-                    auto m = parse_pro_proof(j_no_grace.dump());
-                    REQUIRE(static_cast<bool>(m));
-                    REQUIRE(m.account_grace_period.count() == 0);
-                    REQUIRE(m.account_auto_renewing);
+        // Valid page with a cursor
+        auto result = parse_payment_details(j.dump());
+        REQUIRE(result);
+        CHECK_FALSE(result.error);
+        CHECK(result.payments_total == 3);
+        REQUIRE(result.items.size() == 1);
+        check_payment_item(result.items[0], fake_payment_id);
+        CHECK(result.next_cursor == "opaque-cursor-token");
 
-                    nlohmann::json j_no_renew = j;
-                    j_no_renew["result"].erase("account_auto_renewing");
-                    m = parse_pro_proof(j_no_renew.dump());
-                    REQUIRE(static_cast<bool>(m));
-                    REQUIRE_FALSE(m.account_auto_renewing);
-                    REQUIRE(m.account_grace_period.count() == 14 * 24 * 3600);
-                }
+        // End-of-data: null next_cursor, and payment_id is opaque so a different provider's value
+        // passes through unchanged.
+        j["result"]["items"][0]["payment_provider"] = PAYMENT_PROVIDER_STF;
+        j["result"]["items"][0]["payment_id"] = "stf-opaque-id";
+        j["result"]["next_cursor"] = nullptr;
+        auto result_end = parse_payment_details(j.dump());
+        REQUIRE(result_end);
+        REQUIRE(result_end.items.size() == 1);
+        CHECK(result_end.items[0].payment_provider == PAYMENT_PROVIDER_STF);
+        CHECK(result_end.items[0].payment_id == "stf-opaque-id");
+        CHECK_FALSE(result_end.next_cursor);  // end-of-data
 
-                // A *present* value must still be well-formed: a wrong-typed field is a backend
-                // bug, not "not applicable", so it is a hard parse error rather than a silent
-                // default.
-                nlohmann::json j_bad = j;
-                j_bad["result"]["account_auto_renewing"] = 1;  // int, not bool
-                REQUIRE_THROWS_AS(parse_pro_proof(j_bad.dump()), session::parse_error_type);
-
-                // Binary fields are accepted hex- or base64-encoded, padded or not, decoding to
-                // the same bytes. 32 bytes is 64 hex chars, 44 padded base64 or 43 unpadded, so
-                // the three are distinguishable by length alone.
-                nlohmann::json j_b64 = j;
-                j_b64["result"]["revocation_tag"] = oxenc::to_base64(fake_revocation_tag);
-                auto b64_padded = oxenc::to_base64(rotating_pubkey.data);
-                REQUIRE(b64_padded.size() == 44);
-                j_b64["result"]["rotating_pkey"] = b64_padded;
-                auto b64_unpadded = b64_padded.substr(0, 43);
-                REQUIRE(b64_unpadded.back() != '=');
-                j_b64["result"]["sig"] = oxenc::to_base64(master_privkey.data);
-                auto enc_cpp = parse_pro_proof(j_b64.dump());
-                REQUIRE(enc_cpp);
-                CHECK(enc_cpp.proof.revocation_tag == fake_revocation_tag);
-                CHECK(std::memcmp(
-                              enc_cpp.proof.rotating_pubkey.data(),
-                              rotating_pubkey.data,
-                              sizeof(rotating_pubkey.data)) == 0);
-
-                // An unpadded value of the same field decodes identically.
-                nlohmann::json j_b64u = j_b64;
-                j_b64u["result"]["rotating_pkey"] = b64_unpadded;
-                auto unpadded_cpp = parse_pro_proof(j_b64u.dump());
-                REQUIRE(unpadded_cpp);
-                CHECK(std::memcmp(
-                              unpadded_cpp.proof.rotating_pubkey.data(),
-                              rotating_pubkey.data,
-                              sizeof(rotating_pubkey.data)) == 0);
-
-                // A length matching neither encoding is rejected, naming the field.
-                nlohmann::json j_short = j;
-                j_short["result"]["revocation_tag"] = oxenc::to_hex(fake_revocation_tag).substr(2);
-                REQUIRE_THROWS_AS(parse_pro_proof(j_short.dump()), session::parse_error_key);
-
-                // The non-auto-renewing account: a genuine zero grace, and `E + 0 == E`.
-                nlohmann::json j_false = j;
-                j_false["result"]["account_grace_period_duration"] = 0;
-                j_false["result"]["account_auto_renewing"] = false;
-                auto f_cpp = parse_pro_proof(j_false.dump());
-                REQUIRE_FALSE(f_cpp.account_auto_renewing);
-                REQUIRE(f_cpp.account_grace_period.count() == 0);
-
-                // It also rides a subscription_expired failure, carrying the same three account
-                // fields so the client refreshes all of them without a separate status call. A
-                // lapse can still be auto-renewing: the store keeps retrying the renewal past the
-                // grace window, so subscription_expired does NOT imply grace 0 / not-renewing --
-                // the parser must surface whatever the backend sent, never assume defaults.
-                nlohmann::json j_exp;
-                j_exp["status"] = "fail";
-                j_exp["error_code"] = "subscription_expired";
-                j_exp["error"] = "expired";
-                j_exp["account_expiry_ts"] = unix_ts - 24 * 3600;
-                j_exp["account_grace_period_duration"] = 14 * 24 * 3600;
-                j_exp["account_auto_renewing"] = true;
-                auto exp = parse_pro_proof(j_exp.dump());
-                REQUIRE(exp.error_code == "subscription_expired");
-                REQUIRE(exp.account_expiry.has_value());
-                REQUIRE(exp.account_expiry->time_since_epoch().count() == unix_ts - 24 * 3600);
-                REQUIRE(exp.account_grace_period.count() == 14 * 24 * 3600);
-                REQUIRE(exp.account_auto_renewing);
-
-                // An account-less failure (not_subscribed here; likewise revoked,
-                // protocol/transport errors) carries none of the three, so grace/renewal read as
-                // their truthful "not applicable" defaults of 0 / false -- always definite and safe
-                // to read, so a client refreshing config from them clears a stale grace/flag rather
-                // than being told to preserve one.
-                {
-                    nlohmann::json j_fail;
-                    j_fail["status"] = "fail";
-                    j_fail["error_code"] = "not_subscribed";
-                    j_fail["error"] = "no";
-                    auto fail = parse_pro_proof(j_fail.dump());
-                    REQUIRE_FALSE(static_cast<bool>(fail));
-                    REQUIRE(fail.account_grace_period.count() == 0);
-                    REQUIRE_FALSE(fail.account_auto_renewing);
-                }
-
-                // Other failures (e.g. not_subscribed) carry no horizon.
-                nlohmann::json j_ns;
-                j_ns["status"] = "fail";
-                j_ns["error_code"] = "not_subscribed";
-                j_ns["error"] = "no";
-                auto ns = parse_pro_proof(j_ns.dump());
-                REQUIRE(ns.error_code == "not_subscribed");
-                REQUIRE_FALSE(ns.account_expiry.has_value());
-            }
-
-            // After freeing
-            REQUIRE(result.header.internal_ == nullptr);
-            REQUIRE(result.header.error == nullptr);
-            REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-
-            // Invalid JSON
-            json = "{invalid}";
-            result = session_pro_backend_pro_proof_response_parse(json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_pro_proof_response_free(&result); }};
-                REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error_code != nullptr);
-                REQUIRE(result.header.error_code != nullptr);
-            }
-
-            // After freeing
-            session_pro_backend_pro_proof_response_free(&result);
-            REQUIRE(result.header.internal_ == nullptr);
-
-            // Null JSON
-            result = session_pro_backend_pro_proof_response_parse(nullptr, 0);
-            REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-            REQUIRE(result.header.error_code != nullptr);
-            REQUIRE(result.header.error_code != nullptr);
-
-            // No need to free, as errors point to static memory
-        }
-
-        SECTION("session_pro_backend_get_pro_revocations_response_parse") {
-            nlohmann::json j;
-            j["status"] = "ok";
-            j["result"]["ticket"] = 123;
-            j["result"]["retry_in"] = 3600;
-            j["result"]["retain_for"] = 2592000;
-            j["result"]["items"] = nlohmann::json::array();
-
-            b32 fake_revocation_tag;
-            randombytes_buf(fake_revocation_tag.data(), fake_revocation_tag.size());
-
-            auto obj = nlohmann::json::object();
-            obj["effective_ts"] = unix_ts;
-            obj["revocation_tag"] = oxenc::to_hex(fake_revocation_tag);
-            j["result"]["items"].push_back(obj);
-
-            std::string json = j.dump();
-
-            // Valid JSON
-            auto result = session_pro_backend_get_pro_revocations_response_parse(
-                    json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_pro_revocations_response_free(&result); }};
-                if (result.header.error)
-                    INFO(result.header.error);
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error == nullptr);
-                REQUIRE(result.ticket == 123);
-                REQUIRE(result.retry_in == 3600);
-                REQUIRE(result.retain_for == 2592000);
-                REQUIRE(result.items_count == 1);
-                REQUIRE(result.items != nullptr);
-                REQUIRE(result.items[0].effective_ts == unix_ts);
-                REQUIRE(std::memcmp(
-                                result.items[0].revocation_tag,
-                                fake_revocation_tag.data(),
-                                fake_revocation_tag.size()) == 0);
-            }
-
-            // After freeeing
-            REQUIRE(result.header.internal_ == nullptr);
-            REQUIRE(result.items == nullptr);
-            REQUIRE(result.items_count == 0);
-
-            // Invalid JSON
-            json = "{invalid}";
-            {
-                result = session_pro_backend_get_pro_revocations_response_parse(
-                        json.data(), json.size());
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_pro_revocations_response_free(&result); }};
-                REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error_code != nullptr);
-                REQUIRE(result.header.error_code != nullptr);
-            }
-
-            // After freeing
-            REQUIRE(result.header.internal_ == nullptr);
-
-            // Null JSON
-            result = session_pro_backend_get_pro_revocations_response_parse(nullptr, 0);
-            REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-            REQUIRE(result.header.error_code != nullptr);
-            REQUIRE(result.header.error_code != nullptr);
-        }
-
-        // A single payment item (shared by the get-pro-status latest_payment and the
-        // get-payment-details items[] tests). purchased_ts/revoked_ts are floats on the wire
-        // (sub-second precision); the rest are whole-second integers.
-        auto make_payment_item = [&](std::string payment_id) {
-            return nlohmann::json{
-                    {"status", "redeemed"},
-                    {"plan", "1m"},
-                    {"payment_provider", SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_GOOGLE_PLAY},
-                    {"auto_renewing", false},
-                    {"purchased_ts", unix_ts - 3600 + 0.5},
-                    {"expiry_ts", unix_ts},
-                    {"grace_period_duration", 1001},
-                    {"platform_refund_expiry_ts", unix_ts + 1},
-                    {"revoked_ts", unix_ts + 3600 + 0.75},
-                    {"payment_id", std::move(payment_id)}};
-        };
-        auto check_payment_item = [&](const session_pro_backend_pro_payment_item& item,
-                                      std::string_view payment_id) {
-            REQUIRE(std::string_view(item.status) == "redeemed");
-            REQUIRE(item.plan_count == 1);
-            REQUIRE(item.plan_unit == SESSION_PRO_BACKEND_PLAN_UNIT_MONTH);
-            REQUIRE(std::string_view(item.payment_provider) ==
-                    SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_GOOGLE_PLAY);
-            // Sub-second precision preserved through sys_ms (0.5s = 500ms) round-trips exactly
-            REQUIRE(item.purchased_ts == unix_ts - 3600 + 0.5);
-            REQUIRE(item.expiry_ts == unix_ts);
-            REQUIRE(item.grace_period_duration == 1001);
-            REQUIRE(item.platform_refund_expiry_ts == unix_ts + 1);
-            REQUIRE(item.revoked_ts == unix_ts + 3600 + 0.75);  // 750ms preserved
-            REQUIRE(std::string_view(item.payment_id) == payment_id);
-        };
-
-        SECTION("session_pro_backend_get_pro_status_response_parse") {
-            nlohmann::json j;
-            j["status"] = "ok";
-            j["result"] = {
-                    {"user_status", "expired"},
-                    {"auto_renewing", true},
-                    {"expiry_ts", unix_ts + 2},
-                    {"grace_period_duration", 1000},
-                    {"latest_payment",
-                     make_payment_item(
-                             std::string(fake_payment_id.data(), fake_payment_id.size()))}};
-            std::string json = j.dump();
-
-            // Valid response with a latest payment
-            auto result =
-                    session_pro_backend_get_pro_status_response_parse(json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_pro_status_response_free(&result); }};
-                if (result.header.error)
-                    INFO(result.header.error);
-
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error == nullptr);
-                REQUIRE(std::string_view(result.status) == "expired");
-                REQUIRE(result.auto_renewing == true);
-                REQUIRE(result.grace_period_duration == 1000);
-                REQUIRE(result.expiry_ts == unix_ts + 2);
-                REQUIRE(result.has_latest_payment);
-                check_payment_item(result.latest_payment, fake_payment_id);
-            }
-
-            // A null latest_payment (account with no payments)
-            j["result"]["latest_payment"] = nullptr;
-            json = j.dump();
-            auto result_empty =
-                    session_pro_backend_get_pro_status_response_parse(json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_pro_status_response_free(&result_empty); }};
-                if (result_empty.header.error)
-                    INFO(result_empty.header.error);
-                REQUIRE(result_empty.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result_empty.has_latest_payment == false);
-            }
-
-            // After freeing
-            REQUIRE(result.header.internal_ == nullptr);
-
-            // Invalid JSON
-            json = "{invalid}";
-            result = session_pro_backend_get_pro_status_response_parse(json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_pro_status_response_free(&result); }};
-                REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error_code != nullptr);
-            }
-            session_pro_backend_get_pro_status_response_free(&result);
-            REQUIRE(result.header.internal_ == nullptr);
-
-            // Null JSON
-            result = session_pro_backend_get_pro_status_response_parse(nullptr, 0);
-            REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-            REQUIRE(result.header.error_code != nullptr);
-        }
-
-        SECTION("session_pro_backend_get_payment_details_response_parse") {
-            nlohmann::json j;
-            j["status"] = "ok";
-            j["result"] = {
-                    {"payments_total", 3},
-                    {"items",
-                     nlohmann::json::array({make_payment_item(
-                             std::string(fake_payment_id.data(), fake_payment_id.size()))})},
-                    {"next_cursor", "opaque-cursor-token"}};
-            std::string json = j.dump();
-
-            // Valid page with a cursor
-            auto result = session_pro_backend_get_payment_details_response_parse(
-                    json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_payment_details_response_free(&result); }};
-                if (result.header.error)
-                    INFO(result.header.error);
-
-                REQUIRE(result.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error == nullptr);
-                REQUIRE(result.payments_total == 3);
-                REQUIRE(result.items_count == 1);
-                REQUIRE(result.items != nullptr);
-                check_payment_item(result.items[0], fake_payment_id);
-                REQUIRE(result.next_cursor != nullptr);
-                REQUIRE(std::string_view(result.next_cursor) == "opaque-cursor-token");
-            }
-
-            // End-of-data: null next_cursor, and payment_id is opaque so a different provider's
-            // value passes through unchanged.
-            j["result"]["items"][0]["payment_provider"] =
-                    SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_STF;
-            j["result"]["items"][0]["payment_id"] = "stf-opaque-id";
-            j["result"]["next_cursor"] = nullptr;
-            json = j.dump();
-            auto result_end = session_pro_backend_get_payment_details_response_parse(
-                    json.data(), json.size());
-            {
-                scope_exit result_free{[&]() {
-                    session_pro_backend_get_payment_details_response_free(&result_end);
-                }};
-                if (result_end.header.error)
-                    INFO(result_end.header.error);
-                REQUIRE(result_end.header.status == SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(std::string_view(result_end.items[0].payment_provider) ==
-                        SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_STF);
-                REQUIRE(std::string_view(result_end.items[0].payment_id) == "stf-opaque-id");
-                REQUIRE(result_end.next_cursor == nullptr);  // end-of-data
-            }
-
-            // After freeing
-            REQUIRE(result.header.internal_ == nullptr);
-            REQUIRE(result.items == nullptr);
-            REQUIRE(result.items_count == 0);
-
-            // Invalid JSON
-            json = "{invalid}";
-            result = session_pro_backend_get_payment_details_response_parse(
-                    json.data(), json.size());
-            {
-                scope_exit result_free{
-                        [&]() { session_pro_backend_get_payment_details_response_free(&result); }};
-                REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-                REQUIRE(result.header.error_code != nullptr);
-            }
-            session_pro_backend_get_payment_details_response_free(&result);
-            REQUIRE(result.header.internal_ == nullptr);
-
-            // Null JSON
-            result = session_pro_backend_get_payment_details_response_parse(nullptr, 0);
-            REQUIRE(result.header.status != SESSION_PRO_BACKEND_RESPONSE_STATUS_OK);
-            REQUIRE(result.header.error_code != nullptr);
-        }
-
-        SECTION("Memory management edge cases") {
-            // Test freeing null/empty structs
-            session_pro_backend_request to_json = {};
-            session_pro_backend_request_free(&to_json);
-            REQUIRE(to_json.data.data == nullptr);
-            REQUIRE(to_json.data.size == 0);
-
-            session_pro_backend_pro_proof_response proof_response = {};
-            session_pro_backend_pro_proof_response_free(&proof_response);
-            REQUIRE(proof_response.header.internal_ == nullptr);
-
-            session_pro_backend_get_pro_revocations_response rev_response = {};
-            session_pro_backend_get_pro_revocations_response_free(&rev_response);
-            REQUIRE(rev_response.header.internal_ == nullptr);
-
-            session_pro_backend_get_pro_status_response status_response = {};
-            session_pro_backend_get_pro_status_response_free(&status_response);
-            REQUIRE(status_response.header.internal_ == nullptr);
-
-            session_pro_backend_get_payment_details_response pay_response = {};
-            session_pro_backend_get_payment_details_response_free(&pay_response);
-            REQUIRE(pay_response.header.internal_ == nullptr);
-        }
+        CHECK_THROWS_AS(parse_payment_details("{invalid}"), session::parse_error);
     }
 }
 
@@ -642,10 +294,6 @@ TEST_CASE("Pro Backend X25519 pubkey matches the converted Ed25519 pubkey", "[pr
     REQUIRE(crypto_sign_ed25519_pk_to_curve25519(
                     converted, reinterpret_cast<const unsigned char*>(PUBKEY.data())) == 0);
     REQUIRE(std::memcmp(converted, PUBKEY_X25519.data(), sizeof(converted)) == 0);
-    // The C export points at the same bytes.
-    REQUIRE(std::memcmp(
-                    SESSION_PRO_BACKEND_PUBKEY_X25519, PUBKEY_X25519.data(), sizeof(converted)) ==
-            0);
 }
 
 TEST_CASE("Pro Backend visible_platforms lists purchasable stores, excludes stf", "[pro_backend]") {
@@ -656,18 +304,11 @@ TEST_CASE("Pro Backend visible_platforms lists purchasable stores, excludes stf"
                 return true;
         return false;
     };
-    REQUIRE(has(platforms, SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_GOOGLE_PLAY));
-    REQUIRE(has(platforms, SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_APP_STORE));
+    REQUIRE(has(platforms, PAYMENT_PROVIDER_GOOGLE_PLAY));
+    REQUIRE(has(platforms, PAYMENT_PROVIDER_APP_STORE));
     // Hidden mechanisms are handled but never listed.
-    REQUIRE_FALSE(has(platforms, SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_STF));
+    REQUIRE_FALSE(has(platforms, PAYMENT_PROVIDER_STF));
     REQUIRE(platforms.size() == 2);
-
-    // The C export returns the same slugs, in the same order (it is derived from the C++ list).
-    size_t count = 0;
-    const char* const* c = session_pro_backend_visible_platforms(&count);
-    REQUIRE(count == platforms.size());
-    for (size_t i = 0; i < count; i++)
-        REQUIRE(std::string_view{c[i]} == platforms[i]);
 }
 
 TEST_CASE("Pro Backend parse_plan_period (closed grammar)", "[pro_backend]") {
@@ -788,23 +429,26 @@ TEST_CASE("Pro backend known-answer vectors", "[pro_backend][pro_kat]") {
 
     SECTION("generate_pro_proof") {
         auto req = pro_proof_request(master_sk, rotating_sk, ts);
-        CHECK(req.endpoint == SESSION_PRO_BACKEND_GENERATE_PRO_PROOF_ENDPOINT);
+        CHECK(req.endpoint == "generate_pro_proof");
         CHECK(sig_covers(req.data, "master_sig", gen_msg_hex, master_pk));
         CHECK(sig_covers(req.data, "rotating_sig", gen_msg_hex, rotating_pk));
     }
     SECTION("get_pro_status") {
         auto req = pro_status_request(master_sk, ts);
-        CHECK(req.endpoint == SESSION_PRO_BACKEND_GET_PRO_STATUS_ENDPOINT);
+        CHECK(req.endpoint == "get_pro_status");
         CHECK(sig_covers(req.data, "master_sig", status_msg_hex, master_pk));
     }
     SECTION("get_payment_details (newest page, empty before)") {
         auto req = payment_details_request(master_sk, ts, 10, "");
-        CHECK(req.endpoint == SESSION_PRO_BACKEND_GET_PAYMENT_DETAILS_ENDPOINT);
+        CHECK(req.endpoint == "get_payment_details");
         CHECK(sig_covers(req.data, "master_sig", details_empty_msg_hex, master_pk));
+    }
+    SECTION("get_pro_revocations") {
+        CHECK(revocations_request(123).endpoint == "get_pro_revocations");
     }
     SECTION("get_payment_details (with cursor)") {
         auto req = payment_details_request(master_sk, ts, 10, "0a1b2c3d4e5f");
-        CHECK(req.endpoint == SESSION_PRO_BACKEND_GET_PAYMENT_DETAILS_ENDPOINT);
+        CHECK(req.endpoint == "get_payment_details");
         CHECK(sig_covers(req.data, "master_sig", details_cursor_msg_hex, master_pk));
     }
     SECTION("pro proof") {
@@ -1098,10 +742,10 @@ TEST_CASE("Pro backend live full flow", "[pro_backend][pro_live]") {
     // Provider under test; the whole flow below re-runs once per SECTION.
     std::string provider;
     SECTION("google_play") {
-        provider = SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_GOOGLE_PLAY;
+        provider = PAYMENT_PROVIDER_GOOGLE_PLAY;
     }
     SECTION("app_store") {
-        provider = SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_APP_STORE;
+        provider = PAYMENT_PROVIDER_APP_STORE;
     }
     INFO("provider=" << provider);
 
@@ -1114,7 +758,7 @@ TEST_CASE("Pro backend live full flow", "[pro_backend][pro_live]") {
 
     // Opaque per-provider payment_id: google is the composite "<token>|<order_id>" (backend splits
     // on the first '|'); app_store is a bare transaction id.
-    std::string payment_id = provider == SESSION_PRO_BACKEND_PAYMENT_PROVIDER_CODE_GOOGLE_PLAY
+    std::string payment_id = provider == PAYMENT_PROVIDER_GOOGLE_PLAY
                                    ? master_hex.substr(0, 16) + "|GPA." + master_hex.substr(16, 12)
                                    : "20000000" + master_hex.substr(0, 10);
 

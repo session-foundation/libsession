@@ -10,16 +10,14 @@
 #include <cstring>
 #include <stdexcept>
 
-#include "session/export.h"
 #include "session/hash.hpp"
 #include "session/util.hpp"
-#include "session/xed25519.h"
 
 namespace session::xed25519 {
 
 using namespace session::literals;
 
-// Internal unsigned char arrays; kept as unsigned char for direct C API use
+// Internal unsigned char arrays, for passing directly to libsodium
 template <size_t N>
 using uchars = std::array<unsigned char, N>;
 
@@ -146,44 +144,3 @@ std::string pubkey(std::string_view curve25519_pubkey) {
 }
 
 }  // namespace session::xed25519
-
-extern "C" {
-
-LIBSESSION_C_API bool session_xed25519_sign(
-        unsigned char* signature,
-        const unsigned char* curve25519_privkey,
-        const unsigned char* msg,
-        size_t msg_len) {
-    assert(signature != NULL);
-    try {
-        auto sig = session::xed25519::sign(
-                std::span<const std::byte, 32>{
-                        reinterpret_cast<const std::byte*>(curve25519_privkey), 32},
-                std::span<const std::byte>{reinterpret_cast<const std::byte*>(msg), msg_len});
-        std::memcpy(signature, sig.data(), sig.size());
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
-LIBSESSION_C_API bool session_xed25519_verify(
-        const unsigned char* signature,
-        const unsigned char* pubkey,
-        const unsigned char* msg,
-        size_t msg_len) {
-    return session::xed25519::verify(
-            std::span<const std::byte, 64>{reinterpret_cast<const std::byte*>(signature), 64},
-            std::span<const std::byte, 32>{reinterpret_cast<const std::byte*>(pubkey), 32},
-            std::span<const std::byte>{reinterpret_cast<const std::byte*>(msg), msg_len});
-}
-
-LIBSESSION_C_API void session_xed25519_pubkey(
-        unsigned char* ed25519_pubkey, const unsigned char* curve25519_pubkey) {
-    assert(ed25519_pubkey != NULL);
-    auto ed_pk = session::xed25519::pubkey(std::span<const std::byte, 32>{
-            reinterpret_cast<const std::byte*>(curve25519_pubkey), 32});
-    std::memcpy(ed25519_pubkey, ed_pk.data(), 32);
-}
-
-}  // extern "C"

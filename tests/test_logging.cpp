@@ -1,5 +1,3 @@
-#include <session/logging.h>
-
 #include <catch2/catch_test_macros.hpp>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
@@ -37,26 +35,10 @@ TEST_CASE("Logging callbacks", "[logging]") {
     log_level_lowerer log_relief_a{log::Level::info, "test.a"};
     log_level_lowerer log_relief_b{log::Level::info, "test.b"};
 
-    SECTION("C++ lambdas") {
-        session::add_logger([&](std::string_view msg) { simple_logs.emplace_back(msg); });
-        session::add_logger([&](auto msg, auto cat, auto level) {
-            full_logs.push_back("{}|{}|{}"_format(cat, level.to_string(), msg));
-        });
-    }
-    SECTION("C function pointers") {
-        session_add_logger_simple(
-                [](const char* msg, size_t msglen) { simple_logs.emplace_back(msg, msglen); });
-        session_add_logger_full([](const char* msg,
-                                   size_t msglen,
-                                   const char* cat,
-                                   size_t cat_len,
-                                   LOG_LEVEL level) {
-            full_logs.push_back("{}|{}|{}"_format(
-                    std::string{cat, cat_len},
-                    oxen::log::to_string(static_cast<log::Level>(level)),
-                    std::string{msg, msglen}));
-        });
-    }
+    session::add_logger([&](std::string_view msg) { simple_logs.emplace_back(msg); });
+    session::add_logger([&](auto msg, auto cat, auto level) {
+        full_logs.push_back("{}|{}|{}"_format(cat, level.to_string(), msg));
+    });
 
     log::critical(log::Cat("test.a"), "abc {}", 21 * 2);
 #if defined(__APPLE__) && defined(__clang__) && (__clang_major__ <= 15)

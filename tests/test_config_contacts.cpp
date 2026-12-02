@@ -1,7 +1,5 @@
 #include <oxenc/endian.h>
 #include <oxenc/hex.h>
-#include <session/config/contacts.h>
-#include <session/session_protocol.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -60,7 +58,7 @@ TEST_CASE("Contacts", "[config][contacts]") {
 
     CHECK_FALSE(contacts.needs_push());
     CHECK_FALSE(contacts.needs_dump());
-    CHECK(std::get<seqno_t>(contacts.push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(contacts.push()) == 0);
 
     c.set_name("Joe");
     c.set_nickname("Joey");
@@ -106,7 +104,7 @@ TEST_CASE("Contacts", "[config][contacts]") {
     session::config::Contacts contacts2{seed, contacts.dump()};
     CHECK_FALSE(contacts2.needs_push());
     CHECK_FALSE(contacts2.needs_dump());
-    CHECK(std::get<seqno_t>(contacts2.push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(contacts2.push()) == 1);
     CHECK_FALSE(contacts.needs_dump());  // Because we just called dump() above, to load up
                                          // contacts2.
 
@@ -141,7 +139,7 @@ TEST_CASE("Contacts", "[config][contacts]") {
     contacts2.confirm_pushed(seqno, {"fakehash2"});
 
     CHECK_FALSE(contacts.needs_push());
-    CHECK(std::get<seqno_t>(contacts.push()) == seqno);
+    CHECK(std::get<session::config::seqno_t>(contacts.push()) == seqno);
 
     // Iterate through and make sure we got everything we expected
     std::vector<std::string> session_ids;
@@ -266,173 +264,6 @@ TEST_CASE("Contacts", "[config][contacts]") {
     CHECK(c.nickname ==
           "1234567890123456789012345678901234567890123456789012345678901234567890123456789012345678"
           "9012345🎂");
-}
-
-TEST_CASE("Contacts (C API)", "[config][contacts][c]") {
-    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
-
-    REQUIRE(oxenc::to_hex(ed_pk.begin(), ed_pk.end()) ==
-            "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7");
-    REQUIRE(oxenc::to_hex(curve_pk.begin(), curve_pk.end()) ==
-            "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
-
-    config_object* conf;
-    REQUIRE(0 == contacts_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, NULL));
-
-    const char* const definitely_real_id =
-            "050000000000000000000000000000000000000000000000000000000000000000";
-
-    contacts_contact c;
-    CHECK_FALSE(contacts_get(conf, &c, definitely_real_id));
-
-    CHECK(contacts_get_or_construct(conf, &c, definitely_real_id));
-
-    CHECK(c.session_id == std::string_view{definitely_real_id});
-    CHECK(strlen(c.name) == 0);
-    CHECK(strlen(c.nickname) == 0);
-    CHECK(c.profile_updated == 0);
-    CHECK_FALSE(c.approved);
-    CHECK_FALSE(c.approved_me);
-    CHECK_FALSE(c.blocked);
-    CHECK(strlen(c.profile_pic.url) == 0);
-    CHECK(c.created == 0);
-
-    strcpy(c.name, "Joe");
-    strcpy(c.nickname, "Joey");
-    c.profile_updated = 1;
-    c.approved = true;
-    c.approved_me = true;
-    c.created = epoch_seconds(created_ts) * 1'000;  // C callers' ms are still accepted
-
-    contacts_set(conf, &c);
-
-    contacts_contact c2;
-    REQUIRE(contacts_get(conf, &c2, definitely_real_id));
-
-    CHECK(c2.name == "Joe"sv);
-    CHECK(c2.nickname == "Joey"sv);
-    CHECK(c2.profile_updated == 1);
-    CHECK(c2.approved);
-    CHECK(c2.approved_me);
-    CHECK_FALSE(c2.blocked);
-    CHECK(strlen(c2.profile_pic.url) == 0);
-
-    CHECK(config_needs_push(conf));
-    CHECK(config_needs_dump(conf));
-
-    config_push_data* to_push = config_push(conf);
-    CHECK(to_push->seqno == 1);
-
-    config_object* conf2;
-    REQUIRE(contacts_init(&conf2, to_unsigned(ed_sk.data()), NULL, 0, NULL) == 0);
-
-    const char* merge_hash[1];
-    const unsigned char* merge_data[1];
-    size_t merge_size[1];
-    merge_hash[0] = "fakehash1";
-    REQUIRE(to_push->n_configs == 1);
-    merge_data[0] = to_push->config[0];
-    merge_size[0] = to_push->config_lens[0];
-    config_string_list* accepted = config_merge(conf2, merge_hash, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "fakehash1"sv);
-    free(accepted);
-
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
-
-    config_confirm_pushed(conf, to_push->seqno, &(tmphash = "fakehash1"), 1);
-    free(to_push);
-
-    contacts_contact c3;
-    REQUIRE(contacts_get(conf2, &c3, definitely_real_id));
-    CHECK(c3.name == "Joe"sv);
-    CHECK(c3.nickname == "Joey"sv);
-    CHECK(c3.profile_updated == 1);
-    CHECK(c3.approved);
-    CHECK(c3.approved_me);
-    CHECK_FALSE(c3.blocked);
-    CHECK(strlen(c3.profile_pic.url) == 0);
-    CHECK(c3.created == epoch_seconds(created_ts));
-
-    auto another_id = "051111111111111111111111111111111111111111111111111111111111111111";
-    REQUIRE(contacts_get_or_construct(conf, &c3, another_id));
-    CHECK(strlen(c3.name) == 0);
-    CHECK(strlen(c3.nickname) == 0);
-    CHECK(c3.profile_updated == 0);
-    CHECK_FALSE(c3.approved);
-    CHECK_FALSE(c3.approved_me);
-    CHECK_FALSE(c3.blocked);
-    CHECK(strlen(c3.profile_pic.url) == 0);
-    CHECK(c3.created == 0);
-
-    contacts_set(conf2, &c3);
-
-    to_push = config_push(conf2);
-
-    merge_hash[0] = "fakehash2";
-    REQUIRE(to_push->n_configs == 1);
-    merge_data[0] = to_push->config[0];
-    merge_size[0] = to_push->config_lens[0];
-    accepted = config_merge(conf, merge_hash, merge_data, merge_size, 1);
-    REQUIRE(accepted->len == 1);
-    CHECK(accepted->value[0] == "fakehash2"sv);
-    free(accepted);
-
-    config_confirm_pushed(conf2, to_push->seqno, &(tmphash = "fakehash2"), 1);
-
-    REQUIRE(to_push->obsolete_len > 0);
-    CHECK(to_push->obsolete_len == 1);
-    CHECK(to_push->obsolete[0] == "fakehash1"sv);
-    free(to_push);
-
-    // Iterate through and make sure we got everything we expected
-    std::vector<std::string> session_ids;
-    std::vector<std::string> nicknames;
-    std::vector<int64_t> profile_updateds;
-
-    CHECK(contacts_size(conf) == 2);
-    contacts_iterator* it = contacts_iterator_new(conf);
-    contacts_contact ci;
-    for (; !contacts_iterator_done(it, &ci); contacts_iterator_advance(it)) {
-        session_ids.push_back(ci.session_id);
-        nicknames.emplace_back(strlen(ci.nickname) ? ci.nickname : "(N/A)");
-        profile_updateds.emplace_back(ci.profile_updated);
-    }
-    contacts_iterator_free(it);
-
-    REQUIRE(session_ids.size() == 2);
-    CHECK(session_ids[0] == definitely_real_id);
-    CHECK(session_ids[1] == another_id);
-    CHECK(nicknames[0] == "Joey");
-    CHECK(nicknames[1] == "(N/A)");
-    CHECK(profile_updateds[0] == 1);
-    CHECK(profile_updateds[1] == 0);
-
-    // Changing things while iterating:
-    it = contacts_iterator_new(conf);
-    int deletions = 0, non_deletions = 0;
-    std::vector<std::string> contacts_to_remove;
-    while (!contacts_iterator_done(it, &ci)) {
-        if (ci.session_id != std::string_view{definitely_real_id}) {
-            contacts_to_remove.push_back(ci.session_id);
-            deletions++;
-        } else {
-            non_deletions++;
-        }
-        contacts_iterator_advance(it);
-    }
-    for (auto& cont : contacts_to_remove)
-        contacts_erase(conf, cont.c_str());
-
-    CHECK(deletions == 1);
-    CHECK(non_deletions == 1);
-
-    CHECK(contacts_get(conf, &ci, definitely_real_id));
-    CHECK_FALSE(contacts_get(conf, &ci, another_id));
 }
 
 static constexpr auto EXPECT_BIG_DUMP_SIZE = 1'597'004;
@@ -572,7 +403,7 @@ TEST_CASE("huger contacts with multipart messages", "[config][multipart][contact
     bool dump_load_in_between = false;
     std::mt19937_64 rng{12345};
 
-    auto old_seqno = std::get<seqno_t>(c2->push());
+    auto old_seqno = std::get<session::config::seqno_t>(c2->push());
     REQUIRE(old_seqno == 0);
 
     CHECK_FALSE(c2->get(friend42));
@@ -653,7 +484,7 @@ TEST_CASE("huger contacts with multipart messages", "[config][multipart][contact
             CHECK_FALSE(c2->needs_dump());
         }
 
-        CHECK(std::get<seqno_t>(c2->push()) == 0);
+        CHECK(std::get<session::config::seqno_t>(c2->push()) == 0);
         accepted = c2->merge(merge_more);
         CHECK(accepted == merge_hashes(merge_more));
         CHECK(c2->needs_dump());
@@ -664,7 +495,7 @@ TEST_CASE("huger contacts with multipart messages", "[config][multipart][contact
     }
 
     CHECK_FALSE(c2->needs_push());
-    CHECK(std::get<seqno_t>(c2->push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(c2->push()) == 1);
 
     auto myfriend = c2->get(friend42);
     REQUIRE(myfriend);
@@ -731,7 +562,7 @@ TEST_CASE("multipart message expiry", "[config][multipart][contacts][expiry]") {
     c2->MULTIPART_MAX_REMEMBER = 30min;
     ScopedClockOffset clock{0s};
 
-    auto old_seqno = std::get<seqno_t>(c2->push());
+    auto old_seqno = std::get<session::config::seqno_t>(c2->push());
     REQUIRE(old_seqno == 0);
 
     std::vector<std::pair<std::string, std::span<const std::byte>>> merge_configs;
@@ -746,7 +577,7 @@ TEST_CASE("multipart message expiry", "[config][multipart][contacts][expiry]") {
     CHECK(dump.size() > 76'710);
     CHECK(dump.size() < 77'000);
     CHECK_FALSE(c2->needs_push());
-    CHECK(std::get<seqno_t>(c2->push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(c2->push()) == 0);
 
     // Let the stored part expire
     clock.advance(11min);
@@ -761,7 +592,7 @@ TEST_CASE("multipart message expiry", "[config][multipart][contacts][expiry]") {
     CHECK(accepted == std::unordered_set{{"fakehash1"s}});
     CHECK(c2->needs_dump());
     // This should *not* have completed a set, because of the earlier expiry:
-    CHECK(std::get<seqno_t>(c2->push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(c2->push()) == 0);
     dump = c2->dump();
     CHECK(dump.size() > 35'890);
     CHECK(dump.size() < 36'200);
@@ -773,7 +604,7 @@ TEST_CASE("multipart message expiry", "[config][multipart][contacts][expiry]") {
     CHECK(c2->needs_dump());
     CHECK_FALSE(c2->needs_push());
     // Now we should have completed the set
-    CHECK(std::get<seqno_t>(c2->push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(c2->push()) == 1);
     auto myfriend = c2->get(friend42);
     REQUIRE(myfriend);
     CHECK(myfriend->nickname == "My friend 0042");
@@ -835,7 +666,7 @@ TEST_CASE("multipart message expiry", "[config][multipart][contacts][expiry]") {
     CHECK(accepted == std::unordered_set{{"fakehash0"s, "fakehash1"s}});
     dump = c2->dump();
     CHECK(dump.size() == full_size + 35 + 26);
-    CHECK(std::get<seqno_t>(contacts.push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(contacts.push()) == 1);
 }
 
 TEST_CASE("needs_dump bug", "[config][needs_dump]") {
@@ -914,7 +745,7 @@ TEST_CASE("Contacts", "[config][blinded_contacts]") {
 
     CHECK_FALSE(contacts.needs_push());
     CHECK_FALSE(contacts.needs_dump());
-    CHECK(std::get<seqno_t>(contacts.push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(contacts.push()) == 0);
 
     c.set_name("Joe");
     c.profile_updated = std::chrono::sys_seconds{1s};
@@ -948,7 +779,7 @@ TEST_CASE("Contacts", "[config][blinded_contacts]") {
     session::config::Contacts contacts2{seed, contacts.dump()};
     CHECK_FALSE(contacts2.needs_push());
     CHECK_FALSE(contacts2.needs_dump());
-    CHECK(std::get<seqno_t>(contacts2.push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(contacts2.push()) == 1);
     CHECK_FALSE(contacts.needs_dump());  // Because we just called dump() above, to load up
                                          // contacts2.
 
@@ -979,7 +810,7 @@ TEST_CASE("Contacts", "[config][blinded_contacts]") {
     contacts2.confirm_pushed(seqno, {"fakehash2"});
 
     CHECK_FALSE(contacts.needs_push());
-    CHECK(std::get<seqno_t>(contacts.push()) == seqno);
+    CHECK(std::get<session::config::seqno_t>(contacts.push()) == seqno);
 
     // Iterate through and make sure we got everything we expected
     auto blinded = contacts.blinded();

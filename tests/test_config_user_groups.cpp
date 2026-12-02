@@ -1,5 +1,4 @@
 #include <oxenc/hex.h>
-#include <session/config/user_groups.h>
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
@@ -117,7 +116,7 @@ TEST_CASE("User Groups", "[config][groups]") {
 
     CHECK_FALSE(groups.needs_push());
     CHECK_FALSE(groups.needs_dump());
-    CHECK(std::get<seqno_t>(groups.push()) == 0);
+    CHECK(std::get<session::config::seqno_t>(groups.push()) == 0);
 
     std::vector<std::string> users = {
             "050000000000000000000000000000000000000000000000000000000000000000"s,
@@ -277,7 +276,7 @@ TEST_CASE("User Groups", "[config][groups]") {
 
     CHECK_FALSE(g2.needs_push());
     CHECK_FALSE(g2.needs_dump());
-    CHECK(std::get<seqno_t>(g2.push()) == 1);
+    CHECK(std::get<session::config::seqno_t>(g2.push()) == 1);
     CHECK_FALSE(g2.needs_dump());
 
     x2->set_room("sudokuRoom");  // Change capitalization
@@ -292,12 +291,13 @@ TEST_CASE("User Groups", "[config][groups]") {
     CHECK(seqno == 2);
     g2.confirm_pushed(seqno, {"fakehash2"});
     CHECK(g2.curr_hashes() == std::unordered_set{{"fakehash2"s}});
+    CHECK(g2.get_keys().size() == 1);
     CHECK(as_set(obs) == make_set("fakehash1"s));
     g2.dump();
 
     CHECK_FALSE(g2.needs_push());
     CHECK_FALSE(g2.needs_dump());
-    CHECK(std::get<seqno_t>(g2.push()) == 2);
+    CHECK(std::get<session::config::seqno_t>(g2.push()) == 2);
     CHECK_FALSE(g2.needs_dump());
 
     REQUIRE(to_push.size() == 1);
@@ -569,154 +569,6 @@ TEST_CASE("User Groups -- (non-legacy) groups", "[config][groups][new]") {
                                "3"));
 }
 
-TEST_CASE("User Groups members C API", "[config][groups][c]") {
-
-    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-    auto curve_pk = ed25519::pk_to_x25519(ed_pk);
-
-    REQUIRE(oxenc::to_hex(ed_pk.begin(), ed_pk.end()) ==
-            "4cb76fdc6d32278e3f83dbf608360ecc6b65727934b85d2fb86862ff98c46ab7");
-    REQUIRE(oxenc::to_hex(curve_pk.begin(), curve_pk.end()) ==
-            "d2ad010eeb72d72e561d9de7bd7b6989af77dcabffa03a5111a6c859ae5c3a72");
-    CHECK(oxenc::to_hex(seed.begin(), seed.end()) ==
-          oxenc::to_hex(ed_sk.begin(), ed_sk.begin() + 32));
-
-    char err[256];
-    config_object* conf;
-    auto rc = user_groups_init(&conf, to_unsigned(ed_sk.data()), NULL, 0, err);
-    REQUIRE(rc == 0);
-
-    constexpr auto definitely_real_id =
-            "055000000000000000000000000000000000000000000000000000000000000000";
-
-    ugroups_legacy_group_info* group =
-            user_groups_get_or_construct_legacy_group(conf, definitely_real_id);
-    CHECK(group->joined_at == 0);
-    group->joined_at = epoch_seconds(created_ts) * 1'000;  // C callers' ms are still accepted
-
-    std::vector<std::string> users = {
-            "050000000000000000000000000000000000000000000000000000000000000000"s,
-            "051111111111111111111111111111111111111111111111111111111111111111"s,
-            "052222222222222222222222222222222222222222222222222222222222222222"s,
-            "053333333333333333333333333333333333333333333333333333333333333333"s,
-            "054444444444444444444444444444444444444444444444444444444444444444"s,
-            "055555555555555555555555555555555555555555555555555555555555555555"s,
-            "056666666666666666666666666666666666666666666666666666666666666666"s};
-
-    CHECK(ugroups_legacy_member_add(group, users[0].c_str(), false));
-    CHECK(ugroups_legacy_member_add(group, users[1].c_str(), true));
-    CHECK(ugroups_legacy_member_add(group, users[2].c_str(), false));
-    CHECK(ugroups_legacy_member_add(group, users[4].c_str(), true));
-    CHECK(ugroups_legacy_member_add(group, users[5].c_str(), false));
-    CHECK_FALSE(ugroups_legacy_member_add(group, users[2].c_str(), false));
-    CHECK(ugroups_legacy_member_add(group, users[2].c_str(), true));     // Flip to admin
-    CHECK(ugroups_legacy_member_add(group, users[1].c_str(), false));    // Flip to non-admin
-    CHECK_FALSE(ugroups_legacy_member_add(group, "0505050505", false));  // bad id
-    CHECK_FALSE(ugroups_legacy_member_add(
-            group,
-            "020000000000000000000000000000000000000000000000000000000000000000",
-            false));  // bad id
-    CHECK(ugroups_legacy_member_remove(group, users[5].c_str()));
-    CHECK(ugroups_legacy_member_remove(group, users[4].c_str()));
-
-    std::map<std::string, bool> expected_members{
-            {users[0], false}, {users[1], false}, {users[2], true}};
-    std::map<std::string, bool> found_members;
-
-    const char* session_id;
-    bool admin;
-    ugroups_legacy_members_iterator* it = ugroups_legacy_members_begin(group);
-    while (ugroups_legacy_members_next(it, &session_id, &admin)) {
-        found_members[session_id] = admin;
-    }
-    ugroups_legacy_members_free(it);
-    CHECK(found_members == expected_members);
-    CHECK(ugroups_legacy_members_count(group, NULL, NULL) == 3);
-    size_t members, admins;
-    CHECK(ugroups_legacy_members_count(group, &members, &admins) == 3);
-    CHECK(members == 2);
-    CHECK(admins == 1);
-    members = 0;
-    admins = 0;
-    CHECK(ugroups_legacy_members_count(group, &members, NULL) == 3);
-    CHECK(members == 2);
-    CHECK(ugroups_legacy_members_count(group, NULL, &admins) == 3);
-    CHECK(admins == 1);
-
-    it = ugroups_legacy_members_begin(group);
-    members = 0;
-    admins = 0;
-    while (ugroups_legacy_members_next(it, &session_id, &admin)) {
-        if (session_id == users[1]) {
-            ugroups_legacy_members_erase(it);
-            // Adding while iterating is allowed (if you add ones that come after the current point,
-            // you'll iterate into them; if they come before you won't).
-            ugroups_legacy_member_add(group, users[3].c_str(), true);
-            ugroups_legacy_member_add(group, users[4].c_str(), true);
-            ugroups_legacy_member_add(group, users[5].c_str(), true);
-        } else if (admin)
-            admins++;
-        else
-            members++;
-    }
-    CHECK(admins == 4);
-    CHECK(members == 1);
-    ugroups_legacy_members_free(it);
-    CHECK(ugroups_legacy_members_count(group, NULL, NULL) == 5);
-
-    expected_members.erase(users[1]);
-    for (auto i : {3, 4, 5})
-        expected_members.emplace(users[i], true);
-
-    // Non-freeing, so we can keep using `group`; this is less common:
-    user_groups_set_legacy_group(conf, group);
-
-    group->session_id[2] = 'e';
-    // The "normal" way to set a group when you're done with it (also properly frees `group`).
-    user_groups_set_free_legacy_group(conf, group);
-
-    config_string_list* hashes = config_curr_hashes(conf);
-    REQUIRE(hashes);
-    CHECK(hashes->len == 0);
-    free(hashes);
-
-    config_push_data* to_push = config_push(conf);
-    CHECK(to_push->seqno == 1);
-
-    hashes = config_curr_hashes(conf);
-    REQUIRE(hashes);
-    CHECK(hashes->len == 0);
-    free(hashes);
-
-    const char* tmphash;  // test suite cheat: &(tmphash = "asdf") to fake a length-1 array.
-
-    config_confirm_pushed(conf, to_push->seqno, &(tmphash = "fakehash1"), 1);
-
-    hashes = config_curr_hashes(conf);
-    REQUIRE(hashes);
-    REQUIRE(hashes->len == 1);
-    CHECK(hashes->value[0] == "fakehash1"sv);
-    free(hashes);
-
-    size_t key_len;
-    unsigned char* keys = config_get_keys(conf, &key_len);
-    REQUIRE(keys);
-    REQUIRE(key_len == 1);
-
-    session::config::UserGroups c2{seed, std::nullopt};
-
-    REQUIRE(to_push->n_configs == 1);
-    std::vector<std::pair<std::string, std::span<const std::byte>>> to_merge;
-    to_merge.emplace_back("fakehash1", to_byte_span(to_push->config[0], to_push->config_lens[0]));
-    CHECK(c2.merge(to_merge) == std::unordered_set<std::string>{{"fakehash1"}});
-
-    auto grp = c2.get_legacy_group(definitely_real_id);
-    REQUIRE(grp);
-    CHECK(grp->members() == expected_members);
-    CHECK(grp->joined_at == created_ts);
-}
-
 TEST_CASE("User groups empty member bug", "[config][groups][bug]") {
     // Tests a bug where setting legacy group with empty members (or empty admin) list would dirty
     // the config, even when the current members (or admin) list is empty.  (This isn't strictly
@@ -801,61 +653,10 @@ TEST_CASE("User groups empty member bug", "[config][groups][bug]") {
 
 TEST_CASE("User groups mute_until & joined_at are always seconds", "[config][groups][bug]") {
     // Clients have passed milliseconds and microseconds where these want seconds, and had them
-    // stored as given.  The C API still takes raw integers, so it still has to work out the unit,
-    // and values already stored that way still have to load as the right time.
+    // stored as given: values already stored that way still have to load as the right time.
 
     const auto seed = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa000000000000000000000000000000000"_hex_b;
-    auto [ed_pk, ed_sk] = ed25519::keypair(seed);
-
-    config_object* conf;
-    REQUIRE(user_groups_init(&conf, to_unsigned(ed_sk.data()), nullptr, 0, nullptr) == 0);
-
     constexpr int64_t ts = 1'733'979'503;
-
-    {
-        constexpr auto id = "051234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-        auto* lg = user_groups_get_or_construct_legacy_group(conf, id);
-        lg->joined_at = ts * 1'000'000 + 123'456;
-        lg->mute_until = ts;
-        REQUIRE(user_groups_set_free_legacy_group(conf, lg));
-        auto* lg2 = user_groups_get_legacy_group(conf, id);
-        REQUIRE(lg2);
-        CHECK(lg2->joined_at == ts);
-        CHECK(lg2->mute_until == ts);
-        ugroups_legacy_group_free(lg2);
-    }
-
-    {
-        constexpr auto id = "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
-        ugroups_group_info gr;
-        REQUIRE(user_groups_get_or_construct_group(conf, &gr, id));
-        gr.joined_at = ts * 1'000 + 520;
-        gr.mute_until = ts * 1'000'000 + 520'780;
-        REQUIRE(user_groups_set_group(conf, &gr));
-        ugroups_group_info gr2;
-        REQUIRE(user_groups_get_group(conf, &gr2, id));
-        CHECK(gr2.joined_at == ts);
-        CHECK(gr2.mute_until == ts);
-    }
-
-    {
-        const auto community_pubkey =
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"_hex_b;
-        const auto url = "http://example.org:5678";
-        const auto room = "sudoku_room";
-        ugroups_community_info comm;
-        REQUIRE(user_groups_get_or_construct_community(
-                conf, &comm, url, room, to_unsigned(community_pubkey.data())));
-        comm.joined_at = ts * 1'000;
-        comm.mute_until = ts * 1'000;
-        user_groups_set_community(conf, &comm);
-        ugroups_community_info comm2;
-        REQUIRE(user_groups_get_community(conf, &comm2, url, room));
-        CHECK(comm2.joined_at == ts);
-        CHECK(comm2.mute_until == ts);
-    }
-
-    config_free(conf);
 
     {
         constexpr auto id = "031234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";

@@ -6,8 +6,6 @@
 #include <algorithm>
 #include <atomic>
 
-#include "session/export.h"
-#include "session/random.h"
 #include "session/util.hpp"
 
 namespace session {
@@ -76,13 +74,3 @@ std::string unique_id(std::string_view prefix, size_t random_len) {
 }
 
 }  // namespace session::random
-
-extern "C" {
-
-LIBSESSION_C_API unsigned char* session_random(size_t size) {
-    auto* ret = static_cast<unsigned char*>(malloc(size));
-    session::random::fill(std::span{reinterpret_cast<std::byte*>(ret), size});
-    return ret;
-}
-
-}  // extern "C"

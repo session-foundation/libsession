@@ -11,8 +11,6 @@
 #include <type_traits>
 
 #include "internal.hpp"
-#include "session/config/community.h"
-#include "session/export.h"
 #include "session/util.hpp"
 
 namespace session::config {
@@ -153,59 +151,3 @@ std::tuple<std::string, std::string, std::vector<std::byte>> community::parse_fu
 }
 
 }  // namespace session::config
-
-LIBSESSION_C_API const size_t COMMUNITY_BASE_URL_MAX_LENGTH =
-        session::config::community::BASE_URL_MAX_LENGTH;
-LIBSESSION_C_API const size_t COMMUNITY_ROOM_MAX_LENGTH =
-        session::config::community::ROOM_MAX_LENGTH;
-LIBSESSION_C_API const size_t COMMUNITY_FULL_URL_MAX_LENGTH =
-        session::config::community::FULL_URL_MAX_LENGTH;
-
-LIBSESSION_C_API bool community_parse_full_url(
-        const char* full_url, char* base_url, char* room_token, unsigned char* pubkey) {
-    try {
-        auto [base, room, pk] = session::config::community::parse_full_url(full_url);
-        assert(base.size() <= COMMUNITY_BASE_URL_MAX_LENGTH);
-        assert(room.size() <= COMMUNITY_ROOM_MAX_LENGTH);
-        assert(pk.size() == 32);
-        std::memcpy(base_url, base.data(), base.size() + 1);
-        std::memcpy(room_token, room.data(), room.size() + 1);
-        std::memcpy(pubkey, pk.data(), pk.size());
-        return true;
-    } catch (...) {
-    }
-    return false;
-}
-
-LIBSESSION_C_API bool community_parse_partial_url(
-        const char* full_url,
-        char* base_url,
-        char* room_token,
-        unsigned char* pubkey,
-        bool* has_pubkey) {
-    try {
-        auto [base, room, maybe_pk] = session::config::community::parse_partial_url(full_url);
-        assert(base.size() <= COMMUNITY_BASE_URL_MAX_LENGTH);
-        assert(room.size() <= COMMUNITY_ROOM_MAX_LENGTH);
-        assert(!maybe_pk || maybe_pk->size() == 32);
-        std::memcpy(base_url, base.data(), base.size() + 1);
-        std::memcpy(room_token, room.data(), room.size() + 1);
-        if (maybe_pk && pubkey)
-            std::memcpy(pubkey, maybe_pk->data(), maybe_pk->size());
-        if (has_pubkey)
-            *has_pubkey = maybe_pk.has_value();
-        return true;
-    } catch (...) {
-    }
-    return false;
-}
-
-LIBSESSION_C_API void community_make_full_url(
-        const char* base_url, const char* room, const unsigned char* pubkey, char* full_url) {
-    auto full = session::config::community::full_url(
-            base_url,
-            room,
-            std::span<const std::byte>{reinterpret_cast<const std::byte*>(pubkey), 32});
-    assert(full.size() <= COMMUNITY_FULL_URL_MAX_LENGTH);
-    std::memcpy(full_url, full.data(), full.size() + 1);
-}

@@ -12,14 +12,6 @@
 
 using namespace std::literals;
 
-extern "C" {
-struct convo_info_volatile_1to1;
-struct convo_info_volatile_community;
-struct convo_info_volatile_group;
-struct convo_info_volatile_legacy_group;
-struct convo_info_volatile_blinded_1to1;
-}
-
 namespace session::config {
 
 class ConvoInfoVolatile;
@@ -120,24 +112,11 @@ namespace convo {
         /// - `session_id` -- Hex string of the session id
         explicit one_to_one(std::string&& session_id);
         explicit one_to_one(std::string_view session_id);
-
-        // Internal ctor/method for C API implementations:
-        one_to_one(const struct convo_info_volatile_1to1& c);  // From c struct
-        void into(convo_info_volatile_1to1& c) const;          // Into c struct
     };
 
     struct community : config::community, base {
 
         using config::community::community;
-
-        /// API: convo_info_volatile/community::community
-        ///
-        /// Internal ctor/method for C API implementations:
-        ///
-        /// Inputs:
-        /// - `c` -- From  c struct
-        community(const convo_info_volatile_community& c);  // From c struct
-        void into(convo_info_volatile_community& c) const;  // Into c struct
 
         friend class session::config::ConvoInfoVolatile;
         friend struct session::config::comm_iterator_helper;
@@ -154,10 +133,6 @@ namespace convo {
         /// - `group_id` -- hex string of group_id, 66 hex bytes starting with "03"
         explicit group(std::string&& group_id);
         explicit group(std::string_view group_id);
-
-        // Internal ctor/method for C API implementations:
-        group(const struct convo_info_volatile_group& c);  // From c struct
-        void into(convo_info_volatile_group& c) const;     // Into c struct
     };
 
     struct legacy_group : base {
@@ -177,10 +152,6 @@ namespace convo {
         /// - `group_id` -- hex string of group_id, similar to a session_id
         explicit legacy_group(std::string&& group_id);
         explicit legacy_group(std::string_view group_id);
-
-        // Internal ctor/method for C API implementations:
-        legacy_group(const struct convo_info_volatile_legacy_group& c);  // From c struct
-        void into(convo_info_volatile_legacy_group& c) const;            // Into c struct
     };
 
     struct blinded_one_to_one : pro_base {
@@ -202,10 +173,6 @@ namespace convo {
         /// - `blinded_session_id` -- Hex string of the blinded session id
         explicit blinded_one_to_one(std::string&& blinded_session_id);
         explicit blinded_one_to_one(std::string_view blinded_session_id);
-
-        // Internal ctor/method for C API implementations:
-        blinded_one_to_one(const struct convo_info_volatile_blinded_1to1& c);  // From c struct
-        void into(convo_info_volatile_blinded_1to1& c) const;                  // Into c struct
     };
 
     using any = std::variant<one_to_one, community, group, legacy_group, blinded_one_to_one>;
