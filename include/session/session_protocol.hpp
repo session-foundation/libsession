@@ -48,8 +48,8 @@ inline constexpr int STANDARD_CHARACTER_LIMIT = 2000;
 inline constexpr int PRO_HIGHER_CHARACTER_LIMIT = 10000;
 /// Number of conversations a user without Session Pro can pin.
 inline constexpr int STANDARD_PINNED_CONVERSATION_LIMIT = 5;
-/// Byte multiple a community or 1o1 message `Content` is padded up to before wrapping in an
-/// envelope.
+/// Byte multiple a community or 1o1 message `Content` is padded up to: before it is posted, for a
+/// community message, and before it is encrypted, for a 1o1 one.
 inline constexpr int COMMUNITY_OR_1O1_MSG_PADDING = 160;
 
 /// Rotation window for the Session Pro rotating key: ProProof::rotating_seed yields the same seed
@@ -352,8 +352,8 @@ struct DecodedCommunityMessage {
     // The protobuf-encoded `Content` of the message, with its padding removed.
     std::vector<std::byte> content;
 
-    // The sender's Session Pro signature, if the message has one: from the envelope for a message
-    // sent as one, otherwise from the community-only signature field of the `Content`.
+    // The sender's Session Pro signature, if the message has one in the community-only signature
+    // field of its `Content`.
     std::optional<b64> pro_sig;
 
     // Set if the message carries Pro data. The caller must check the status to determine if the
@@ -582,12 +582,19 @@ DecodedMessage decode_for_group(
 
 /// API: session_protocol/decode_for_community
 ///
-/// Given an unencrypted content or envelope payload extract the plaintext to the content and any
-/// associated pro metadata if there was any in the message.
+/// Decodes a community message: the counterpart of `encode_for_community`.  A community message is
+/// a padded, unencrypted protobuf `Content`, with the sender's Session Pro signature, if any, in
+/// its `proSigForCommunityMessageOnly` field.  Removes the padding, parses the `Content` and checks
+/// any Session Pro proof it carries against that signature.
+///
+/// The message is parsed as a `Content` only: bytes that would also parse as some other message,
+/// such as an `Envelope`, are still read as the `Content` they also are.
+///
+/// Throws if the message is not a valid `Content` or its signature is the wrong size.  As with
+/// `decode_dm_v1`, a Session Pro proof that fails to verify does not throw: check the pro status.
 ///
 /// Inputs:
-/// - `content_or_envelope_payload` -- the padded unencrypted content or envelope payload containing
-///   the community message
+/// - `padded_content` -- the community message as posted: a padded protobuf `Content`.
 /// - `unix_ts` -- pass in the current system time which is used to determine, whether or
 ///   not the Session Pro proof has expired or not if it is in the payload. Ignored if there's no
 ///   proof in the message.
@@ -597,16 +604,15 @@ DecodedMessage decode_for_group(
 ///
 /// Outputs:
 /// - `DecodedCommunityMessage`, with:
-///   - `content` -- The unpadded protobuf encoded `Content` extracted from the
-///     `content_or_envelope_payload`.
-///   - `pro_sig` -- Optional pro signature if there was one located in the
-///     `content_or_envelope_payload`, in the envelope or in the content.
-///   - `pro` -- Set if the message carries Pro data.  The `status` field in the decoded pro object
-///     should be used to determine whether or not the caller can respect the contents of the
-///     `proof` and `features`.  If the `status` is set to valid the caller can proceed with
-///     entitling the message with access to pro features if it's using any.
+///   - `content` -- The unpadded protobuf encoded `Content`, as it was posted (so including any
+///     signature field).
+///   - `pro_sig` -- The Session Pro signature from the `Content`, if it has one.
+///   - `pro` -- Set if the message carries both a signature and Pro data.  The `status` field in
+///     the decoded pro object should be used to determine whether or not the caller can respect the
+///     contents of the `proof` and `features`.  If the `status` is set to valid the caller can
+///     proceed with entitling the message with access to pro features if it's using any.
 DecodedCommunityMessage decode_for_community(
-        std::span<const std::byte> content_or_envelope_payload,
+        std::span<const std::byte> padded_content,
         std::chrono::sys_seconds unix_ts,
         std::span<const std::byte, 32> pro_backend_pubkey);
 
