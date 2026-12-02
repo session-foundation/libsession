@@ -545,14 +545,8 @@ static EncryptedForDestinationInternal encode_for_destination_internal(
                 assert(dest_pro_rotating_ed25519_privkey.size() ==
                        crypto_sign_ed25519_SECRETKEYBYTES);
 
-                // TODO: Sub-optimal, but we parse the content again to make sure it's valid. Sign
-                // the blob then, fill in the signature in-place as part of the transitioning of
-                // open groups messages to envelopes. As part of that, libsession is going to take
-                // responsibility of constructing community messages so that eventually all
-                // platforms switch over to envelopes and we can change the implementation across
-                // all platforms in one swoop and remove this.
-                //
-                // Parse the content blob
+                // Parsed rather than signed as given, because the signature goes inside the
+                // Content, in a field the caller must not have set.
                 SessionProtos::Content content_w_sig = {};
                 if (!content_w_sig.ParseFromArray(content.data(), content.size()))
                     throw std::runtime_error{"Parsing community message failed"};
@@ -562,7 +556,9 @@ static EncryptedForDestinationInternal encode_for_destination_internal(
                             "Pro signature for community message must not be set. Libsession's "
                             "responsible for generating the signature and setting it"};
 
-                // We need to sign the padded content, so we pad the `Content` then sign it
+                // The signature is over the padded Content without the signature field: that is
+                // what the receiver verifies it against, by clearing the field from what it
+                // receives and serialising and padding the rest again.
                 tmp_content_buffer = pad_message(content);
                 array_uc64 pro_sig;
                 bool was_signed = crypto_sign_ed25519_detached(
@@ -573,9 +569,8 @@ static EncryptedForDestinationInternal encode_for_destination_internal(
                                           dest_pro_rotating_ed25519_privkey.data()) == 0;
                 assert(was_signed);
 
-                // Now assign the community specific pro signature field, reserialize it and we have
-                // to, yes, pad it again. This is all temporary wasted work whilst transitioning
-                // open groups.
+                // Only then is the signature set into the Content, which is serialised and padded
+                // again to be sent.
                 content_w_sig.set_prosigforcommunitymessageonly(pro_sig.data(), pro_sig.size());
                 tmp_content_buffer.resize(content_w_sig.ByteSizeLong());
                 bool serialized = content_w_sig.SerializeToArray(
@@ -905,106 +900,31 @@ DecodedEnvelope decode_envelope(
 }
 
 DecodedCommunityMessage decode_for_community(
-        std::span<const uint8_t> content_or_envelope_payload,
+        std::span<const uint8_t> padded_content,
         sys_seconds unix_ts,
         const array_uc32& pro_backend_pubkey) {
-    // TODO: Community message parsing requires a custom code path for now as we are planning to
-    // migrate from sending plain `Content` to `Content` with a pro signature embedded in `Content`
-    // (added exclusively for communities usecase), then, transitioning to sending an `Envelope` to
-    // make it match how messages are sent for 1o1 and groups.
-    //
-    // We have intermediate steps to allow a timeframe for providing backwards compatibility with
-    // older clients before changing data structures and shutting them out from receiving messages.
-    // More detailed information on this transition is documented in the SessionProtos.proto file
-    //
-    // In the intermediary stages, handling community messages requires some custom code that's
-    // similar but different to the normal path that it's less friction to write some custom
-    // code to handle those bits than try and re-purpose the general purpose decrypt envelope
-    // function.
+    // Read as a Content and nothing else, even when the same bytes would also parse as something
+    // else such as an Envelope: the community server reads a post as a Content, and every client
+    // must agree with it on what the post says.
     DecodedCommunityMessage result = {};
-
-    // Attempt to parse the blob as an envelope
     std::optional<std::span<const uint8_t>> pro_sig;
-    SessionProtos::Envelope pb_envelope = {};
-    {
-        bool envelope_parsed = pb_envelope.ParseFromArray(
-                content_or_envelope_payload.data(), content_or_envelope_payload.size());
-
-        if (envelope_parsed) {
-            // Create the envelope
-            Envelope& envelope = result.envelope.emplace();
-            result.content_plaintext = std::vector<uint8_t>(
-                    pb_envelope.content().begin(), pb_envelope.content().end());
-
-            // Extract the envelope into our type
-            // Parse source (optional)
-            if (pb_envelope.has_source()) {
-                // Libsession is now responsible for creating the envelope. The only data that we
-                // send in the source is a Session public key (see: encode_for_destination)
-                const std::string& source = pb_envelope.source();
-                if (source.size() != envelope.source.max_size())
-                    throw std::runtime_error(fmt::format(
-                            "Parse envelope failed, source had unexpected size ({} bytes)",
-                            source.size()));
-                std::memcpy(envelope.source.data(), source.data(), source.size());
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE;
-            }
-
-            // Parse source device (optional)
-            if (pb_envelope.has_sourcedevice()) {
-                envelope.source_device = pb_envelope.sourcedevice();
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SOURCE_DEVICE;
-            }
-
-            // Parse server timestamp (optional)
-            if (pb_envelope.has_servertimestamp()) {
-                envelope.server_timestamp = pb_envelope.servertimestamp();
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_SERVER_TIMESTAMP;
-            }
-
-            // Parse pro signature (optional)
-            if (pb_envelope.has_prosig()) {
-                envelope.flags |= SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG;
-                pro_sig = to_span(pb_envelope.prosig());
-            }
-        } else {
-            // TODO: Do wasteful copy in the interim whilst transitioning protocol
-            result.content_plaintext = std::vector<uint8_t>(
-                    content_or_envelope_payload.begin(), content_or_envelope_payload.end());
-        }
-    }
+    result.content_plaintext = std::vector<uint8_t>(padded_content.begin(), padded_content.end());
 
     // Parse the content blob
     std::span<const uint8_t> unpadded_content = unpad_message(result.content_plaintext);
     SessionProtos::Content content = {};
     if (!content.ParseFromArray(unpadded_content.data(), unpadded_content.size()))
-        throw std::runtime_error{
-                "Decoding community message failed, could not interpret blob as content or "
-                "envelope"};
+        throw std::runtime_error{"Decoding community message failed, could not parse Content"};
 
     // Extract the pro signature from content if it was present
-    if (content.has_prosigforcommunitymessageonly()) {
-        // Signature must be in the envelope if it existed or the content. Specifying both is
-        // not allowed.
-        if (result.envelope && result.envelope->flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG) {
-            throw std::runtime_error(
-                    "Decoding community message failed, envelope and content both had a pro "
-                    "signature specified");
-        }
-        assert(!pro_sig);
+    if (content.has_prosigforcommunitymessageonly())
         pro_sig = to_span(content.prosigforcommunitymessageonly());
-    }
 
-    // If there was a pro signature in one of the payloads, verify and copy it to our result struct
+    // If there was a pro signature, verify and copy it to our result struct
     if (pro_sig) {
         if (pro_sig->size() != crypto_sign_ed25519_BYTES)
             throw std::runtime_error(
                     "Decoding community message failed, pro signature has wrong size");
-
-        // Signature was the correct size, copy it into the envelope if there was one and copy it
-        // into the root structure
-        if (result.envelope)
-            std::memcpy(result.envelope->pro_sig.data(), pro_sig->data(), pro_sig->size());
 
         // Set it into the signature sitting in result
         result.pro_sig.emplace();
@@ -1060,35 +980,23 @@ DecodedCommunityMessage decode_for_community(
             //
             // IMPORTANT: We have to bit-manipulate the content because we're including the
             // signature inside the payload itself that we had to sign. But we originally signed the
-            // payload without a signature set in it. This is only the case if we're dealing with a
-            // `Content` message that had the signature inside the content instead of the envelope.
-            if (result.envelope) {
-                // Entering the `pro_sig` and `result.envelope` branch means that the envelope must
-                // have a pro signature.
-                assert(result.envelope->flags & SESSION_PROTOCOL_ENVELOPE_FLAGS_PRO_SIG);
-                pro.status = proof.status(
-                        pro_backend_pubkey,
-                        unix_ts,
-                        to_span(*result.pro_sig),
-                        result.content_plaintext);
-            } else {
-                SessionProtos::Content content_copy_without_sig = content;
-                assert(content_copy_without_sig.has_prosigforcommunitymessageonly());
+            // payload without a signature set in it.
+            SessionProtos::Content content_copy_without_sig = content;
+            assert(content_copy_without_sig.has_prosigforcommunitymessageonly());
 
-                // Remove signature from the payload
-                content_copy_without_sig.clear_prosigforcommunitymessageonly();
-                assert(!content_copy_without_sig.has_prosigforcommunitymessageonly());
+            // Remove signature from the payload
+            content_copy_without_sig.clear_prosigforcommunitymessageonly();
+            assert(!content_copy_without_sig.has_prosigforcommunitymessageonly());
 
-                // Reserialise the payload without the signature, repad it then verify the signature
-                std::vector<uint8_t> content_copy_without_sig_payload =
-                        pad_message(to_span(content_copy_without_sig.SerializeAsString()));
+            // Reserialise the payload without the signature, repad it then verify the signature
+            std::vector<uint8_t> content_copy_without_sig_payload =
+                    pad_message(to_span(content_copy_without_sig.SerializeAsString()));
 
-                pro.status = proof.status(
-                        pro_backend_pubkey,
-                        unix_ts,
-                        to_span(*result.pro_sig),
-                        to_span(content_copy_without_sig_payload));
-            }
+            pro.status = proof.status(
+                    pro_backend_pubkey,
+                    unix_ts,
+                    to_span(*result.pro_sig),
+                    to_span(content_copy_without_sig_payload));
         }
     }
 
@@ -1525,17 +1433,16 @@ void session_protocol_decode_envelope_free(session_protocol_decoded_envelope* en
 
 LIBSESSION_C_API
 session_protocol_decoded_community_message session_protocol_decode_for_community(
-        const void* content_or_envelope_payload,
-        size_t content_or_envelope_payload_len,
+        const void* padded_content,
+        size_t padded_content_len,
         int64_t ts,
         OPTIONAL const void* pro_backend_pubkey,
         size_t pro_backend_pubkey_len,
         OPTIONAL char* error,
         size_t error_len) {
     session_protocol_decoded_community_message result = {};
-    auto content_or_envelope_payload_span = std::span<const uint8_t>(
-            reinterpret_cast<const uint8_t*>(content_or_envelope_payload),
-            content_or_envelope_payload_len);
+    auto padded_content_span = std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(padded_content), padded_content_len);
     auto unix_ts = as_sys_seconds(ts);
     auto pro_backend_pubkey_cpp = maybe_uc32_from_ptr(pro_backend_pubkey, pro_backend_pubkey_len);
     if (!pro_backend_pubkey_cpp) {
@@ -1550,11 +1457,8 @@ session_protocol_decoded_community_message session_protocol_decode_for_community
     }
 
     try {
-        DecodedCommunityMessage decoded = decode_for_community(
-                content_or_envelope_payload_span, unix_ts, *pro_backend_pubkey_cpp);
-        result.has_envelope = decoded.envelope.has_value();
-        if (result.has_envelope)
-            result.envelope = envelope_from_cpp(*decoded.envelope);
+        DecodedCommunityMessage decoded =
+                decode_for_community(padded_content_span, unix_ts, *pro_backend_pubkey_cpp);
         result.content_plaintext = session::span_u8_copy_or_throw(
                 decoded.content_plaintext.data(), decoded.content_plaintext.size());
         result.has_pro = decoded.pro.has_value();

@@ -849,13 +849,17 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
         REQUIRE(decoded.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
     }
 
-    SECTION("Decode for community (envelope)") {
+    // An Envelope's content, field 8, is a dataExtractionNotification to a Content parser, and no
+    // real Content is a valid one: it lacks that message's required `type`.
+    SECTION("Decode for community (envelope) is rejected") {
         SessionProtos::Envelope envelope;
         envelope.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
         envelope.set_timestamp(timestamp_ms.time_since_epoch().count());
         envelope.set_content(
                 protobuf_content.plaintext_padded.data(), protobuf_content.plaintext_padded.size());
         std::string envelope_plaintext = envelope.SerializeAsString();
+        CHECK_THROWS(
+                decode_for_community(to_span(envelope_plaintext), timestamp_s, pro_backend_ed_pk));
 
         session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
                 envelope_plaintext.data(),
@@ -866,11 +870,10 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                 error,
                 sizeof(error));
         scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(decoded.has_envelope);
-        REQUIRE(!decoded.has_pro);
+        REQUIRE(!decoded.success);
     }
 
-    SECTION("Decode for community (envelope+pro)") {
+    SECTION("Decode for community (envelope+pro) is rejected") {
         SessionProtos::Envelope envelope;
         envelope.set_type(SessionProtos::Envelope_Type_SESSION_MESSAGE);
         envelope.set_timestamp(timestamp_ms.time_since_epoch().count());
@@ -880,6 +883,8 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                 protobuf_content.sig_over_plaintext_padded_with_user_pro_key.data(),
                 protobuf_content.sig_over_plaintext_padded_with_user_pro_key.size());
         std::string envelope_plaintext = envelope.SerializeAsString();
+        CHECK_THROWS(
+                decode_for_community(to_span(envelope_plaintext), timestamp_s, pro_backend_ed_pk));
 
         session_protocol_decoded_community_message decoded = session_protocol_decode_for_community(
                 envelope_plaintext.data(),
@@ -890,9 +895,8 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
                 error,
                 sizeof(error));
         scope_exit decoded_free{[&]() { session_protocol_decode_for_community_free(&decoded); }};
-        REQUIRE(decoded.has_envelope);
-        REQUIRE(decoded.has_pro);
-        REQUIRE(decoded.pro.status == SESSION_PROTOCOL_PRO_STATUS_VALID);
+        REQUIRE(!decoded.success);
+        REQUIRE(!decoded.has_pro);
     }
 
     SECTION("Encode/decode for community inbox (content message)") {
@@ -959,6 +963,85 @@ TEST_CASE("Session protocol helpers C API", "[session-protocol][helpers]") {
     }
 }
 
+TEST_CASE("Community message Pro signature", "[session-protocol][community][pro]") {
+    TestKeys keys = get_deterministic_test_keys();
+    const array_uc32& backend_pk = keys.ed_pk1;
+    const std::chrono::sys_seconds now{std::chrono::seconds{1'754'971'101}};
+
+    const auto user_pro_seed =
+            "0123456789abcdef0123456789abcdeff00baa00000000000000000000000000"_hexbytes;
+    array_uc32 user_pro_pk;
+    array_uc64 user_pro_sk;
+    crypto_sign_ed25519_seed_keypair(user_pro_pk.data(), user_pro_sk.data(), user_pro_seed.data());
+    auto protobuf_content = build_protobuf_content_with_session_pro(
+            "hello",
+            user_pro_sk,
+            /*pro_backend_privkey*/ keys.ed_sk1,
+            /*content_at*/ now,
+            /*pro_expiry_at*/ now,
+            /*msg_bitset*/ {},
+            /*profile_bitset*/ {});
+    auto plaintext = to_span(protobuf_content.plaintext);
+
+    auto body_of = [](std::span<const uint8_t> content) {
+        SessionProtos::Content parsed;
+        REQUIRE(parsed.ParseFromArray(content.data(), content.size()));
+        return parsed.datamessage().body();
+    };
+
+    SECTION("Signed with the proof's rotating key") {
+        auto encoded = encode_for_community(plaintext, to_span(user_pro_sk));
+        auto decoded = decode_for_community(encoded, now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "hello");
+        REQUIRE(decoded.pro_sig);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::Valid);
+        CHECK(decoded.pro->proof.rotating_pubkey == protobuf_content.proof.rotating_pubkey);
+
+        CHECK(decode_for_community(encoded, now + std::chrono::seconds{1}, backend_pk)
+                      .pro->status == ProStatus::Expired);
+
+        CHECK(decode_for_community(encoded, now, keys.ed_pk0).pro->status ==
+              ProStatus::InvalidProBackendSig);
+    }
+
+    SECTION("Signed with a key other than the proof's") {
+        auto encoded = encode_for_community(plaintext, to_span(keys.ed_sk0));
+        auto decoded = decode_for_community(encoded, now, backend_pk);
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::InvalidUserSig);
+    }
+
+    SECTION("Altered after signing") {
+        auto encoded = encode_for_community(plaintext, to_span(user_pro_sk));
+        auto signed_content = decode_for_community(encoded, now, backend_pk).content_plaintext;
+        SessionProtos::Content altered;
+        REQUIRE(altered.ParseFromArray(signed_content.data(), signed_content.size()));
+        altered.mutable_datamessage()->set_body("goodbye");
+        auto decoded = decode_for_community(
+                pad_message(to_span(altered.SerializeAsString())), now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "goodbye");
+        REQUIRE(decoded.pro);
+        CHECK(decoded.pro->status == ProStatus::InvalidUserSig);
+    }
+
+    SECTION("Not signed") {
+        auto decoded = decode_for_community(
+                encode_for_community(plaintext, std::nullopt), now, backend_pk);
+        CHECK(body_of(decoded.content_plaintext) == "hello");
+        CHECK_FALSE(decoded.pro_sig);
+        CHECK_FALSE(decoded.pro);
+    }
+
+    SECTION("A signature of the wrong size") {
+        SessionProtos::Content content;
+        REQUIRE(content.ParseFromArray(plaintext.data(), plaintext.size()));
+        content.set_prosigforcommunitymessageonly(std::string(63, 'x'));
+        CHECK_THROWS(decode_for_community(
+                pad_message(to_span(content.SerializeAsString())), now, backend_pk));
+    }
+}
+
 TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     // Deterministic BLAKE2b of the Pro master seed and the floored rotation period, so every device
     // derives the same seed for the same period. Vectors computed independently (Python
@@ -979,4 +1062,75 @@ TEST_CASE("Pro rotating-seed derivation", "[session-protocol][pro][pro_kat]") {
     // Idempotent within a rotation period (any ts in the same 7-day window), distinct across them.
     CHECK(seed_hex(1700000000 + 3600) == seed_hex(1700000000));
     CHECK(seed_hex(1700604800) != seed_hex(1700000000));
+}
+
+// Protobuf wire encoding by hand, for messages the generated serialisers will not write: the same
+// field number twice, with different wire types.
+static void append_varint(std::string& out, uint64_t value) {
+    for (; value >= 0x80; value >>= 7)
+        out += static_cast<char>((value & 0x7f) | 0x80);
+    out += static_cast<char>(value);
+}
+
+static void append_varint_field(std::string& out, uint32_t field, uint64_t value) {
+    append_varint(out, uint64_t{field} << 3);
+    append_varint(out, value);
+}
+
+static void append_bytes_field(std::string& out, uint32_t field, std::string_view bytes) {
+    append_varint(out, uint64_t{field} << 3 | 2);
+    append_varint(out, bytes.size());
+    out += bytes;
+}
+
+TEST_CASE("Community messages are a Content and nothing else", "[session-protocol][community]") {
+    // Each parser takes only the occurrences of a field number whose wire type its own schema gives
+    // that field, so one message can be a Content and an Envelope with different contents.  The
+    // community server reads a post as a Content, so every client must too.
+    const std::chrono::sys_seconds now{std::chrono::seconds{1'700'000'000}};
+    const array_uc32 backend_pk = get_deterministic_test_keys().ed_pk1;
+
+    SessionProtos::DataMessage benign;
+    benign.set_body("benign");
+    SessionProtos::Content hidden;
+    hidden.mutable_datamessage()->set_body("hidden");
+
+    // Field 8 is Envelope.content to an Envelope parser, and dataExtractionNotification to a
+    // Content parser, whose required `type` the leading varint supplies.
+    std::string field8;
+    append_varint_field(field8, 1, SessionProtos::DataExtractionNotification_Type_SCREENSHOT);
+    field8 += hidden.SerializeAsString();
+
+    std::string blob;
+    append_varint_field(blob, 1, SessionProtos::Envelope_Type_SESSION_MESSAGE);
+    append_varint_field(blob, 5, epoch_ms(sys_ms{now}));
+    append_bytes_field(blob, 1, benign.SerializeAsString());
+    append_bytes_field(blob, 8, field8);
+
+    SessionProtos::Envelope as_envelope;
+    REQUIRE(as_envelope.ParseFromString(blob));
+    SessionProtos::Content enveloped;
+    REQUIRE(enveloped.ParseFromString(as_envelope.content()));
+    REQUIRE(enveloped.datamessage().body() == "hidden");
+
+    auto body_of = [](std::span<const uint8_t> content) {
+        SessionProtos::Content parsed;
+        REQUIRE(parsed.ParseFromArray(content.data(), content.size()));
+        return parsed.datamessage().body();
+    };
+
+    auto decoded = decode_for_community(to_span(blob), now, backend_pk);
+    CHECK(body_of(decoded.content_plaintext) == "benign");
+
+    auto c = session_protocol_decode_for_community(
+            blob.data(),
+            blob.size(),
+            epoch_seconds(now),
+            backend_pk.data(),
+            backend_pk.size(),
+            nullptr,
+            0);
+    scope_exit c_free{[&]() { session_protocol_decode_for_community_free(&c); }};
+    REQUIRE(c.success);
+    CHECK(body_of({c.content_plaintext.data, c.content_plaintext.size}) == "benign");
 }
