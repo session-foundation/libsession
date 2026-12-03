@@ -891,6 +891,10 @@ void Core::_record_swarm_cursor(
     auto ns_val = static_cast<int16_t>(ns);
     auto conn = db.conn();
 
+    // One transaction for the lot: each statement would otherwise commit on its own, and a retrieve
+    // answer can carry a thousand hashes.
+    auto tx = conn.begin_immediate();
+
     // Every hash goes in, not just the ones that produced something we kept: the cursor is a
     // position in what this node returned, so leaving out what we ignored would park it behind
     // those and fetch them again on every retrieve.  Insertion order is the order the node returned
@@ -935,6 +939,8 @@ DELETE FROM swarm_hashes
             ns_val,
             node_id,
             SWARM_HASH_HISTORY);
+
+    tx.commit();
 }
 
 void Core::_handle_retrieve_response(
