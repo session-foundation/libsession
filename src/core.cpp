@@ -9,6 +9,7 @@
 #include <sodium/core.h>
 
 #include <cassert>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
@@ -26,6 +27,7 @@
 #include <session/session_protocol.hpp>
 #include <session/util.hpp>
 #include <session/xed25519.hpp>
+#include <span>
 #include <unordered_set>
 
 #include "core/swarm_request.hpp"
@@ -954,15 +956,65 @@ DELETE FROM swarm_hashes
     tx.commit();
 }
 
-/// A retrieve answer's one-to-one messages and what the retrieve does once they are handled.
-struct Core::DmSlices {
-    network::service_node node;
-    retrieved_namespace got;
-    /// The first message not handled yet.
-    size_t next = 0;
-    std::vector<config::Namespace> unfinished;
-    int round = 0;
-};
+namespace {
+
+    /// Items handed over a slice at a time, by `handle_in_slices`.  Which items, how each is
+    /// handled and what a slice leaves behind belong to whoever started the run; the slicing is the
+    /// same for all of them.
+    template <typename T>
+    struct SliceRun {
+        /// Must stay valid until `done` has run: the callbacks own whatever it points into.
+        std::span<const T> items;
+        /// Handles some of `items`; `last` when they are the run's last.
+        std::function<void(std::span<const T> some, bool last)> handle;
+        /// After each slice, with everything that slice handled: records how far the run got, so
+        /// that one dropped between slices resumes after the last rather than handling it again.
+        std::function<void(std::span<const T> slice)> after_slice;
+        /// Once the run ends.  `finished` is false when a slice threw, leaving the rest unhandled.
+        std::function<void(bool finished)> done;
+        /// The first item not handled yet.
+        size_t next = 0;
+    };
+
+    /// Handles `run` a slice at a time: as many items as fit in `budget`, at least two, then the
+    /// rest goes to the back of `jq`, so that work queued meanwhile runs between slices.  A budget
+    /// of zero handles them all in one go.
+    template <typename T>
+    void handle_in_slices(
+            quic::JobQueue& jq,
+            std::chrono::microseconds budget,
+            std::shared_ptr<SliceRun<T>> run) {
+        const auto& items = run->items;
+        auto started = std::chrono::steady_clock::now();
+        auto begin = run->next;
+        try {
+            // Handed over two at a time, so that the clock is read between them: handling a message
+            // costs a decryption and a write, a few milliseconds each on a phone in the background.
+            constexpr size_t AT_ONCE = 2;
+            do {
+                auto n = budget.count() <= 0 ? items.size() - run->next
+                                             : std::min(AT_ONCE, items.size() - run->next);
+                auto last = run->next + n == items.size();
+                run->handle(items.subspan(run->next, n), last);
+                run->next += n;
+            } while (run->next < items.size() &&
+                     std::chrono::steady_clock::now() - started < budget);
+
+            run->after_slice(items.subspan(begin, run->next - begin));
+        } catch (const std::exception& e) {
+            log::warning(cat, "Failed to handle a slice of received messages: {}", e.what());
+            run->done(false);
+            return;
+        }
+
+        if (run->next < items.size()) {
+            jq.call_soon([&jq, budget, run] { handle_in_slices(jq, budget, run); });
+            return;
+        }
+        run->done(true);
+    }
+
+}  // namespace
 
 void Core::_handle_retrieve_response(
         network::service_node node,
@@ -1018,58 +1070,33 @@ void Core::_handle_retrieve_response(
         return;
     }
 
-    if (dms) {
-        _receiving_slices = std::chrono::steady_clock::now();
-        _receive_dm_slice(std::make_shared<DmSlices>(
-                DmSlices{std::move(node), std::move(*dms), 0, std::move(unfinished), round}));
+    if (!dms) {
+        _after_retrieve(std::move(node), std::move(unfinished), round);
         return;
     }
 
-    _after_retrieve(std::move(node), std::move(unfinished), round);
-}
-
-void Core::_receive_dm_slice(std::shared_ptr<DmSlices> dms) {
-    auto& msgs = dms->got.messages;
-    auto started = std::chrono::steady_clock::now();
-    try {
-        // Handed over two at a time, so that the clock is read between them: handling one costs a
-        // decryption and a write, a few milliseconds each on a phone in the background.
-        constexpr size_t AT_ONCE = 2;
-        auto begin = dms->next;
-        do {
-            auto n = _receive_slice_budget.count() <= 0
-                           ? msgs.size() - dms->next
-                           : std::min(AT_ONCE, msgs.size() - dms->next);
-            auto last = dms->next + n == msgs.size();
-            receive_messages(
-                    std::span{msgs}.subspan(dms->next, n),
-                    config::Namespace::Default,
-                    last && !dms->got.more);
-            dms->next += n;
-        } while (dms->next < msgs.size() &&
-                 std::chrono::steady_clock::now() - started < _receive_slice_budget);
-
-        // Every slice records its own messages, so that a slice dropped at shutdown resumes from
-        // here rather than fetching what was already handled.
-        _record_swarm_cursor(
-                dms->node.remote_pubkey,
-                config::Namespace::Default,
-                std::span{msgs}.subspan(begin, dms->next - begin));
-
-        if (dms->next < msgs.size()) {
-            _jq.call_soon([this, dms] { _receive_dm_slice(dms); });
-            return;
-        }
-    } catch (const std::exception& e) {
-        log::warning(cat, "Failed to handle retrieved messages: {}", e.what());
+    // Shared by the callbacks: the messages span into its decoded bytes.
+    auto got = std::make_shared<retrieved_namespace>(std::move(*dms));
+    auto run = std::make_shared<SliceRun<SwarmMessage>>();
+    run->items = got->messages;
+    run->handle = [this, got](std::span<const SwarmMessage> some, bool last) {
+        receive_messages(some, config::Namespace::Default, last && !got->more);
+    };
+    run->after_slice = [this, node_pubkey = sn_pubkey](std::span<const SwarmMessage> slice) {
+        _record_swarm_cursor(node_pubkey, config::Namespace::Default, slice);
+    };
+    run->done = [this, got, node = std::move(node), unfinished = std::move(unfinished), round](
+                        bool finished) mutable {
         _receiving_slices.reset();
-        return;
-    }
+        if (!finished)
+            return;
+        if (got->more)
+            unfinished.push_back(config::Namespace::Default);
+        _after_retrieve(std::move(node), std::move(unfinished), round);
+    };
 
-    _receiving_slices.reset();
-    if (dms->got.more)
-        dms->unfinished.push_back(config::Namespace::Default);
-    _after_retrieve(std::move(dms->node), std::move(dms->unfinished), dms->round);
+    _receiving_slices = std::chrono::steady_clock::now();
+    handle_in_slices(_jq, _receive_slice_budget, std::move(run));
 }
 
 void Core::_after_retrieve(

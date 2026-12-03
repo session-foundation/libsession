@@ -419,13 +419,6 @@ class Core {
             std::string body,
             int round);
 
-    // A retrieve answer's one-to-one messages, handled a slice at a time.  Defined in core.cpp.
-    struct DmSlices;
-
-    // Handles `dms`' next slice: as many messages as fit in `_receive_slice_budget`, at least two.
-    // Queues the slice after it, or finishes the retrieve once none is left.
-    void _receive_dm_slice(std::shared_ptr<DmSlices> dms);
-
     // What a retrieve does once its answer is handled: subscribes to `node` if nothing reports
     // more, or asks it for the next round of `unfinished`.
     void _after_retrieve(
