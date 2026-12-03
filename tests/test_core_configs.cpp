@@ -814,3 +814,42 @@ TEST_CASE("Configs: a push already in flight is not duplicated", "[core][configs
         CHECK(c.net->sent_requests.size() == 1);
     });
 }
+
+TEST_CASE(
+        "Configs: a merge handled while shutting down is still reported",
+        "[core][configs][shutdown]") {
+    std::vector<config::Namespace> reported;
+    core::callbacks cbs;
+    cbs.configs_changed = [&](std::span<const config::Namespace> changed) {
+        reported.insert(reported.end(), changed.begin(), changed.end());
+    };
+    TempCore c{cbs};
+    auto pushed = TestHelper::on_loop(*c, [&] {
+        return contacts_from_another_device(
+                c, "050000000000000000000000000000000000000000000000000000000000000001");
+    });
+    auto incoming = as_swarm_messages(pushed);
+
+    // Let the push the new account owes fall due, with no network to send it, so that nothing is
+    // already scheduled when the shutdown begins.
+    TestHelper::on_loop(*c, [&] {
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+    });
+    REQUIRE_FALSE(TestHelper::on_loop(*c, [&] { return TestHelper::push_scheduled(c->configs); }));
+
+    std::vector<config::Namespace> reported_by_merge;
+    c->shutdown_with([&](quic::JobQueue& jq, std::function<void(bool)> on_drained) {
+        quic::drain(std::nullopt, std::move(on_drained), jq);
+        // Behind the job the drain has just queued to stop the timers.  Something owed a push, as
+        // a merge alongside a change of our own leaves it, is what used to try to arm one.
+        jq.call_soon([&] {
+            c->configs.user_profile().set_name("Leia");
+            c->receive_messages(incoming, config::Namespace::Contacts, true);
+            reported_by_merge = reported;
+        });
+    });
+
+    // By the merge itself, rather than by whatever flushed the configs after it.
+    CHECK(reported_by_merge == std::vector{config::Namespace::Contacts});
+}

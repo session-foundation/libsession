@@ -491,6 +491,9 @@ class TestHelper {
 
     static sqlite::Connection db_conn(core::Core& core) { return core.db.conn(); }
 
+    /// Whether Core's job queue still takes work, i.e. no shutdown has stopped it.
+    static bool queue_running(core::Core& core) { return core._jq.is_running(); }
+
     /// Where a url's cached file lives, with the cache key applied.
     ///
     /// Asked of the Client rather than computed, because the name is keyed on a secret only it

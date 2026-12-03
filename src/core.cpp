@@ -9,6 +9,7 @@
 #include <sodium/core.h>
 
 #include <cassert>
+#include <future>
 #include <nlohmann/json.hpp>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
@@ -75,42 +76,73 @@ quic::Loop& Core::loop() {
 }
 
 Core::~Core() {
-    // Before the Network goes, because a retrieve or a renew that fires while it is being torn down
-    // would reach it; stopping `_jq` below cancels them too, but only once the Network is already
-    // gone.  On the loop because the ids are only ever touched there.
-    call_get([this] {
-        for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
-            _remove_timer(*timer);
-    });
+    // Before any member goes: once it returns no job of ours can run, and none of what a component
+    // holds is thread-safe, so that guarantee is the point rather than a tidiness.
+    shutdown();
+}
 
-    // Blocking, and it must not run on the Network's own loop -- it does not, because a Core is
-    // destroyed by whoever owns it.  Before the queue is stopped rather than after: tearing the
-    // Network down fails whatever it still holds, and those completions marshal onto our queue,
-    // which throws if it has already been stopped.  Queued here they are simply cancelled below.
+void Core::_network_down() {
+    assert(_loop.inside());
+
+    // Left armed, these would go on firing until the drain reaches the queue, each only to find
+    // that there is no Network to use.
+    for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
+        _remove_timer(*timer);
+
+    // Blocking, and so never on the Network's own loop, which ~Network joins.  On ours it cannot
+    // deadlock: everything the Network reports as it goes -- the requests it fails, the connections
+    // it closes, its last status -- is queued here rather than waited for, ahead of the drain.
     _network.reset();
+}
 
-    // One job that settles and then shuts the queue down from inside itself, which is what
-    // `process_job_queue` is written for -- it re-checks the running flag between jobs, so nothing
-    // else in the batch runs once this returns.  `stop()` clears the queue and deletes every armed
-    // `call_later`, so by the time the members below are destroyed there is no job, no timer and no
-    // deferred deleter left that could reach one of them.  None of what a component holds is
-    // thread-safe, so that guarantee is the point rather than a tidiness.
-    //
-    // The dump goes first because a change settles a turn of the loop after it is made, and one
-    // made just before this is still queued ahead of us -- so it runs, and then this writes what it
-    // could not.
-    //
-    // Swallowed rather than propagated: this is a destructor, and a database that cannot be written
-    // is not something the caller tearing Core down can act on.
+void Core::_store_final_dumps() {
+    // Swallowed rather than propagated: a database that cannot be written is not something whoever
+    // is shutting Core down can act on, and the shutdown has to finish regardless.
     try {
-        call_get([this] {
-            if (globals.have_account())
-                configs.store_dumps();
-            _jq.stop();
-        });
+        if (globals.have_account())
+            configs.store_dumps();
     } catch (const std::exception& e) {
-        log::warning(cat, "Could not shut Core's queue down cleanly: {}", e.what());
+        log::warning(cat, "Could not write the config dumps at shutdown: {}", e.what());
     }
+}
+
+void Core::shutdown_with(queue_drainer drain, std::function<void(bool forced)> done) {
+    // On the loop's own queue, since `_jq` is what is being drained and an earlier shutdown may
+    // already have stopped it.  Deferred even when already on the loop, so that this returns at
+    // once and the Network is not destroyed underneath whatever called it.
+    _loop.call_later(0us, [this, drain = std::move(drain), done = std::move(done)] {
+        _state = run_state::shutting_down;
+        _network_down();
+        drain(_jq, [this, done](bool forced) {
+            // The dumps after the drain, so that they include whatever the drained work changed,
+            // and a change whose own write a forced drain dropped.
+            _loop.call([this, done, forced] {
+                _store_final_dumps();
+                if (done)
+                    done(forced);
+            });
+        });
+    });
+}
+
+bool Core::shutdown_with(queue_drainer drain) {
+    if (_loop.inside() || _disk_loop->inside())
+        throw std::logic_error{
+                "A Core, or a Client built on one, cannot be shut down or destroyed on Core's loop "
+                "thread or its disk loop thread: the shutdown waits for work that runs there"};
+
+    // Shared rather than on our stack: `done` is still returning on the loop thread when this one
+    // can already have returned.
+    auto result = std::make_shared<std::promise<bool>>();
+    auto forced = result->get_future();
+    shutdown_with(std::move(drain), [result](bool f) { result->set_value(f); });
+    return forced.get();
+}
+
+bool Core::shutdown(std::optional<std::chrono::milliseconds> timeout) {
+    return shutdown_with([timeout](quic::JobQueue& jq, std::function<void(bool)> on_drained) {
+        quic::drain(timeout, std::move(on_drained), jq);
+    });
 }
 
 network::Network& Core::_make_network(network_factory make, network::config::Config config) {
@@ -163,6 +195,8 @@ network::Network& Core::_make_network(network_factory make, network::config::Con
     // loop's, and constructed there too so that nothing the Network reports from its first moment
     // can be handled before it is attached.
     auto* net = _jq.call_get([&] {
+        if (_state == run_state::shutting_down)
+            throw std::logic_error{"Cannot attach a Network to a Core that is shutting down"};
         if (_network)
             throw network_already_attached{};
 
@@ -189,7 +223,7 @@ void Core::_remove_timer(quic::TimerID& timer) {
 }
 
 void Core::_update_receiving() {
-    if (_network && !_retrieve_timer)
+    if (_network && !_retrieve_timer && _state == run_state::running)
         _retrieve_timer = _jq.add_timer(_retrieve_interval, [this] { _start_receiving(); });
     else if (!_network)
         _remove_timer(_retrieve_timer);
@@ -720,7 +754,12 @@ void Core::_handle_profile_response(
         // Only a config opens it: an answer with nothing in it is the condition this routes around.
         if (!state->concluded && !state->grace_started) {
             state->grace_started = true;
-            _jq.call_later(PROFILE_FETCH_GRACE, [this, state] { _conclude_profile_fetch(*state); });
+            // Nothing more can arrive once shutting down, and nothing can be armed then either.
+            if (_state == run_state::shutting_down)
+                _conclude_profile_fetch(*state);
+            else
+                _jq.call_later(
+                        PROFILE_FETCH_GRACE, [this, state] { _conclude_profile_fetch(*state); });
         }
     }
 
@@ -1017,7 +1056,7 @@ void Core::_maybe_subscribe(const network::service_node& node) {
     call([this, node] {
         // Already have one, or are waiting on one: a subscription is with a single node, and
         // there is no reason to move while it works.
-        if (_sub_node)
+        if (_sub_node || _state != run_state::running)
             return;
 
         auto* net = _network.get();
@@ -1111,18 +1150,16 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
                         // Stop the periodic retrieves: from here the node pushes what arrives, and
                         // the only requests we make are the renew's and the probe's.
                         _remove_timer(_retrieve_timer);
-                        _sub_timer = _jq.add_timer(
-                                SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
-                        // TODO: remove the probe, and everything only it uses, once the network
-                        // requires storage server 2.12.0 or later.
-                        if (node.storage_server_version < MONITOR_ENDED_VERSION)
-                            _probe_timer = _jq.add_timer(
-                                    SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
 
                         log::info(
                                 cat,
                                 "Subscribed to {}; periodic retrieves stopped",
                                 node.remote_pubkey.hex());
+
+                        if (_state != run_state::running)
+                            return;
+
+                        _arm_subscription_timers();
 
                         // One last retrieve, against the member we just subscribed with.  Sent
                         // directly: `_start_receiving` declines once a subscription is held.
@@ -1137,6 +1174,16 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
                     }
                 });
             });
+}
+
+void Core::_arm_subscription_timers() {
+    _sub_timer = _jq.add_timer(SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
+
+    // TODO: remove the probe, and everything only it uses, once the network requires storage
+    // server 2.12.0 or later.
+    if (_sub_node->storage_server_version < MONITOR_ENDED_VERSION)
+        _probe_timer =
+                _jq.add_timer(SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
 }
 
 void Core::_subscription_renew() {

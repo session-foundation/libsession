@@ -492,3 +492,31 @@ TEST_CASE("Receive: only a node older than 2.12.0 is probed", "[core][retrieve]"
         CHECK_FALSE(r.probe);
     }
 }
+
+TEST_CASE(
+        "Receive: a subscription confirmed while shutting down arms nothing", "[core][retrieve]") {
+    TempCore core;
+    network::config::Config config;
+    config.router = network::opt::router::Type::direct;
+    auto* net = attach_mock_network<HoldingNetwork>(*core, std::move(config));
+    net->current_node.remote_pubkey[0] = std::byte{0x01};
+    net->current_node.storage_server_version = {2, 11, 0};
+    net->hold_if = [](const network::Request& r) { return r.endpoint == "monitor"; };
+    net->answer_at_teardown = [](const network::Request&) -> std::optional<std::string> {
+        return "d7:successi1ee";
+    };
+
+    // The subscribe is held until the network goes, which is when it is confirmed.
+    TestHelper::start_receiving(*core);
+    auto retrieve = net->sent_requests.back();
+    retrieve.callback(true, false, 200, {}, make_empty_response(*retrieve.request.body).dump());
+    TestHelper::drain(*core);
+    net->holding.get_future().wait();
+
+    CHECK_FALSE(core->shutdown());
+    auto r = TestHelper::receiving(*core);
+    CHECK(r.subscribed);
+    CHECK_FALSE(r.renew);
+    CHECK_FALSE(r.probe);
+    CHECK_FALSE(r.poll);
+}

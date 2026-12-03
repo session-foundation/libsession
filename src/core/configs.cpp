@@ -312,6 +312,11 @@ void Configs::_schedule_settle() {
 }
 
 void Configs::_schedule_push() {
+    // Arming the debounce is Core starting a push of its own accord, which it does only while
+    // running; whatever this leaves owed is still dumped, and still reported by needs_push().
+    if (core.state() != run_state::running)
+        return;
+
     auto now = std::chrono::steady_clock::now();
     _last_change = now;
     if (_burst_started == std::chrono::steady_clock::time_point{})

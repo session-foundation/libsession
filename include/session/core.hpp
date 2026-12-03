@@ -217,6 +217,17 @@ struct network_already_attached : std::logic_error {
                     "supported"} {}
 };
 
+/// Whether Core is starting work on its own -- polling, renewing a subscription, pushing configs it
+/// has changed -- or has stopped doing so because it is shutting down.
+///
+/// Every place that would start something of its own accord asks this first, on Core's loop.  A
+/// shutdown has to be able to run what is already queued without that work starting more: the
+/// drain has stopped the queue's timers by then, so arming one would fail part-way through a job.
+enum class run_state {
+    running,
+    shutting_down,
+};
+
 /// Opens the account without inventing an identity for it.
 ///
 /// Ordinarily a Core with no stored seed and no predefined_seed generates one, which gives an
@@ -332,6 +343,12 @@ class Core {
     quic::TimerID _retrieve_timer;
     void _remove_timer(quic::TimerID& timer);
     void _update_receiving();
+
+    // The two halves of a shutdown either side of the drain, both on the loop and both harmless to
+    // repeat: the first stops receiving and destroys the Network, the second writes the config
+    // dumps.
+    void _network_down();
+    void _store_final_dumps();
 
     // What attaching a network and the retrieve timer both call: sends a retrieve, unless there is
     // no network or a subscription is already delivering.
@@ -470,6 +487,9 @@ class Core {
     // an established connection and its cursors are current.
     void _maybe_subscribe(const network::service_node& node);
     void _send_subscribe(network::Network* net, network::service_node node);
+
+    // The renewal, and the probe for a node too old to say when the subscription ends.
+    void _arm_subscription_timers();
 
     // Re-sends the subscribe, so that the server's expiry never elapses on a connection that is
     // still up.
@@ -635,9 +655,66 @@ class Core {
         init();
     }
 
-    /// Destroys the Network and stops Core's queue before letting anything else go; see the
-    /// definition.
+    /// Runs `shutdown()`, with no time limit, before any member is destroyed.  Like `shutdown`, it
+    /// must not run on Core's loop thread or its disk loop thread.
     ~Core();
+
+    /// Shuts this Core down for good, blocking until it is done: brings the Network down, runs
+    /// everything queued on Core's job queue -- including whatever that work queues in turn -- and
+    /// then writes the config dumps.
+    ///
+    /// The Network goes first.  Destroying it fails every request still in flight, so their
+    /// completions are queued before the queue is drained and are run as part of it, and nothing is
+    /// left that could call back once it has finished.
+    ///
+    /// `timeout` bounds how long the queued work is given.  If some is still outstanding when it
+    /// runs out the queue is stopped anyway, and that work is dropped; a job already running
+    /// finishes first.  Returns `forced`: true if that happened, false if the queue ran dry.  With
+    /// no timeout this waits for as long as the work takes.
+    ///
+    /// This is the point of no return.  Once it has returned, the only thing to do with the Core is
+    /// destroy it: anything that would queue work on it throws, as posting to a stopped queue does.
+    ///
+    /// Safe to call more than once, each call doing whatever is left, which after the first that
+    /// completed is nothing.  `~Core` calls it, so an application only calls it itself to set a
+    /// time limit, or to have the work finished at a moment of its choosing rather than at
+    /// destruction.  A `client::Client` shuts its Core down as part of its own `shutdown`, which is
+    /// what an application using one calls instead.
+    ///
+    /// @throws std::logic_error if called on Core's loop thread or its disk loop thread, which run
+    /// the work this waits for.
+    bool shutdown(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+
+    /// Hands Core's job queue to the drain in `shutdown_with`: called with that queue, it has to
+    /// start a non-blocking `oxen::quic::drain` of it together with the caller's own queues, and
+    /// have that drain report to `on_drained`.
+    using queue_drainer = std::function<void(
+            quic::JobQueue& core_queue, std::function<void(bool forced)> on_drained)>;
+
+    /// The `shutdown` sequence for a layer built on top of Core whose own job queues hand work to
+    /// Core's and take it back, so that all of them have to be drained together: emptied one at a
+    /// time, whatever one handed to another after that one had stopped would be lost.
+    /// `client::Client` is such a layer.
+    ///
+    /// The Network is brought down, then `drain` is called once, on Core's loop, to drain Core's
+    /// queue with the layer's, and once it reports, the config dumps are written:
+    ///
+    ///     core.shutdown_with([this, timeout](quic::JobQueue& core_queue, auto on_drained) {
+    ///         drain(timeout, std::move(on_drained), core_queue, my_queue);
+    ///     });
+    ///
+    /// Naming Core's queue first has `on_drained` delivered on Core's loop, where the rest of the
+    /// sequence runs, rather than costing a hop back to it.
+    ///
+    /// The first form returns at once, and calls `done` with what the drain reported, on Core's
+    /// loop, as the very last step.  The second blocks until then and returns it, and throws as
+    /// `shutdown` does when called on the wrong thread.  Either is safe to repeat, as `shutdown`
+    /// is.
+    void shutdown_with(queue_drainer drain, std::function<void(bool forced)> done);
+    bool shutdown_with(queue_drainer drain);
+
+    /// Where Core stands; see `run_state`.  Only meaningful on Core's loop, where it changes.
+    run_state state() const { return _state; }
 
     /// Builds a Network for `make_network`'s factory form from the config it is handed, which it
     /// must pass on: the config carries the hooks the Network reports to Core through.
@@ -888,9 +965,9 @@ class Core {
     /// `call_soon` queues it either way; `call_later` queues it after a delay; and `call_get`
     /// blocks the calling thread until `f` has run, handing back whatever it returned.
     ///
-    /// Unlike `loop()`, work put here is *cancelled* when Core goes away, so a job still
-    /// outstanding is dropped rather than run against half-destroyed components.  Queueing onto a
-    /// stopped queue throws rather than doing so silently.
+    /// Unlike `loop()`, work put here is finished -- or dropped, by a `shutdown` whose time limit
+    /// ran out -- before Core's components go, so no job can run against half-destroyed ones.
+    /// Queueing once the queue has been shut down throws rather than doing so silently.
     template <typename F>
     void call(F&& f) {
         _jq.call(std::forward<F>(f));
@@ -962,13 +1039,15 @@ class Core {
     // which necessarily runs on the constructing thread, is not treated as misuse.
     bool _constructed = false;
 
+    // See `run_state`.  Touched only on the loop.
+    run_state _state = run_state::running;
+
     // Where component work runs.  A queue of our own rather than the loop's shared one so that
-    // whatever is still outstanding is *cancelled* when Core goes away instead of running against
-    // components that are already destroyed -- the same reason Client keeps its own.
+    // `shutdown` can drain and stop it before any component is destroyed, which the loop's own
+    // queue cannot be -- the same reason Client keeps its own.
     //
-    // Declared near the bottom so it is destroyed early, before the components its jobs reach.  It
-    // has to be destroyed while `_loop` is still alive, which it is: `_loop` is declared first and
-    // so is destroyed last.
+    // It has to be destroyed while `_loop` is still alive, which it is: `_loop` is declared first
+    // and so is destroyed last.
     quic::JobQueue _jq{_loop};
 };
 
