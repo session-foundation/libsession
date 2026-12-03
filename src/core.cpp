@@ -591,6 +591,15 @@ void Core::_start_receiving() {
         return;
     }
 
+    if (_receiving_slices) {
+        if (std::chrono::steady_clock::now() - *_receiving_slices < RECEIVING_SLICES_STALE) {
+            log::debug(cat, "Not retrieving: the last answer's messages are still being handled");
+            return;
+        }
+        log::error(cat, "Retrieving again: the last answer's messages stopped being handled");
+        _receiving_slices.reset();
+    }
+
     log::debug(cat, "Retrieving from swarm for {}", globals.session_id_hex());
     _send_retrieve({RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, std::nullopt);
 }
@@ -945,6 +954,16 @@ DELETE FROM swarm_hashes
     tx.commit();
 }
 
+/// A retrieve answer's one-to-one messages and what the retrieve does once they are handled.
+struct Core::DmSlices {
+    network::service_node node;
+    retrieved_namespace got;
+    /// The first message not handled yet.
+    size_t next = 0;
+    std::vector<config::Namespace> unfinished;
+    int round = 0;
+};
+
 void Core::_handle_retrieve_response(
         network::service_node node,
         std::vector<config::Namespace> namespaces,
@@ -956,6 +975,10 @@ void Core::_handle_retrieve_response(
     // Namespaces the node says it has more of, to continue in another round.  Collected rather than
     // continued in place because the cursor each one resumes from is written below.
     std::vector<config::Namespace> unfinished;
+
+    // The one-to-one messages, handled after everything else in the answer and in slices: an answer
+    // can hold more of them than should run as one job.
+    std::optional<retrieved_namespace> dms;
 
     try {
         auto json = nlohmann::json::parse(body);
@@ -978,6 +1001,11 @@ void Core::_handle_retrieve_response(
             if (!got)
                 continue;
 
+            if (ns == config::Namespace::Default) {
+                dms = std::move(got);
+                continue;
+            }
+
             const auto& swarm_messages = got->messages;
             receive_messages(swarm_messages, ns, !got->more);
             if (got->more)
@@ -990,6 +1018,62 @@ void Core::_handle_retrieve_response(
         return;
     }
 
+    if (dms) {
+        _receiving_slices = std::chrono::steady_clock::now();
+        _receive_dm_slice(std::make_shared<DmSlices>(
+                DmSlices{std::move(node), std::move(*dms), 0, std::move(unfinished), round}));
+        return;
+    }
+
+    _after_retrieve(std::move(node), std::move(unfinished), round);
+}
+
+void Core::_receive_dm_slice(std::shared_ptr<DmSlices> dms) {
+    auto& msgs = dms->got.messages;
+    auto started = std::chrono::steady_clock::now();
+    try {
+        // Handed over two at a time, so that the clock is read between them: handling one costs a
+        // decryption and a write, a few milliseconds each on a phone in the background.
+        constexpr size_t AT_ONCE = 2;
+        auto begin = dms->next;
+        do {
+            auto n = _receive_slice_budget.count() <= 0
+                           ? msgs.size() - dms->next
+                           : std::min(AT_ONCE, msgs.size() - dms->next);
+            auto last = dms->next + n == msgs.size();
+            receive_messages(
+                    std::span{msgs}.subspan(dms->next, n),
+                    config::Namespace::Default,
+                    last && !dms->got.more);
+            dms->next += n;
+        } while (dms->next < msgs.size() &&
+                 std::chrono::steady_clock::now() - started < _receive_slice_budget);
+
+        // Every slice records its own messages, so that a slice dropped at shutdown resumes from
+        // here rather than fetching what was already handled.
+        _record_swarm_cursor(
+                dms->node.remote_pubkey,
+                config::Namespace::Default,
+                std::span{msgs}.subspan(begin, dms->next - begin));
+
+        if (dms->next < msgs.size()) {
+            _jq.call_soon([this, dms] { _receive_dm_slice(dms); });
+            return;
+        }
+    } catch (const std::exception& e) {
+        log::warning(cat, "Failed to handle retrieved messages: {}", e.what());
+        _receiving_slices.reset();
+        return;
+    }
+
+    _receiving_slices.reset();
+    if (dms->got.more)
+        dms->unfinished.push_back(config::Namespace::Default);
+    _after_retrieve(std::move(dms->node), std::move(dms->unfinished), dms->round);
+}
+
+void Core::_after_retrieve(
+        network::service_node node, std::vector<config::Namespace> unfinished, int round) {
     // Nothing reports more, so this node's namespaces are drained and its cursors are current --
     // which is exactly the state a subscription has to start from, or the gap between the last
     // retrieve and the subscription taking effect would be lost.
@@ -1002,7 +1086,7 @@ void Core::_handle_retrieve_response(
         log::warning(
                 cat,
                 "Stopping retrieve from {} after {} rounds; {} namespace(s) still report more",
-                sn_pubkey.hex(),
+                node.remote_pubkey.hex(),
                 RETRIEVE_MAX_ROUNDS,
                 unfinished.size());
         return;

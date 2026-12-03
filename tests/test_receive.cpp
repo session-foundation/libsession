@@ -431,6 +431,108 @@ static std::vector<std::byte> dm_to(core::Core& core, const b64& sender_sk, std:
             sender_sk, recipient, x25519, mlkem768, to_span(body), std::nullopt);
 }
 
+namespace {
+// A Core counting the one-to-one messages it receives, with `count` of them waiting on its swarm.
+struct DmReceiver {
+    int received = 0;
+    TempCore core;
+    MockNetwork* net;
+    Answer answer;
+
+    explicit DmReceiver(int count) : core{callbacks()} {
+        core->devices.active_account_keys();
+        b32 pk;
+        b64 sk;
+        ed25519::keypair(pk, sk);
+        for (int i = 0; i < count; i++)
+            answer[0].emplace_back(dm_to(*core, sk, "message"), "d" + std::to_string(i));
+        net = attach_mock_network(*core);
+        net->current_node.remote_pubkey[0] = std::byte{0x01};
+    }
+
+    core::callbacks callbacks() {
+        core::callbacks cbs;
+        cbs.message_received = [this](core::ReceivedMessage&&) { received++; };
+        return cbs;
+    }
+
+    std::optional<std::string> dm_cursor() {
+        return TestHelper::namespace_last_hash(*core, 0, net->current_node.remote_pubkey);
+    }
+};
+}  // namespace
+
+TEST_CASE(
+        "Receive: an answer's one-to-one messages are handled a slice at a time",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    // As short as it goes: every slice handles the least it can, two messages.
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto first = *r.net->sent_requests[0].request.body;
+    auto resp = make_batch_response(first, r.answer);
+    set_more(resp, first, 0);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true, false, 200, {}, resp.dump());
+
+    // Looked at between two slices, in one job: the loop goes on with the rest the moment it ends.
+    // The first slice ran as the answer arrived and the second before this, and each recorded the
+    // cursor for what it handled, so a slice dropped at shutdown resumes from there.  While they
+    // are being handled no other retrieve starts, so none fetches them again.
+    auto [received, cursor, slicing, sent] = TestHelper::on_loop(*r.core, [&] {
+        TestHelper::start_receiving(*r.core);
+        return std::tuple{
+                r.received,
+                r.dm_cursor(),
+                TestHelper::receiving_slices(*r.core),
+                r.net->sent_requests.size()};
+    });
+    CHECK(received == 4);
+    CHECK(cursor == "d3");
+    CHECK(slicing);
+    CHECK(sent == 1);
+
+    TestHelper::drain(*r.core);
+    CHECK(r.received == 10);
+    CHECK(r.dm_cursor() == "d9");
+
+    // The next round, for the namespace reporting more, goes out only after the last slice, from
+    // the cursor that slice left.
+    REQUIRE(r.net->sent_requests.size() == 2);
+    auto second = *r.net->sent_requests[1].request.body;
+    CHECK(namespaces_in(second) == std::vector<int16_t>{0});
+    CHECK(params_for(second, 0)["last_hash"] == "d9");
+}
+
+TEST_CASE(
+        "Receive: work queued while an answer is handled runs between its slices",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true,
+          false,
+          200,
+          {},
+          make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump());
+
+    // Queued behind the second slice only, not behind the whole answer.
+    CHECK(TestHelper::on_loop(*r.core, [&] { return r.received; }) == 4);
+
+    TestHelper::drain(*r.core);
+    CHECK(r.received == 10);
+    CHECK_FALSE(TestHelper::receiving_slices(*r.core));
+
+    // Done, so receiving goes on as before.
+    TestHelper::start_receiving(*r.core);
+    CHECK(r.net->sent_requests.size() == 2);
+}
+
 TEST_CASE(
         "Receive: a message for an account key that arrives in the same answer decrypts",
         "[core][retrieve]") {

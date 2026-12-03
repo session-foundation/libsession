@@ -419,6 +419,32 @@ class Core {
             std::string body,
             int round);
 
+    // A retrieve answer's one-to-one messages, handled a slice at a time.  Defined in core.cpp.
+    struct DmSlices;
+
+    // Handles `dms`' next slice: as many messages as fit in `_receive_slice_budget`, at least two.
+    // Queues the slice after it, or finishes the retrieve once none is left.
+    void _receive_dm_slice(std::shared_ptr<DmSlices> dms);
+
+    // What a retrieve does once its answer is handled: subscribes to `node` if nothing reports
+    // more, or asks it for the next round of `unfinished`.
+    void _after_retrieve(
+            network::service_node node, std::vector<config::Namespace> unfinished, int round);
+
+    // How long one slice of a retrieve's one-to-one messages may run before the rest goes to the
+    // back of the queue.  Zero handles them all in one go.
+    std::chrono::microseconds _receive_slice_budget{RECEIVE_SLICE_BUDGET};
+    static constexpr std::chrono::microseconds RECEIVE_SLICE_BUDGET = std::chrono::milliseconds{50};
+
+    // When the answer whose one-to-one messages are being handled in slices was started, or
+    // nothing.  A retrieve does not start while it is set, so that the next one cannot fetch the
+    // slices not yet handled again.
+    std::optional<std::chrono::steady_clock::time_point> _receiving_slices;
+
+    // A slice run older than this no longer holds retrieves back.  Every slice either queues the
+    // next or clears `_receiving_slices`, so this is only reached through a bug, and logged as one.
+    static constexpr auto RECEIVING_SLICES_STALE = std::chrono::seconds{60};
+
     // Records where `node`'s next retrieve of `ns` resumes from.  The node is a parameter rather
     // than something read from the surroundings because the cursor is kept per (namespace, node):
     // writing one member's cursor from another's answer is individually plausible and shows up
