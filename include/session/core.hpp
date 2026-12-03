@@ -483,8 +483,14 @@ class Core {
     // Gives up the subscription and returns to periodic retrieves.
     void _drop_subscription(std::string_view why);
 
-    // Feeds one pushed message in as though it had been retrieved.
-    void _handle_server_push(std::string_view endpoint, std::span<const std::byte> body);
+    // Feeds one pushed message in as though it had been retrieved, or ends the subscription when
+    // the node says it no longer stores us.
+    void _handle_server_push(
+            const network::ed25519_pubkey& node,
+            std::string_view endpoint,
+            std::span<const std::byte> body);
+    void _handle_monitor_ended(
+            const network::ed25519_pubkey& node, std::span<const std::byte> body);
 
     // Decrypts and dispatches one-to-one messages from Namespace::Default.
     void _handle_direct_messages(std::span<const SwarmMessage> messages);

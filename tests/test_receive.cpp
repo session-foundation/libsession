@@ -1,4 +1,5 @@
 #include <oxenc/base64.h>
+#include <oxenc/bt_producer.h>
 #include <oxenc/hex.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -403,4 +404,91 @@ TEST_CASE("Receive: nothing is retrieved while a subscription is held", "[core][
     // ...and from then on that member pushes, so starting to receive sends nothing.
     TestHelper::start_receiving(*core);
     CHECK(mock_net->sent_requests.size() == 4);
+}
+
+namespace {
+
+// Takes Core through a drained retrieve to a confirmed subscription with `mock_net`'s current node,
+// as a routing mode that can receive pushes does.  Leaves the requests it answered in place.
+void subscribe(TempCore& core, MockNetwork& mock_net) {
+    // Each answer is copied out first: answering sends more, which can reallocate the list the
+    // callback lives in.
+    TestHelper::start_receiving(*core);
+    auto retrieve = mock_net.sent_requests.back();
+    retrieve.callback(true, false, 200, {}, make_empty_response(*retrieve.request.body).dump());
+    TestHelper::drain(*core);
+    auto confirm = mock_net.sent_requests.back();
+    REQUIRE(confirm.request.endpoint == "monitor");
+    confirm.callback(true, false, 200, {}, "d7:successi1ee");
+    TestHelper::drain(*core);
+    REQUIRE(TestHelper::receiving(*core).subscribed);
+}
+
+MockNetwork* attach_pushing_network(TempCore& core, std::array<uint16_t, 3> version) {
+    network::config::Config config;
+    config.router = network::opt::router::Type::direct;
+    auto* mock_net = attach_mock_network(*core, std::move(config));
+    mock_net->current_node.remote_pubkey[0] = std::byte{0x01};
+    mock_net->current_node.storage_server_version = version;
+    return mock_net;
+}
+
+std::string monitor_ended_for(std::span<const std::byte> account) {
+    oxenc::bt_dict_producer d;
+    d.append("@", to_string_view(account));
+    d.append("errcode", 6);
+    d.append("error", "Account is no longer stored by this service node's swarm");
+    return std::move(d).str();
+}
+
+}  // namespace
+
+TEST_CASE("Receive: monitor_ended ends the subscription", "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_pushing_network(core, {2, 12, 0});
+    subscribe(core, *mock_net);
+    auto node = mock_net->current_node.remote_pubkey;
+
+    // About some other account, or from a node we are not subscribed with: not ours to act on.
+    b33 stranger{};
+    stranger[0] = std::byte{0x05};
+    TestHelper::server_push(*mock_net, node, "monitor_ended", to_span(monitor_ended_for(stranger)));
+    auto other = node;
+    other[1] = std::byte{0x02};
+    TestHelper::server_push(
+            *mock_net,
+            other,
+            "monitor_ended",
+            to_span(monitor_ended_for(core->globals.session_id())));
+    TestHelper::drain(*core);
+    CHECK(TestHelper::receiving(*core).subscribed);
+
+    TestHelper::server_push(
+            *mock_net,
+            node,
+            "monitor_ended",
+            to_span(monitor_ended_for(core->globals.session_id())));
+    TestHelper::drain(*core);
+    auto r = TestHelper::receiving(*core);
+    CHECK_FALSE(r.subscribed);
+    CHECK_FALSE(r.renew);
+    CHECK(r.poll);
+}
+
+TEST_CASE("Receive: only a node older than 2.12.0 is probed", "[core][retrieve]") {
+    TempCore core;
+    SECTION("2.11.x") {
+        auto* mock_net = attach_pushing_network(core, {2, 11, 9});
+        subscribe(core, *mock_net);
+        auto r = TestHelper::receiving(*core);
+        CHECK(r.renew);
+        CHECK(r.probe);
+    }
+    SECTION("2.12.0") {
+        auto* mock_net = attach_pushing_network(core, {2, 12, 0});
+        subscribe(core, *mock_net);
+        auto r = TestHelper::receiving(*core);
+        CHECK(r.renew);
+        CHECK_FALSE(r.probe);
+    }
 }

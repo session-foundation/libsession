@@ -410,6 +410,31 @@ class TestHelper {
         core.call_get([&core] { core._start_receiving(); });
     }
 
+    /// Pushes `body` at Core as the storage server `node` would, on the Network's loop.
+    static void server_push(
+            network::Network& net,
+            const network::ed25519_pubkey& node,
+            std::string_view endpoint,
+            std::span<const std::byte> body) {
+        net._loop->call_get([&] { net.config.on_server_push(node, endpoint, body); });
+    }
+
+    /// What Core's receiving is doing: whether a subscription is held, and which of its timers --
+    /// the periodic retrieve, the subscription's renewal and its probe -- are armed.  Read on the
+    /// loop itself, so that it can still be asked once Core's queue has stopped.
+    struct Receiving {
+        bool subscribed, poll, renew, probe;
+    };
+    static Receiving receiving(core::Core& core) {
+        return core.loop().call_get([&] {
+            return Receiving{
+                    core._subscribed,
+                    static_cast<bool>(core._retrieve_timer),
+                    static_cast<bool>(core._sub_timer),
+                    static_cast<bool>(core._probe_timer)};
+        });
+    }
+
     /// Stops attaching a network from starting to receive at once, for a test that drives every
     /// retrieve itself.
     static void no_receive_on_attach(core::Core& core) { core._receive_on_attach = false; }

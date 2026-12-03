@@ -130,17 +130,11 @@ network::Network& Core::_make_network(network_factory make, network::config::Con
     // A pushed body is copied because it has to be: the span is the transport's buffer and is only
     // valid for the duration of this call, so anything deferred must own its bytes.  That cost is
     // what a push is worth -- a retrieve response arrives the same way and is copied too.
-    //
-    // Which node sent it is deliberately not checked: `_sub_node` is our loop's, and by the time
-    // this runs the answer could have changed anyway.  It does not need to be, either --
-    // everything here is authenticated downstream, replays dedup on the swarm hash, and configs
-    // merge by seqno, so the worst a connected node achieves by pushing us something is making us
-    // do work we would have done anyway.
-    config.on_server_push = [this](const network::ed25519_pubkey& /*node*/,
+    config.on_server_push = [this](const network::ed25519_pubkey& node,
                                    std::string_view endpoint,
                                    std::span<const std::byte> body) {
-        call([this, endpoint = std::string{endpoint}, body = to_vector(body)] {
-            _handle_server_push(endpoint, body);
+        call([this, node, endpoint = std::string{endpoint}, body = to_vector(body)] {
+            _handle_server_push(node, endpoint, body);
         });
     };
 
@@ -366,8 +360,14 @@ static constexpr int16_t PROBE_NAMESPACE = -3741;
 // A probe is answered or it is not; there is no reason to spend the swarm budget on it.
 static constexpr auto PROBE_TIMEOUT = 10s;
 
-// What the storage server pushes a subscribed client, as the endpoint of a request of its own.
+// What the storage server pushes a subscribed client, as the endpoint of a request of its own: a
+// message, and the end of the subscription when the account stops being the node's to store.
 static constexpr auto NOTIFY_ENDPOINT = "notify"sv;
+static constexpr auto MONITOR_ENDED_ENDPOINT = "monitor_ended"sv;
+
+// The first storage server version to send `monitor_ended`, before which only probing notices that
+// a subscription has stopped applying.
+static constexpr std::array<uint16_t, 3> MONITOR_ENDED_VERSION{2, 12, 0};
 
 // How many times a swarm request is re-aimed after a 421 before it is given up on.
 //
@@ -1106,8 +1106,11 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
                         _remove_timer(_retrieve_timer);
                         _sub_timer = _jq.add_timer(
                                 SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
-                        _probe_timer = _jq.add_timer(
-                                SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
+                        // TODO: remove the probe, and everything only it uses, once the network
+                        // requires storage server 2.12.0 or later.
+                        if (node.storage_server_version < MONITOR_ENDED_VERSION)
+                            _probe_timer = _jq.add_timer(
+                                    SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
 
                         log::info(
                                 cat,
@@ -1140,10 +1143,10 @@ void Core::_subscription_renew() {
 // Asks the subscribed node to retrieve a namespace that is always empty, purely for the 421 we get
 // back if it has stopped holding our swarm.
 //
-// This exists because a subscription that has stopped applying is *silent*.  The storage server
-// runs no swarm check when subscribing and none when a swarm changes underneath one:
-// `get_notifiers` simply stops matching, so a client that has stopped retrieving cannot tell
-// "nothing has been sent to me" from "I am subscribed to a node that no longer holds my messages".
+// Only for a node older than storage server 2.12.0.  From that version a node that stops storing
+// the account says so with `monitor_ended`; before it, a subscription that has stopped applying is
+// *silent*, so a client that has stopped retrieving cannot tell "nothing has been sent to me" from
+// "I am subscribed to a node that no longer holds my messages".
 //
 // It is deliberately the cheapest question that still produces a 421.  The storage server decides
 // that from the pubkey alone, on the first two lines of its retrieve handler -- before the
@@ -1158,10 +1161,6 @@ void Core::_subscription_renew() {
 // - that no swarm_pubkey is set on the request, which is what stops the network layer from
 //   quietly retrying a 421 on some other swarm member and reporting success.  We are asking about
 //   this node specifically; an answer from a different one would defeat the point.
-//
-// Temporary.  The storage server is gaining a notification that tells a subscriber outright when
-// its subscription has stopped applying, and carries the replacement swarm with it.  Once that has
-// been deployed widely enough this can go, though it has to outlive the last un-upgraded node.
 void Core::_subscription_probe() {
     if (!_sub_node)
         return;
@@ -1235,7 +1234,17 @@ void Core::_drop_subscription(std::string_view why) {
     _update_receiving();
 }
 
-void Core::_handle_server_push(std::string_view endpoint, std::span<const std::byte> body) {
+void Core::_handle_server_push(
+        const network::ed25519_pubkey& node,
+        std::string_view endpoint,
+        std::span<const std::byte> body) {
+    if (endpoint == MONITOR_ENDED_ENDPOINT)
+        return _handle_monitor_ended(node, body);
+
+    // Which node sent a message is deliberately not checked: `_sub_node` could have changed since,
+    // and it does not need to be -- everything here is authenticated downstream, replays dedup on
+    // the swarm hash, and configs merge by seqno, so the worst a connected node achieves by pushing
+    // us something is making us do work we would have done anyway.
     if (endpoint != NOTIFY_ENDPOINT) {
         log::debug(cat, "Ignoring pushed '{}': not a notification", endpoint);
         return;
@@ -1279,6 +1288,26 @@ void Core::_handle_server_push(std::string_view endpoint, std::span<const std::b
             to_span(data), std::move(hash), from_epoch_ms(timestamp), from_epoch_ms(expiry)};
 
     receive_messages({&msg, 1}, static_cast<config::Namespace>(ns_val), true);
+}
+
+void Core::_handle_monitor_ended(
+        const network::ed25519_pubkey& node, std::span<const std::byte> body) {
+    // The replacement swarm it carries is not used: dropping the subscription goes back to
+    // retrieving, which finds the account's swarm the ordinary way.
+    std::string_view account;
+    try {
+        oxenc::bt_dict_consumer d{to_string_view(body)};
+        account = d.require<std::string_view>("@");
+    } catch (const std::exception& e) {
+        log::warning(cat, "Could not parse pushed monitor_ended: {}", e.what());
+        return;
+    }
+
+    if (!_sub_node || _sub_node->remote_pubkey != node ||
+        !std::ranges::equal(std::as_bytes(std::span{account}), globals.session_id()))
+        return;
+
+    _drop_subscription("node no longer holds our swarm");
 }
 
 PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) {
