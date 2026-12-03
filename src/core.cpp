@@ -593,13 +593,13 @@ void Core::_start_receiving() {
         return;
     }
 
-    if (_receiving_slices) {
-        if (std::chrono::steady_clock::now() - *_receiving_slices < RECEIVING_SLICES_STALE) {
+    if (_receiving_slices > 0) {
+        if (std::chrono::steady_clock::now() - _receiving_slices_since < RECEIVING_SLICES_STALE) {
             log::debug(cat, "Not retrieving: the last answer's messages are still being handled");
             return;
         }
         log::error(cat, "Retrieving again: the last answer's messages stopped being handled");
-        _receiving_slices.reset();
+        _receiving_slices = 0;
     }
 
     log::debug(cat, "Retrieving from swarm for {}", globals.session_id_hex());
@@ -1087,7 +1087,9 @@ void Core::_handle_retrieve_response(
     };
     run->done = [this, got, node = std::move(node), unfinished = std::move(unfinished), round](
                         bool finished) mutable {
-        _receiving_slices.reset();
+        // Not below zero: a run that outlasted RECEIVING_SLICES_STALE was already written off.
+        if (_receiving_slices > 0)
+            --_receiving_slices;
         if (!finished)
             return;
         if (got->more)
@@ -1095,7 +1097,8 @@ void Core::_handle_retrieve_response(
         _after_retrieve(std::move(node), std::move(unfinished), round);
     };
 
-    _receiving_slices = std::chrono::steady_clock::now();
+    ++_receiving_slices;
+    _receiving_slices_since = std::chrono::steady_clock::now();
     handle_in_slices(_jq, _receive_slice_budget, std::move(run));
 }
 

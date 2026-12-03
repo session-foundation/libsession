@@ -534,6 +534,77 @@ TEST_CASE(
 }
 
 TEST_CASE(
+        "Receive: two answers handled at once both hold the next retrieve back",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+    auto retrieves = [&r] {
+        return std::ranges::count_if(
+                r.net->sent_requests, [](const auto& s) { return s.request.endpoint == "batch"; });
+    };
+
+    // Two retrieves out at once, as when a subscription is confirmed while one is in flight and the
+    // confirmation sends its last.
+    TestHelper::start_receiving(*r.core);
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 2);
+    Answer shorter;
+    shorter[0].assign(r.answer[0].begin(), r.answer[0].begin() + 4);
+    auto longer_reply = r.net->sent_requests[0].callback;
+    auto shorter_reply = r.net->sent_requests[1].callback;
+    auto longer_resp = make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump();
+    auto shorter_resp = make_batch_response(*r.net->sent_requests[1].request.body, shorter).dump();
+
+    // Both arrive in one job, so their slices take turns.  Looked at after the second round of
+    // them, the shorter is done and the longer is not, and a retrieve asked for then still waits.
+    int received = 0;
+    bool slicing = false;
+    std::ptrdiff_t before = 0, after = 0;
+    TestHelper::on_loop(*r.core, [&] {
+        longer_reply(true, false, 200, {}, longer_resp);
+        shorter_reply(true, false, 200, {}, shorter_resp);
+        r.core->call_soon([&] {
+            received = r.received;
+            slicing = TestHelper::receiving_slices(*r.core);
+            before = retrieves();
+            TestHelper::start_receiving(*r.core);
+            after = retrieves();
+        });
+    });
+    TestHelper::drain(*r.core);
+    CHECK(received == 8);
+    CHECK(slicing);
+    CHECK(after == before);
+
+    // Once both are done, receiving goes on.
+    CHECK(r.received == 14);
+    CHECK_FALSE(TestHelper::receiving_slices(*r.core));
+    before = retrieves();
+    TestHelper::start_receiving(*r.core);
+    CHECK(retrieves() == before + 1);
+}
+
+TEST_CASE("Receive: an answer's slices stop when Core goes away", "[core][retrieve]") {
+    DmReceiver r{1000};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true,
+          false,
+          200,
+          {},
+          make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump());
+
+    // Destroyed with most of the answer still queued: the rest is dropped with the queue, not
+    // handled against a Core that is going away.
+    r.core.core.reset();
+    CHECK(r.received > 0);
+    CHECK(r.received < 1000);
+}
+
+TEST_CASE(
         "Receive: a message for an account key that arrives in the same answer decrypts",
         "[core][retrieve]") {
     // Two copies of one device: the original goes on to rotate the account key, and the copy

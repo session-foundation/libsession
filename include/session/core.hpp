@@ -429,13 +429,15 @@ class Core {
     std::chrono::microseconds _receive_slice_budget{RECEIVE_SLICE_BUDGET};
     static constexpr std::chrono::microseconds RECEIVE_SLICE_BUDGET = std::chrono::milliseconds{50};
 
-    // When the answer whose one-to-one messages are being handled in slices was started, or
-    // nothing.  A retrieve does not start while it is set, so that the next one cannot fetch the
-    // slices not yet handled again.
-    std::optional<std::chrono::steady_clock::time_point> _receiving_slices;
+    // How many retrieve answers are having their one-to-one messages handled in slices, and when
+    // the latest of them started.  A retrieve does not start while any is, so that it cannot fetch
+    // the slices not yet handled again.  A count, because two answers can be sliced at once: the
+    // last retrieve after a subscription is confirmed goes out without asking `_start_receiving`.
+    int _receiving_slices = 0;
+    std::chrono::steady_clock::time_point _receiving_slices_since;
 
-    // A slice run older than this no longer holds retrieves back.  Every slice either queues the
-    // next or clears `_receiving_slices`, so this is only reached through a bug, and logged as one.
+    // Slicing that started longer ago than this no longer holds retrieves back.  Every slice either
+    // queues the next or ends its run, so this is only reached through a bug, and logged as one.
     static constexpr auto RECEIVING_SLICES_STALE = std::chrono::seconds{60};
 
     // Records where `node`'s next retrieve of `ns` resumes from.  The node is a parameter rather
