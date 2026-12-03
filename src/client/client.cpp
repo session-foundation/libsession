@@ -469,7 +469,9 @@ network::Network& Client::_make_network(
         core::Core::network_factory make, network::config::Config config) {
     config.deliver_app_hooks_through(
             [this](std::function<void()> job) { _dispatch_out(std::move(job)); });
-    return core.make_network(std::move(make), std::move(config));
+    auto& net = core.make_network(std::move(make), std::move(config));
+    call([this] { _pump_auto_downloads(); });
+    return net;
 }
 
 void Client::_dispatch_out(std::function<void()> job) {
@@ -2793,13 +2795,15 @@ void Client::_auto_download(const ConversationId& convo_id, int64_t message_id) 
 }
 
 void Client::_pump_auto_downloads() {
-    if (_auto_pumping)
+    // Without a network every one of them would fail, and be reported failed, without having
+    // started; they wait instead, and attaching a network runs this again.
+    auto net = core.network();
+    if (_auto_pumping || !net)
         return;
     _auto_pumping = true;
 
     size_t limit = 1;
-    if (auto net = core.network();
-        net && net->router() != network::opt::router::Type::onion_requests)
+    if (net->router() != network::opt::router::Type::onion_requests)
         limit = get_concurrency(core.globals).value_or(DEFAULT_AUTO_DL_CONCURRENCY);
 
     while (_auto_running < limit && !_auto_pending.empty()) {
