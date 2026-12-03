@@ -595,13 +595,20 @@ void Core::fetch_user_profile(std::function<void(bool found)> done) {
     auto state = std::make_shared<Core::ProfileFanOut>();
     state->done = std::move(done);
 
-    net->get_swarm(globals.pubkey_x25519(), false, [this, net, state](auto, auto swarm) {
+    net->get_swarm(globals.pubkey_x25519(), false, [this, state](auto, auto swarm) {
         // Onto our own queue rather than the loop's: work queued here is cancelled when Core goes
         // away, so a swarm lookup or an answer landing during teardown is dropped instead of run
         // against components that are already being destroyed.
-        _jq.call([this, net, state, swarm = std::move(swarm)] {
+        _jq.call([this, state, swarm = std::move(swarm)] {
             if (state->concluded)
                 return;
+            // Looked up again rather than carried over from before the hop: shutting down destroys
+            // the Network and then runs what is still queued here.
+            auto* net = _network.get();
+            if (!net) {
+                _conclude_profile_fetch(*state);
+                return;
+            }
             if (swarm.empty()) {
                 // Not an error worth failing loudly over: ordinary receiving still runs, and this
                 // was only ever an attempt to get there sooner.  A swarm of one is still worth
