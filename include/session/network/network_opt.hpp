@@ -1,6 +1,8 @@
 #pragma once
 
+#include <chrono>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <oxen/quic/opt.hpp>
 #include <type_traits>
@@ -308,6 +310,24 @@ namespace opt {
         std::shared_ptr<oxen::quic::Loop> loop;
     };
 
+    // MARK: Hooks
+
+    /// Called on the network's loop whenever its connection status changes, starting with the
+    /// first change after construction and ending with `disconnected` as it is destroyed.  It runs
+    /// on the network's own thread, so it must return promptly and must not wait for anything
+    /// that waits on the network.
+    struct on_status_changed {
+        std::function<void(ConnectionStatus status)> callback;
+    };
+
+    /// Called on the network's loop each time a clock resync measures the network's time offset,
+    /// with that offset and the network's fork versions.  The same caveats as `on_status_changed`.
+    struct on_network_info_changed {
+        std::function<void(
+                std::chrono::milliseconds network_time_offset, int hardfork, int softfork)>
+                callback;
+    };
+
     // MARK: Snode Pool Options
 
     /// Can be used to override the default ('.') path the network uses to cache files (eg. snode
@@ -516,6 +536,10 @@ namespace opt {
             min_resume_clock_resync_interval,
             min_network_offset,
             disk_loop,
+
+            // Hooks
+            on_status_changed,
+            on_network_info_changed,
 
             // Snode pool options
             cache_directory,

@@ -271,23 +271,10 @@ Network::Network(config::Config _conf) :
     _router->on_status_changed = [this] { _recalculate_status(); };
     _transport->on_status_changed = [this] { _recalculate_status(); };
 
-    // Pass the transport's inbound signals through to whoever owns us.  Read each hook once into
-    // a local: our owner may replace it, and these fire on the loop rather than from the thread
-    // that would be doing the replacing.
-    _transport->on_server_push = [this](const ed25519_pubkey& node,
-                                        std::string_view endpoint,
-                                        std::span<const std::byte> body) {
-        if (auto cb = on_server_push)
-            cb(node, endpoint, body);
-    };
-    _transport->on_connection_established = [this](const ed25519_pubkey& node) {
-        if (auto cb = on_connection_established)
-            cb(node);
-    };
-    _transport->on_connection_lost = [this](const ed25519_pubkey& node) {
-        if (auto cb = on_connection_lost)
-            cb(node);
-    };
+    // The transport's inbound signals go straight through to whoever owns us.
+    _transport->on_server_push = config.on_server_push;
+    _transport->on_connection_established = config.on_connection_established;
+    _transport->on_connection_lost = config.on_connection_lost;
 
     // Perform a clock resync
     _jq->call_soon([this] { _resync_clock(std::nullopt, nullptr); });
@@ -765,8 +752,8 @@ void Network::_update_status(ConnectionStatus new_status) {
 
     _status = new_status;
 
-    if (on_status_changed)
-        on_status_changed(new_status);
+    if (config.on_status_changed)
+        config.on_status_changed(new_status);
 }
 
 Request Network::_preprocess_request(Request request) {
@@ -865,11 +852,11 @@ void Network::_update_network_state(const nlohmann::json& json) {
         }
 
         // If the network info changed then call the callback
-        if (on_network_info_changed) {
+        if (config.on_network_info_changed) {
             auto new_versions = _fork_versions.load();
 
             if (new_versions != old_versions)
-                on_network_info_changed(
+                config.on_network_info_changed(
                         std::chrono::duration_cast<std::chrono::milliseconds>(
                                 AdjustedClock::get_offset()),
                         new_versions.hardfork,
@@ -1203,10 +1190,10 @@ void Network::_on_clock_resync_complete() {
         log::info(cat, "[Request {}] Network offset set to: {}ms", refresh_id, offset->count());
 
         // Trigger the network info changed callback to update the client
-        if (on_network_info_changed) {
+        if (config.on_network_info_changed) {
             auto versions = _fork_versions.load();
 
-            on_network_info_changed(*offset, versions.hardfork, versions.softfork);
+            config.on_network_info_changed(*offset, versions.hardfork, versions.softfork);
         }
     }
 

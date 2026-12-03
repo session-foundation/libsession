@@ -75,22 +75,6 @@ quic::Loop& Core::loop() {
 }
 
 Core::~Core() {
-    // Tearing a Network down fails every request its transport is still holding, and failing them
-    // fires the hooks installed in set_network -- which marshal onto our loop and reach members
-    // that are already gone.  Members are destroyed in reverse declaration order and `_jq` is
-    // declared after `_network`, so by the time ~Network runs it has been destroyed while `_loop`,
-    // declared first, is still alive to run the job: a dropped subscription removing its timers
-    // from a queue that no longer exists, at every exit that had a subscription.
-    //
-    // So detach before anything is torn down.  ~Network pays its own router and transport the
-    // same courtesy for the same reason, and doing it here rather than by shuffling the member
-    // declarations leaves the requirement stated instead of resting on where a field sits.
-    if (_network) {
-        _network->on_server_push = nullptr;
-        _network->on_connection_established = nullptr;
-        _network->on_connection_lost = nullptr;
-    }
-
     // Before the Network goes, because a retrieve or a renew that fires while it is being torn down
     // would reach it; stopping `_jq` below cancels them too, but only once the Network is already
     // gone.  On the loop because the ids are only ever touched there.
@@ -129,80 +113,80 @@ Core::~Core() {
     }
 }
 
-network::Network& Core::make_network(network::config::Config config) {
-    if (!config.disk_loop)
-        config.disk_loop = _disk_loop;
-    auto net = std::make_unique<network::Network>(std::move(config));
-    auto& ref = *net;
-    set_network(std::move(net));
-    return ref;
-}
-
-void Core::set_network(std::unique_ptr<network::Network> network) {
+network::Network& Core::_make_network(network_factory make, network::config::Config config) {
     // Retrieves are signed with the account key, so attaching a network before the account has an
     // identity would fail inside a background retrieve rather than here.  Refuse at the call site,
     // where the ordering mistake actually is.
-    if (network && !globals.have_account())
+    if (!globals.have_account())
         throw no_account{};
 
-    // Replacing an attached Network is unsupported, and unsupported here means unsafe rather than
-    // merely unimplemented: see the TODO in core.hpp.  Refuse rather than corrupt.
-    if (_network)
-        throw network_already_attached{};
+    if (!config.disk_loop)
+        config.disk_loop = _disk_loop;
 
-    // Ownership moves in via release() because the two pointer types differ deliberately: the
-    // parameter is a plain unique_ptr so callers can hand over a std::make_unique, while the
-    // member's deleter (which is just `delete`) is what keeps Network an incomplete type in
-    // core.hpp -- including session_network.hpp there costs ~6x the compile time per file.
-    _network.reset(network.release());
+    // These fire on the network's loop; each hops onto ours before touching anything.  Safe to
+    // capture `this` bare: the Network is destroyed before anything they reach, and ~Network does
+    // not return until no callback of its is still in flight.
+    //
+    // A pushed body is copied because it has to be: the span is the transport's buffer and is only
+    // valid for the duration of this call, so anything deferred must own its bytes.  That cost is
+    // what a push is worth -- a retrieve response arrives the same way and is copied too.
+    //
+    // Which node sent it is deliberately not checked: `_sub_node` is our loop's, and by the time
+    // this runs the answer could have changed anyway.  It does not need to be, either --
+    // everything here is authenticated downstream, replays dedup on the swarm hash, and configs
+    // merge by seqno, so the worst a connected node achieves by pushing us something is making us
+    // do work we would have done anyway.
+    config.on_server_push = [this](const network::ed25519_pubkey& /*node*/,
+                                   std::string_view endpoint,
+                                   std::span<const std::byte> body) {
+        call([this, endpoint = std::string{endpoint}, body = to_vector(body)] {
+            _handle_server_push(endpoint, body);
+        });
+    };
 
-    if (_network) {
-        // These fire on the network's loop; each hops onto ours before touching subscription
-        // state.  Safe to capture `this` bare: the Network is declared after `_loop` so it is
-        // destroyed first, and ~Network does not return until no callback of its is still in
-        // flight.
-        // The body is copied because it has to be: the span is the transport's buffer and is only
-        // valid for the duration of this call, so anything deferred must own its bytes.  That cost
-        // is what a push is worth -- a retrieve response arrives the same way and is copied too.
-        //
-        // Which node sent it is deliberately not checked: `_sub_node` is our loop's, and by the
-        // time this runs the answer could have changed anyway.  It does not need to be, either --
-        // everything here is authenticated downstream, replays dedup on the swarm hash, and
-        // configs merge by seqno, so the worst a connected node achieves by pushing us something
-        // is making us do work we would have done anyway.
-        _network->on_server_push = [this](const network::ed25519_pubkey& /*node*/,
-                                          std::string_view endpoint,
-                                          std::span<const std::byte> body) {
-            call([this, endpoint = std::string{endpoint}, body = to_vector(body)] {
-                _handle_server_push(endpoint, body);
-            });
-        };
+    config.on_connection_lost = [this](const network::ed25519_pubkey& node) {
+        call([this, node] {
+            if (_sub_node && _sub_node->remote_pubkey == node)
+                _drop_subscription("connection lost");
+        });
+    };
 
-        _network->on_connection_lost = [this](const network::ed25519_pubkey& node) {
-            call([this, node] {
-                if (_sub_node && _sub_node->remote_pubkey == node)
-                    _drop_subscription("connection lost");
-            });
-        };
+    config.on_connection_established = [this](const network::ed25519_pubkey& node) {
+        call([this, node] {
+            // A rebuilt connection carries no subscription: the far end keyed the old one to the
+            // connection that just went away.  Losing it should already have dropped us, so this
+            // is the case where it somehow did not.
+            if (_subscribed && _sub_node && _sub_node->remote_pubkey == node)
+                _drop_subscription("connection was re-established");
+        });
+    };
 
-        _network->on_connection_established = [this](const network::ed25519_pubkey& node) {
-            call([this, node] {
-                // A rebuilt connection carries no subscription: the far end keyed the old one to
-                // the connection that just went away.  Losing it should already have dropped us,
-                // so this is the case where it somehow did not.
-                if (_subscribed && _sub_node && _sub_node->remote_pubkey == node)
-                    _drop_subscription("connection was re-established");
-            });
-        };
-    }
+    // The application's own run here rather than on the Network's thread, where one that waited
+    // on anything of ours could hold up the Network that has to deliver it.
+    config.deliver_app_hooks_through([this](std::function<void()> job) { call(std::move(job)); });
 
-    _update_receiving();
+    // On the loop because everything attaching touches -- the retrieve timer above all -- is the
+    // loop's, and constructed there too so that nothing the Network reports from its first moment
+    // can be handled before it is attached.
+    auto* net = _jq.call_get([&] {
+        if (_network)
+            throw network_already_attached{};
 
-    // The timer's first retrieve is a whole interval away, and until one completes the account sees
-    // nothing new and holds no subscription; so start receiving now as well.  Queued rather than
-    // run here, on the caller's thread.  Requests sent before the network is ready wait for it.
-    if (_network && _receive_on_attach)
-        _jq.call_soon([this] { _start_receiving(); });
+        _network.reset((make ? make(std::move(config))
+                             : std::make_unique<network::Network>(std::move(config)))
+                               .release());
+
+        _update_receiving();
+
+        // The timer's first retrieve is a whole interval away, and until one completes the account
+        // sees nothing new and holds no subscription; so start receiving now as well.  Requests
+        // sent before the network is ready wait for it.
+        if (_receive_on_attach)
+            _jq.call_soon([this] { _start_receiving(); });
+
+        return _network.get();
+    });
+    return *net;
 }
 
 void Core::_remove_timer(quic::TimerID& timer) {

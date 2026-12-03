@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <concepts>
+#include <functional>
 #include <memory>
 #include <oxen/quic/loop.hpp>
 #include <session/clock.hpp>
@@ -44,7 +45,7 @@
 /// The apparent exception proves it — Core does parse its own namespaces, the device group and the
 /// account keys, because that state *is* Core's rather than a conversation's.
 ///
-/// Core can drive its own network once one is attached with set_network(), after which it receives
+/// Core can drive its own network once one is attached with make_network(), after which it receives
 /// what the account's swarm stores for it: where the routing mode allows, by subscribing with a
 /// swarm member that then pushes new messages as they arrive, and otherwise by retrieving on a
 /// timer.  Without one it can still be fed inbound messages through receive_messages(), but it
@@ -208,8 +209,7 @@ namespace detail {
     }
 }  // namespace detail
 
-/// Thrown by `set_network` when a Network is already attached.  See the TODO on that method for
-/// what a replacement would have to do first.
+/// Thrown by `make_network` when a Network is already attached: replacing one is not supported.
 struct network_already_attached : std::logic_error {
     network_already_attached() :
             std::logic_error{
@@ -629,46 +629,48 @@ class Core {
         init();
     }
 
-    /// Detaches from the Network before letting anything be destroyed; see the definition.
+    /// Destroys the Network and stops Core's queue before letting anything else go; see the
+    /// definition.
     ~Core();
 
-    /// Set an optional network interface that can be used to make network requests to swarm
-    /// members.  Ownership is taken: nothing else may hold on to the Network.
-    ///
-    /// May only be called once, and only from a thread that is not Core's loop; replacing an
-    /// already-attached Network (including with nullptr) throws `network_already_attached`.
-    ///
-    /// TODO: allow the Network to be replaced.  A client that lets the user choose a routing mode
-    /// needs it, and so does anything that has to re-establish swarm state across the swap.  Two
-    /// things block it today:
-    ///
-    /// - This calls `_update_receiving()` on the caller's thread, which adds and removes the
-    ///   retrieve timer and writes its id, which is otherwise only touched on the loop.
-    ///   `set_retrieve_interval` marshals onto the loop for exactly that reason.
-    /// - Tearing down a Network *invokes* the callbacks it is holding: failing the requests queued
-    ///   in its router and transport is part of `~Network`.  Those callbacks are Core's, they hold
-    ///   a raw `Network*` (see `_swarm_attempt`), and a retrieve continuation among them will call
-    ///   back into a Network whose router has already been destroyed.
-    ///
-    /// So a fix is not a `_loop.call` around this body: receiving has to be stopped and in-flight
-    /// swarm work quiesced before the old Network is dropped.
-    void set_network(std::unique_ptr<network::Network> network);
+    /// Builds a Network for `make_network`'s factory form from the config it is handed, which it
+    /// must pass on: the config carries the hooks the Network reports to Core through.
+    using network_factory =
+            std::function<std::unique_ptr<network::Network>(network::config::Config config)>;
 
     /// Constructs a Network from `args` and attaches it, returning a reference to it that is valid
-    /// for as long as this Core is.  The usual way to attach one:
+    /// for as long as this Core is.  This is the only way to give Core a Network, and it can be
+    /// done once: a second call throws `network_already_attached`.
     ///
-    ///     core.make_network(net::opt::netid{...}, net::opt::router::session_router());
+    ///     core.make_network(net::opt::netid::testnet(), net::opt::router::session_router());
     ///
     /// Takes what `network::Network`'s constructor takes -- its options, or a `Config` -- and adds
-    /// this Core's disk loop, so that the Network's file work and this Core's run on one thread.  A
-    /// Network built some other way and handed to `set_network` keeps a disk loop of its own.
-    network::Network& make_network(network::config::Config config);
-
+    /// this Core's disk loop, so that the Network's file work and this Core's run on one thread.
+    ///
+    /// The Network is constructed and attached on Core's loop, so that it has Core's hooks from the
+    /// moment it starts.  `opt::on_status_changed` and `opt::on_network_info_changed`, if given,
+    /// are called on Core's loop rather than the Network's: an application's hook then cannot hold
+    /// the Network up, and is not called again once Core has shut down.  (`client::Client` has a
+    /// `make_network` of its own that delivers them through its dispatcher instead.)
+    ///
+    /// @throws no_account if the account has no identity yet: everything a Network is for is
+    /// signed with it.
+    //
     // `C` rather than `Config` by name: this header only declares it, and naming it here would need
     // it complete where the template is defined rather than where it is used.
     template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
     network::Network& make_network(Args&&... args) {
-        return make_network(C{std::forward<Args>(args)...});
+        return _make_network(nullptr, C{std::forward<Args>(args)...});
+    }
+
+    /// As above, but with the Network built by `make` from the finished config rather than as a
+    /// plain `network::Network`: for something that has to construct a type of its own, such as a
+    /// test's stand-in.
+    template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
+    network::Network& make_network(network_factory make, Args&&... args) {
+        return _make_network(std::move(make), C{std::forward<Args>(args)...});
     }
 
     /// The loop for blocking file I/O, so that none of it runs on this Core's loop or on the
@@ -721,7 +723,7 @@ class Core {
     /// Takes effect by replacing the active timer, if there is one, and so restarts the interval:
     /// the next retrieve is a full `interval` away rather than at the point the old timer would
     /// have fired.  Attaching a network retrieves immediately and then every `interval`, so setting
-    /// this before `set_network()` costs no initial delay.
+    /// this before `make_network()` costs no initial delay.
     ///
     /// Callable from any thread and at any time: the work is marshalled onto the event loop, so it
     /// may not have taken effect by the time this returns.
@@ -945,6 +947,10 @@ class Core {
             std::span<const SwarmMessage> messages, config::Namespace ns, bool is_final);
 
   private:
+    // What both forms of `make_network` come down to: Core's hooks and the application's, rerouted,
+    // go into `config`, and the Network is built from it and attached on the loop.
+    network::Network& _make_network(network_factory make, network::config::Config config);
+
     // Set at the end of init(), i.e. once construction is complete and another thread could
     // reach a component.  Read by CoreComponent::on_loop() so that the components' `init()`,
     // which necessarily runs on the constructing thread, is not treated as misuse.

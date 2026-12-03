@@ -138,10 +138,13 @@ TEST_CASE("Receive: attaching a network starts receiving at once", "[core][retri
     TempCore core;
     // Attached as an application attaches one, rather than through attach_mock_network, which
     // turns this off for the tests that drive every retrieve themselves.
-    auto net = std::make_unique<MockNetwork>(network::config::Config{});
-    auto* mock_net = net.get();
-    mock_net->core = &*core;
-    core->set_network(std::move(net));
+    MockNetwork* mock_net = nullptr;
+    core->make_network([&](network::config::Config c) {
+        auto net = std::make_unique<MockNetwork>(std::move(c));
+        net->core = &*core;
+        mock_net = net.get();
+        return net;
+    });
 
     // Long before the retrieve interval: the attach started receiving on its own.
     TestHelper::drain(*core);

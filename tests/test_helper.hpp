@@ -459,6 +459,11 @@ class TestHelper {
     static network::SnodePool& snode_pool(network::Network& net) { return *net._snode_pool; }
     static oxen::quic::Loop& disk_loop(network::Network& net) { return *net._disk_loop; }
 
+    /// The config a Network was built from, which is where everything it was given ends up.
+    static const network::config::Config& network_config(network::Network& net) {
+        return net.config;
+    }
+
     static sqlite::Connection db_conn(core::Core& core) { return core.db.conn(); }
 
     /// Where a url's cached file lives, with the cache key applied.
@@ -644,11 +649,16 @@ SELECT h.hash FROM swarm_hashes h JOIN swarm_nodes n ON n.id = h.node
 /// `Net` for one that needs a MockNetwork that behaves differently.
 template <std::derived_from<MockNetwork> Net = MockNetwork>
 Net* attach_mock_network(core::Core& core, network::config::Config config = {}) {
-    auto net = std::make_unique<Net>(std::move(config));
-    auto* raw = net.get();
-    raw->core = &core;
     TestHelper::no_receive_on_attach(core);
-    core.set_network(std::move(net));
+    Net* raw = nullptr;
+    core.make_network(
+            [&](network::config::Config c) {
+                auto net = std::make_unique<Net>(std::move(c));
+                net->core = &core;
+                raw = net.get();
+                return net;
+            },
+            std::move(config));
     return raw;
 }
 

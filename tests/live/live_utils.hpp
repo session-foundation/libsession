@@ -34,8 +34,7 @@ inline constexpr auto TESTNET_QUIC_FS_ED_PUBKEY =
         "929e33ded05e653fec04b49645117f51851f102a947e04806791be416ed76602";
 
 // Creates a Network instance pointed at testnet using the current live_router_mode.
-inline std::unique_ptr<session::network::Network> make_testnet_network(
-        std::filesystem::path cache_dir) {
+inline session::network::config::Config testnet_network_config(std::filesystem::path cache_dir) {
     namespace opt = session::network::opt;
 
     std::vector<opt::any> net_opts;
@@ -52,7 +51,7 @@ inline std::unique_ptr<session::network::Network> make_testnet_network(
                 opt::quic_file_server_address{session::test::resolve_host(TESTNET_QUIC_FS_HOST)});
     }
 
-    return std::make_unique<session::network::Network>(net_opts);
+    return session::network::config::Config{net_opts};
 }
 
 // Creates a session::TempCore connected to a fresh testnet Network.  A unique temporary directory
@@ -67,7 +66,7 @@ inline session::TempCore make_live_core(Opts&&... opts) {
 
     session::TempCore tc{std::forward<Opts>(opts)...};
     tc.extra_dir = cache_dir;
-    tc->set_network(make_testnet_network(std::move(cache_dir)));
+    tc->make_network(testnet_network_config(std::move(cache_dir)));
     return tc;
 }
 
