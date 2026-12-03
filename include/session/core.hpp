@@ -218,15 +218,25 @@ struct network_already_attached : std::logic_error {
 };
 
 /// Whether Core is starting work on its own -- polling, renewing a subscription, pushing configs it
-/// has changed -- or has stopped doing so because it is shutting down.
+/// has changed -- or has stopped doing so, for a while (`Core::wind_down`) or for good
+/// (`Core::shutdown`).
 ///
 /// Every place that would start something of its own accord asks this first, on Core's loop.  A
 /// shutdown has to be able to run what is already queued without that work starting more: the
 /// drain has stopped the queue's timers by then, so arming one would fail part-way through a job.
+/// A wind-down wants the same quiet for its own reason: the application may be suspended at any
+/// moment, so nothing should be started that it could not finish.
 enum class run_state {
     running,
+    wound_down,
     shutting_down,
 };
+
+namespace detail {
+    /// Runs `job` on `jq`, inline if this already is its loop, or does nothing if a shutdown has
+    /// stopped `jq`: the behaviour `wind_down` and `resume` promise once one has begun.
+    void call_unless_stopped(quic::JobQueue& jq, std::function<void()> job);
+}  // namespace detail
 
 /// Opens the account without inventing an identity for it.
 ///
@@ -491,6 +501,12 @@ class Core {
     // The renewal, and the probe for a node too old to say when the subscription ends.
     void _arm_subscription_timers();
 
+    // What attaching a network and resuming both do: receive from now on, and at once.
+    void _restart_receiving();
+
+    void _wind_down();
+    void _resume();
+
     // Re-sends the subscribe, so that the server's expiry never elapses on a connection that is
     // still up.
     void _subscription_renew();
@@ -690,6 +706,33 @@ class Core {
     /// have that drain report to `on_drained`.
     using queue_drainer = std::function<void(
             quic::JobQueue& core_queue, std::function<void(bool forced)> on_drained)>;
+
+    /// Stops Core starting anything of its own accord, for an application going into the
+    /// background: from the user's point of view it is already suspended, and it will either
+    /// `resume` or `shutdown` shortly -- within a minute, usually much less.  Since Core cannot
+    /// tell how close that shutdown is, it starts as few new requests as it can in the meantime.
+    ///
+    /// Stops the periodic retrieve and a subscription's renewal and probe, and sends at once any
+    /// config push it owes, rather than waiting out the debounce.  Until `resume`, a config change
+    /// is dumped but not pushed, no subscription is started or re-armed, a lost one is not replaced
+    /// by retrieving, and attaching a network does not start receiving.
+    ///
+    /// The Network is not touched: it stays up so that sends and requests already under way can
+    /// finish, messages pushed to a subscription are still received and handled, and a send made
+    /// meanwhile still fetches the keys it needs and goes.  Only `shutdown` brings it down.
+    ///
+    /// Returns at once and takes effect on Core's loop.  Safe to repeat, and does nothing once a
+    /// shutdown has begun.
+    void wind_down();
+
+    /// Ends a wind-down, starting routine work again the way attaching a network does: receiving
+    /// restarts with an immediate retrieve and the periodic one, or a subscription held through the
+    /// wind-down has its renewal (and probe) armed again; and a config push owed meanwhile is
+    /// scheduled in the usual way.
+    ///
+    /// Returns at once and takes effect on Core's loop.  Safe to repeat, and does nothing once a
+    /// shutdown has begun.
+    void resume();
 
     /// The `shutdown` sequence for a layer built on top of Core whose own job queues hand work to
     /// Core's and take it back, so that all of them have to be drained together: emptied one at a

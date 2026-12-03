@@ -86,3 +86,44 @@ TEST_CASE("Client: auto-downloads wait for a network", "[client][network][auto]"
     REQUIRE(net);
     CHECK(net->downloads.size() == 1);
 }
+
+TEST_CASE("Client: no automatic download starts while wound down", "[client][network][auto]") {
+    TempCacheDir dir;
+    TempClient c;
+    c->set_cache_dir(dir.path);
+    MockNetwork* net = nullptr;
+    c->make_network(mock_factory(*c, &net));
+
+    SenderKeys peer;
+    auto convo = ConversationId::dm(peer.session_id);
+    c->open_dm(convo, await);
+    c->conversation(convo, await)->set_auto_download(AutoDownload::all, await);
+
+    c->wind_down();
+    TestHelper::drain(c->core);
+    std::vector<std::byte> image(4000);
+    random::fill(image);
+    auto [ct, key] = attachment::encrypt(random::random(32), image, attachment::Domain::ATTACHMENT);
+    deliver(*c,
+            peer,
+            "",
+            from_epoch_ms(1000),
+            "h1",
+            "",
+            std::nullopt,
+            [&](SessionProtos::DataMessage& data) {
+                auto* a = data.add_attachments();
+                a->set_id(1);
+                a->set_url(network::file_server::generate_download_url("img", {}, true));
+                a->set_key(std::string{reinterpret_cast<const char*>(key.data()), key.size()});
+                a->set_size(image.size());
+                a->set_contenttype("image/png");
+            });
+    sync(*c);
+    CHECK(net->downloads.empty());
+
+    // Queued behind the resume, which is a job on the Client's queue.
+    c->resume();
+    c->conversations(await);
+    CHECK(net->downloads.size() == 1);
+}

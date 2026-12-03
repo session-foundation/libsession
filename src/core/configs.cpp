@@ -335,6 +335,14 @@ void Configs::_arm_push_timer(std::chrono::milliseconds delay) {
 }
 
 void Configs::_push_if_due() {
+    // A wind-down sent what was owed when it began; anything since waits for the resume, which
+    // schedules it afresh.
+    if (core.state() != run_state::running) {
+        _push_scheduled = false;
+        _burst_started = {};
+        return;
+    }
+
     auto now = std::chrono::steady_clock::now();
     auto quiet = now - _last_change;
     auto waited = now - _burst_started;

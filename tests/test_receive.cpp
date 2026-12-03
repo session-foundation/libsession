@@ -520,3 +520,138 @@ TEST_CASE(
     CHECK_FALSE(r.probe);
     CHECK_FALSE(r.poll);
 }
+
+// -- Winding down --------------------------------------------------------------------------------
+
+namespace {
+
+void wind_down(TempCore& core) {
+    core->wind_down();
+    TestHelper::drain(*core);
+}
+
+// Twice, because the resume queues its retrieve rather than sending it from inside itself.
+void resume(TempCore& core) {
+    core->resume();
+    TestHelper::drain(*core);
+    TestHelper::drain(*core);
+}
+
+size_t sent_to(MockNetwork& net, std::string_view endpoint) {
+    return std::ranges::count_if(
+            net.sent_requests, [&](const auto& r) { return r.request.endpoint == endpoint; });
+}
+
+}  // namespace
+
+TEST_CASE(
+        "Receive: a wind-down stops the poll, and resuming retrieves at once", "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_mock_network(*core);
+    REQUIRE(TestHelper::receiving(*core).poll);
+
+    wind_down(core);
+    CHECK_FALSE(TestHelper::receiving(*core).poll);
+
+    TestHelper::receive_on_attach(*core);
+    resume(core);
+    CHECK(TestHelper::receiving(*core).poll);
+    CHECK(sent_to(*mock_net, "batch") == 1);
+}
+
+TEST_CASE("Receive: a subscription is kept through a wind-down", "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_pushing_network(core, {2, 11, 0});
+    subscribe(core, *mock_net);
+
+    wind_down(core);
+    auto r = TestHelper::receiving(*core);
+    CHECK(r.subscribed);
+    CHECK_FALSE(r.renew);
+    CHECK_FALSE(r.probe);
+    CHECK_FALSE(r.poll);
+
+    // Pushed messages still arrive while it is wound down, so nothing is fetched on the way back.
+    mock_net->sent_requests.clear();
+    TestHelper::receive_on_attach(*core);
+    resume(core);
+    r = TestHelper::receiving(*core);
+    CHECK(r.subscribed);
+    CHECK(r.renew);
+    CHECK(r.probe);
+    CHECK_FALSE(r.poll);
+    CHECK(mock_net->sent_requests.empty());
+}
+
+TEST_CASE("Receive: nothing is subscribed while wound down", "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_pushing_network(core, {2, 12, 0});
+    TestHelper::start_receiving(*core);
+    auto retrieve = mock_net->sent_requests.back();
+
+    SECTION("a drained retrieve starts no subscription") {
+        wind_down(core);
+        retrieve.callback(true, false, 200, {}, make_empty_response(*retrieve.request.body).dump());
+        TestHelper::drain(*core);
+        CHECK(sent_to(*mock_net, "monitor") == 0);
+    }
+    SECTION("a subscription confirmed meanwhile arms no timers, and sends no closing retrieve") {
+        retrieve.callback(true, false, 200, {}, make_empty_response(*retrieve.request.body).dump());
+        TestHelper::drain(*core);
+        auto confirm = mock_net->sent_requests.back();
+        REQUIRE(confirm.request.endpoint == "monitor");
+
+        wind_down(core);
+        confirm.callback(true, false, 200, {}, "d7:successi1ee");
+        TestHelper::drain(*core);
+        auto r = TestHelper::receiving(*core);
+        CHECK(r.subscribed);
+        CHECK_FALSE(r.renew);
+        CHECK(sent_to(*mock_net, "batch") == 1);
+
+        resume(core);
+        CHECK(TestHelper::receiving(*core).renew);
+    }
+}
+
+TEST_CASE(
+        "Receive: a subscription lost while wound down is replaced on resume", "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_pushing_network(core, {2, 12, 0});
+    subscribe(core, *mock_net);
+
+    wind_down(core);
+    TestHelper::server_push(
+            *mock_net,
+            mock_net->current_node.remote_pubkey,
+            "monitor_ended",
+            to_span(monitor_ended_for(core->globals.session_id())));
+    TestHelper::drain(*core);
+    auto r = TestHelper::receiving(*core);
+    CHECK_FALSE(r.subscribed);
+    CHECK_FALSE(r.poll);
+
+    resume(core);
+    CHECK(TestHelper::receiving(*core).poll);
+}
+
+TEST_CASE(
+        "Receive: attaching while wound down starts receiving only on resume", "[core][retrieve]") {
+    TempCore core;
+    wind_down(core);
+
+    MockNetwork* mock_net = nullptr;
+    core->make_network([&](network::config::Config c) {
+        auto net = std::make_unique<MockNetwork>(std::move(c));
+        net->core = &*core;
+        mock_net = net.get();
+        return net;
+    });
+    TestHelper::drain(*core);
+    CHECK(mock_net->sent_requests.empty());
+    CHECK_FALSE(TestHelper::receiving(*core).poll);
+
+    resume(core);
+    CHECK(sent_to(*mock_net, "batch") == 1);
+    CHECK(TestHelper::receiving(*core).poll);
+}

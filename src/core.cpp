@@ -204,17 +204,71 @@ network::Network& Core::_make_network(network_factory make, network::config::Con
                              : std::make_unique<network::Network>(std::move(config)))
                                .release());
 
-        _update_receiving();
-
-        // The timer's first retrieve is a whole interval away, and until one completes the account
-        // sees nothing new and holds no subscription; so start receiving now as well.  Requests
-        // sent before the network is ready wait for it.
-        if (_receive_on_attach)
-            _jq.call_soon([this] { _start_receiving(); });
+        if (_state == run_state::running)
+            _restart_receiving();
 
         return _network.get();
     });
     return *net;
+}
+
+void detail::call_unless_stopped(quic::JobQueue& jq, std::function<void()> job) {
+    if (jq.inside())
+        return job();
+    try {
+        jq.call_soon(std::move(job));
+    } catch (const std::runtime_error&) {
+        // Stopped by a shutdown, which is the only thing that stops it.
+    }
+}
+
+void Core::wind_down() {
+    detail::call_unless_stopped(_jq, [this] { _wind_down(); });
+}
+
+void Core::resume() {
+    detail::call_unless_stopped(_jq, [this] { _resume(); });
+}
+
+void Core::_wind_down() {
+    if (_state != run_state::running)
+        return;
+    _state = run_state::wound_down;
+
+    for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
+        _remove_timer(*timer);
+
+    // Now rather than at the end of its debounce, which may be after the application has been
+    // suspended.
+    if (globals.have_account() && configs.needs_push())
+        configs.push_now();
+}
+
+void Core::_resume() {
+    if (_state != run_state::wound_down)
+        return;
+    _state = run_state::running;
+
+    if (_network)
+        _restart_receiving();
+
+    if (globals.have_account() && configs.needs_push())
+        configs._schedule_push();
+}
+
+void Core::_restart_receiving() {
+    // A subscription can outlast a wind-down, since the connection it belongs to stays up; it only
+    // needs its timers back.
+    if (_subscribed)
+        _arm_subscription_timers();
+    else
+        _update_receiving();
+
+    // The timer's first retrieve is a whole interval away, and until one completes the account sees
+    // nothing new and holds no subscription; so start receiving now as well.  Requests sent before
+    // the network is ready wait for it.
+    if (_receive_on_attach)
+        _jq.call_soon([this] { _start_receiving(); });
 }
 
 void Core::_remove_timer(quic::TimerID& timer) {
@@ -600,6 +654,9 @@ void Core::_swarm_response(
 }
 
 void Core::_start_receiving() {
+    if (_state != run_state::running)
+        return;
+
     if (!_network) {
         log::debug(cat, "Not retrieving: no network attached");
         return;

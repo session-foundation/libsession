@@ -522,3 +522,35 @@ TEST_CASE("send_dm: callers on several threads get distinct ids", "[core][send_d
         distinct.insert(v.begin(), v.end());
     CHECK(distinct.size() == threads * each);
 }
+
+TEST_CASE("send_dm: sends go on while wound down", "[core][send_dm]") {
+    std::vector<MessageSendStatus> statuses;
+    callbacks cbs;
+    cbs.message_send_status = [&](int64_t, MessageSendStatus s, auto) { statuses.push_back(s); };
+    TempCore sender{cbs};
+    auto* net = attach_mock_network(*sender);
+
+    SECTION("one already in flight completes") {
+        TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
+        sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+        TestHelper::drain(*sender);
+        REQUIRE(stores(*net).size() == 1);
+
+        sender->wind_down();
+        TestHelper::drain(*sender);
+        REQUIRE(accept_stores(*net) == 1);
+        CHECK(statuses.back() == MessageSendStatus::success);
+    }
+    SECTION("one started meanwhile still fetches its keys, and goes") {
+        sender->wind_down();
+        TestHelper::drain(*sender);
+
+        // (Alongside the config push the wind-down sent.)
+        sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+        TestHelper::drain(*sender);
+        CHECK(statuses.back() == MessageSendStatus::awaiting_keys);
+        REQUIRE(fail_retrieves(*net) == 1);
+        REQUIRE(accept_stores(*net) == 1);
+        CHECK(statuses.back() == MessageSendStatus::success);
+    }
+}

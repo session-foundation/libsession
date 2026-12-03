@@ -55,6 +55,9 @@ namespace session::core {
 class Configs : public detail::CoreComponent {
     friend class session::TestHelper;
 
+    // For a resume, which schedules the push a wind-down held back.
+    friend class Core;
+
     std::unique_ptr<config::UserProfile> _user_profile;
     std::unique_ptr<config::Contacts> _contacts;
     std::unique_ptr<config::ConvoInfoVolatile> _convo_info_volatile;

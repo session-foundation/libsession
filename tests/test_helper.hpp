@@ -439,6 +439,11 @@ class TestHelper {
     /// retrieve itself.
     static void no_receive_on_attach(core::Core& core) { core._receive_on_attach = false; }
 
+    /// Puts that back, for a test that wants to see a resume start receiving as an attach would.
+    static void receive_on_attach(core::Core& core) {
+        core.call_get([&] { core._receive_on_attach = true; });
+    }
+
     /// Runs `f` on Core's loop and hands back what it returned.
     ///
     /// Core's components are the loop's, not the caller's, and a test is on its own thread like

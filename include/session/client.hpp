@@ -157,6 +157,21 @@ class Client {
         return _make_network(std::move(make), C{std::forward<Args>(args)...});
     }
 
+    // -- Going into the background ----------------------------------------------------------------
+
+    /// Stops the Client and its Core starting work of their own accord while the application is in
+    /// the background, until `resume` or `shutdown`; see `core::Core::wind_down` for what that
+    /// covers.  On the Client's side, no new automatic download is started meanwhile.
+    ///
+    /// Returns at once and takes effect on Core's loop.  Safe to repeat, and does nothing once a
+    /// shutdown has begun.
+    void wind_down();
+
+    /// Ends a wind-down: Core resumes as `core::Core::resume` describes, and automatic downloads
+    /// that were waiting start.  Returns at once; safe to repeat; does nothing once a shutdown has
+    /// begun.
+    void resume();
+
     // -- Shutting down ----------------------------------------------------------------------------
 
     /// Shuts the Client down for good: the network goes, everything already under way -- on Core's

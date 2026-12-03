@@ -86,3 +86,11 @@ TEST_CASE("Core: a blocking shutdown is refused on Core's own threads", "[core][
     CHECK(refused(*c->disk_loop()));
     CHECK(TestHelper::queue_running(*c));
 }
+
+TEST_CASE("Core: winding down or resuming once shut down does nothing", "[core][shutdown]") {
+    TempCore c;
+    CHECK_FALSE(c->shutdown());
+    CHECK_NOTHROW(c->wind_down());
+    CHECK_NOTHROW(c->resume());
+    CHECK(c->loop().call_get([&] { return c->state(); }) == core::run_state::shutting_down);
+}

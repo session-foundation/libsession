@@ -747,6 +747,18 @@ void Client::set_cache_dir(std::filesystem::path dir) {
     _sweep_cache();
 }
 
+void Client::wind_down() {
+    core.wind_down();
+}
+
+void Client::resume() {
+    // On our queue, which is Core's loop: Core's resume then runs inline, so the pump sees it.
+    core::detail::call_unless_stopped(_jq, [this] {
+        core.resume();
+        _pump_auto_downloads();
+    });
+}
+
 Client::~Client() {
     shutdown(std::nullopt, await);
 
@@ -2834,9 +2846,10 @@ void Client::_auto_download(const ConversationId& convo_id, int64_t message_id) 
 
 void Client::_pump_auto_downloads() {
     // Without a network every one of them would fail, and be reported failed, without having
-    // started; they wait instead, and attaching a network runs this again.
+    // started; they wait instead, and attaching a network runs this again, as resuming does after
+    // a wind-down.
     auto net = core.network();
-    if (_auto_pumping || !net)
+    if (_auto_pumping || !net || core.state() != core::run_state::running)
         return;
     _auto_pumping = true;
 

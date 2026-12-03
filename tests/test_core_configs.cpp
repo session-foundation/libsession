@@ -1,3 +1,5 @@
+#include <oxenc/bt_producer.h>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <session/config/contacts.hpp>
@@ -852,4 +854,72 @@ TEST_CASE(
 
     // By the merge itself, rather than by whatever flushed the configs after it.
     CHECK(reported_by_merge == std::vector{config::Namespace::Contacts});
+}
+
+TEST_CASE(
+        "Configs: a wind-down pushes what is owed at once, and holds later changes",
+        "[core][configs][push]") {
+    PushableCore c;
+    auto stores_owed = [&] {
+        std::vector<std::optional<std::string>> hashes;
+        for (const auto& sub : c.subrequests())
+            if (sub["method"] == "store")
+                hashes.emplace_back("h{}"_format(hashes.size()));
+        return hashes;
+    };
+
+    // The new account's defaults are owed, and sit in the debounce.
+    REQUIRE(c.net->sent_requests.empty());
+    c->wind_down();
+    TestHelper::drain(*c.core);
+    CHECK(c.only_request().endpoint == "sequence");
+    c.answer(stores_owed());
+    TestHelper::drain(*c.core);
+    REQUIRE_FALSE(TestHelper::on_loop(*c.core, [&] { return c->configs.needs_push(); }));
+
+    // A change made meanwhile is dumped and owed, but not pushed, however long the debounce runs.
+    TestHelper::on_loop(*c.core, [&] { c->configs.user_profile().set_name("Leia"); });
+    TestHelper::drain(*c.core);
+    TestHelper::on_loop(*c.core, [&] {
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+        CHECK(c->configs.needs_push());
+        CHECK_FALSE(c->configs.user_profile().needs_dump());
+    });
+    CHECK(c.net->sent_requests.empty());
+
+    // Resuming schedules it the usual way.
+    c->resume();
+    TestHelper::drain(*c.core);
+    TestHelper::on_loop(*c.core, [&] {
+        CHECK(TestHelper::push_scheduled(c->configs));
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+    });
+    CHECK(c.only_request().endpoint == "sequence");
+}
+
+TEST_CASE("Configs: a message pushed while wound down is still handled", "[core][configs]") {
+    PushableCore c;
+    auto pushed =
+            TestHelper::on_loop(*c.core, [&] { return push_from_another_device(c.core, "Padmé"); });
+    REQUIRE(pushed.size() == 1);
+
+    c->wind_down();
+    TestHelper::drain(*c.core);
+
+    oxenc::bt_dict_producer d;
+    d.append("@", to_string_view(c->globals.session_id()));
+    d.append("h", "pushedhash");
+    d.append("n", static_cast<int16_t>(config::Namespace::UserProfile));
+    d.append("t", epoch_ms(clock_now_ms()));
+    d.append("z", epoch_ms(clock_now_ms() + 1h));
+    d.append("~", to_string_view(pushed[0]));
+    TestHelper::server_push(
+            *c.net, c.net->current_node.remote_pubkey, "notify", to_span(std::move(d).str()));
+    TestHelper::drain(*c.core);
+
+    CHECK(TestHelper::on_loop(*c.core, [&] {
+              return std::string{c->configs.user_profile().get_name().value_or("")};
+          }) == "Padmé");
 }
