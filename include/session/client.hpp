@@ -122,6 +122,32 @@ class Client {
 
     ~Client();
 
+    // -- The network ------------------------------------------------------------------------------
+
+    /// Constructs a Network from `args` and attaches it to this Client's Core, as
+    /// `core::Core::make_network` does, which is where the details are.  This is the form an
+    /// application uses: the hooks it passes (`opt::on_status_changed`,
+    /// `opt::on_network_info_changed`) are delivered through the dispatcher like every other
+    /// handler, or on Core's loop if there is none, and a hook that throws is logged rather than
+    /// let out.  (`core.make_network` also works, and runs them on Core's loop.)
+    ///
+    ///     client.make_network(
+    ///             net::opt::netid::testnet(),
+    ///             net::opt::router::session_router(),
+    ///             net::opt::on_status_changed{[&](auto status) { show(status); }});
+    template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
+    network::Network& make_network(Args&&... args) {
+        return _make_network(nullptr, C{std::forward<Args>(args)...});
+    }
+
+    /// As above, with the Network built by `make`, as for `core::Core::make_network`.
+    template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
+    network::Network& make_network(core::Core::network_factory make, Args&&... args) {
+        return _make_network(std::move(make), C{std::forward<Args>(args)...});
+    }
+
     // -- Conversations and messages ---------------------------------------------------------------
     //
     // None of these touches the database on the calling thread: they hand the work to Core's event
@@ -1606,6 +1632,12 @@ class Client {
     // Runs `invoke` against the application's handlers, swallowing and logging anything it throws:
     // a broken listener is not something a data model can do anything about.
     void _emit(std::function<void(const callbacks&)> invoke);
+
+    // What both forms of `make_network` come down to: the application's hooks are rerouted
+    // through the dispatcher before Core has them, so that Core's own rerouting -- onto its loop,
+    // the only place the dispatcher may be read -- is what calls them.
+    network::Network& _make_network(
+            core::Core::network_factory make, network::config::Config config);
 
     // Hands anything Client says outward to the dispatcher, or runs it here if there is none.
     // Everything the application supplied goes through this: the change notifications, and the

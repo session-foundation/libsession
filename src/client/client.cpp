@@ -465,6 +465,13 @@ void Client::set_high_freq_dispatch_interval(std::chrono::milliseconds interval)
     call([this, interval] { _high_freq_dispatch_interval = interval; });
 }
 
+network::Network& Client::_make_network(
+        core::Core::network_factory make, network::config::Config config) {
+    config.deliver_app_hooks_through(
+            [this](std::function<void()> job) { _dispatch_out(std::move(job)); });
+    return core.make_network(std::move(make), std::move(config));
+}
+
 void Client::_dispatch_out(std::function<void()> job) {
     auto guarded = [job = std::move(job)] {
         try {
