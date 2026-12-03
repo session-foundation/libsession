@@ -4722,14 +4722,32 @@ void Client::_upload_one(
                     return _fail_attachment_send(client_id);
                 }
 
+                // An upload that finished as the network was going away is handled after it has
+                // gone, with no file server left to name in the url.
+                auto net = core.network();
+                if (!net) {
+                    log::warning(
+                            cat,
+                            "Uploaded attachment {} of message {}, but no network is attached any "
+                            "more",
+                            index,
+                            client_id);
+                    if (on_upload)
+                        (*on_upload)(
+                                index,
+                                0,
+                                0,
+                                unexpected{
+                                        Error{err::network_unavailable, "no network is attached"}});
+                    return _fail_attachment_send(client_id);
+                }
+
                 const auto& [meta, key] = std::get<0>(result);
                 // upload_file always encrypts with the stream scheme, so the url has to say
                 // so: without the fragment a recipient reaches for the legacy scheme and
                 // cannot open the file at all.
                 auto url = network::file_server::generate_download_url(
-                        meta.id,
-                        core.network()->file_server_config,
-                        /*stream_encrypted=*/true);
+                        meta.id, net->file_server_config, /*stream_encrypted=*/true);
 
                 {
                     auto c = core.database().conn();
