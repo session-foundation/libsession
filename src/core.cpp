@@ -235,15 +235,17 @@ void Core::set_retrieve_interval(std::chrono::milliseconds interval) {
 // another one's depend on has to come first.  The configs lead because a message arriving in the
 // same retrieve may be from a contact those configs are what tells us about; among themselves,
 // ConvoInfoVolatile comes last because it refers to conversations that Contacts and UserGroups
-// are what establish.
+// are what establish.  The one-to-one messages come last of all, after the device group that
+// brings the account keys they may be encrypted for: an old key is kept for longer than a message
+// lives, so every message either side of a rotation decrypts once the keys are in.
 static constexpr std::array RECEIVE_NAMESPACES = {
         config::Namespace::UserProfile,
         config::Namespace::Contacts,
         config::Namespace::UserGroups,
         config::Namespace::ConvoInfoVolatile,
-        config::Namespace::Default,
         config::Namespace::Devices,
-        config::Namespace::AccountPubkeys};
+        config::Namespace::AccountPubkeys,
+        config::Namespace::Default};
 
 // Ceiling on continuation rounds within one retrieve.  A well-behaved node exhausts a namespace in
 // far fewer; this exists so that a node whose `more` never goes false cannot keep a retrieve going

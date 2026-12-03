@@ -4,7 +4,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <session/core.hpp>
+#include <session/crypto/ed25519.hpp>
 #include <session/network/session_network.hpp>
+#include <session/session_encrypt.hpp>
 
 #include "test_helper.hpp"
 
@@ -400,4 +402,91 @@ TEST_CASE("Receive: nothing is retrieved while a subscription is held", "[core][
     // ...and from then on that member pushes, so starting to receive sends nothing.
     TestHelper::start_receiving(*core);
     CHECK(mock_net->sent_requests.size() == 4);
+}
+
+// A batch response shaped to the request, carrying the given (data, hash) messages in the result
+// for each namespace that has some and nothing in the rest.
+using Answer = std::map<int16_t, std::vector<std::pair<std::vector<std::byte>, std::string>>>;
+static nlohmann::json make_batch_response(
+        std::span<const std::byte> request_body, const Answer& answer) {
+    auto batch = parse_json(request_body);
+    auto results = nlohmann::json::array();
+    for (const auto& r : batch["requests"]) {
+        nlohmann::json body;
+        body["messages"] = nlohmann::json::array();
+        if (auto it = answer.find(r["params"]["namespace"].get<int16_t>()); it != answer.end())
+            for (const auto& [data, hash] : it->second)
+                body["messages"].push_back({{"data", oxenc::to_base64(data)}, {"hash", hash}});
+        results.push_back({{"code", 200}, {"body", std::move(body)}});
+    }
+    return nlohmann::json{{"results", std::move(results)}};
+}
+
+// A v2 one-to-one message to `core`'s account, for its active account key.
+static std::vector<std::byte> dm_to(core::Core& core, const b64& sender_sk, std::string_view body) {
+    auto [x25519, mlkem768] = TestHelper::active_account_pubkeys(core);
+    b33 recipient;
+    std::ranges::copy(core.globals.session_id(), recipient.begin());
+    return encrypt_for_recipient_v2(
+            sender_sk, recipient, x25519, mlkem768, to_span(body), std::nullopt);
+}
+
+TEST_CASE(
+        "Receive: a message for an account key that arrives in the same answer decrypts",
+        "[core][retrieve]") {
+    // Two copies of one device: the original goes on to rotate the account key, and the copy
+    // learns of the new key only from the device group message that announces it.
+    auto tmp = std::filesystem::temp_directory_path();
+    auto original = tmp / fmt::format("{}.db", random::unique_id("test_rotated", 7));
+    auto copy = tmp / fmt::format("{}.db", random::unique_id("test_rotated", 7));
+    {
+        core::Core c{original};
+        REQUIRE(c.devices.device_info(await).second);
+        c.devices.active_account_keys();
+    }
+    std::filesystem::copy_file(original, copy);
+
+    std::vector<std::byte> group, dm;
+    {
+        core::Core c{original};
+        c.devices.rotate_account_keys();
+        group = TestHelper::on_loop(c, [&] {
+                    return c.devices.build_device_group_message();
+                }).message;
+        b32 pk;
+        b64 sk;
+        ed25519::keypair(pk, sk);
+        dm = dm_to(c, sk, "for the new key");
+    }
+
+    int received = 0;
+    std::vector<core::MessageDecryptFailure> failures;
+    core::callbacks cbs;
+    cbs.message_received = [&](core::ReceivedMessage&&) { received++; };
+    cbs.message_decrypt_failed = [&](const core::SwarmMessage&, core::MessageDecryptFailure f) {
+        failures.push_back(f);
+    };
+    {
+        core::Core c{copy, cbs};
+        auto* net = attach_mock_network(c);
+        TestHelper::start_receiving(c);
+        REQUIRE(net->sent_requests.size() == 1);
+        auto reply = net->sent_requests[0].callback;
+        reply(true,
+              false,
+              200,
+              {},
+              make_batch_response(
+                      *net->sent_requests[0].request.body,
+                      {{21, {{group, "g1"}}}, {0, {{dm, "d1"}}}})
+                      .dump());
+        TestHelper::drain(c);
+    }
+
+    CHECK(failures.empty());
+    CHECK(received == 1);
+
+    std::error_code ec;
+    std::filesystem::remove(original, ec);
+    std::filesystem::remove(copy, ec);
 }
