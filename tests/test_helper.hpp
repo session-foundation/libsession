@@ -518,6 +518,24 @@ class TestHelper {
     /// Both hop onto the loop themselves rather than leaving it to the caller: what they reach is
     /// a `_`-form on Client, which is what Client's own methods call from inside `_async`, and it
     /// touches the configs.
+    /// Queues `f` on a Client's own job queue, or on its disk queue.  Templates for the same reason
+    /// as `cache_path`.
+    template <typename Client>
+    static void client_call_soon(Client& c, std::function<void()> f) {
+        c._jq.call_soon(std::move(f));
+    }
+    template <typename Client>
+    static void client_post_disk(Client& c, std::function<void()> f) {
+        c._disk_jq->call_soon(std::move(f));
+    }
+
+    /// How many of the three queues a Client shuts down -- Core's, its own and its disk queue --
+    /// still take work.
+    template <typename Client>
+    static int client_queues_running(Client& c) {
+        return queue_running(c.core) + c._jq.is_running() + c._disk_jq->is_running();
+    }
+
     template <typename Client, typename Id>
     static void sync_contact(Client& c, const Id& id) {
         on_loop(c.core, [&] { c._sync_contact(id); });

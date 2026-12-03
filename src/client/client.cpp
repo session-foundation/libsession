@@ -475,6 +475,10 @@ network::Network& Client::_make_network(
 }
 
 void Client::_dispatch_out(std::function<void()> job) {
+    _dispatch(_dispatcher, std::move(job));
+}
+
+void Client::_dispatch(const dispatcher& d, std::function<void()> job) {
     auto guarded = [job = std::move(job)] {
         try {
             job();
@@ -483,8 +487,8 @@ void Client::_dispatch_out(std::function<void()> job) {
         }
     };
 
-    if (_dispatcher)
-        _dispatcher(std::move(guarded));
+    if (d)
+        d(std::move(guarded));
     else
         guarded();
 }
@@ -744,9 +748,43 @@ void Client::set_cache_dir(std::filesystem::path dir) {
 }
 
 Client::~Client() {
-    // First, while everything a disk job reaches is still here.  On the disk loop, so that a job
-    // already running there finishes before the queue stops rather than alongside it.
-    _disk_loop->call_get([this] { _disk_jq->stop(); });
+    shutdown(std::nullopt, await);
+
+    // That stops every queue, but a non-blocking shutdown started earlier can still be finishing:
+    // see `_shutdowns_running`.
+    std::unique_lock lock{_shutdown_mutex};
+    _shutdown_finished.wait(lock, [this] { return _shutdowns_running == 0; });
+}
+
+void Client::shutdown(std::optional<std::chrono::milliseconds> timeout, result_function<bool> cb) {
+    {
+        std::lock_guard lock{_shutdown_mutex};
+        _shutdowns_running++;
+    }
+    core.shutdown_with(_drainer(timeout), [this, cb = std::move(cb)](bool forced) {
+        // The dispatcher is read before the count drops, after which ~Client may be destroying
+        // it; and the count drops before `cb` is handed over, since `cb` may be what destroys this
+        // Client, and may be run on another thread before the dispatcher returns.
+        auto dispatch = _dispatcher;
+        {
+            std::lock_guard lock{_shutdown_mutex};
+            _shutdowns_running--;
+            _shutdown_finished.notify_all();
+        }
+        if (cb)
+            _dispatch(dispatch, [cb, forced] { cb(Expected<bool>{forced}); });
+    });
+}
+
+bool Client::shutdown(std::optional<std::chrono::milliseconds> timeout, await_t) {
+    return core.shutdown_with(_drainer(timeout));
+}
+
+core::Core::queue_drainer Client::_drainer(std::optional<std::chrono::milliseconds> timeout) {
+    // Core's queue first, so that the drain reports on Core's loop, where the shutdown finishes.
+    return [this, timeout](oxen::quic::JobQueue& core_queue, std::function<void(bool)> on_drained) {
+        oxen::quic::drain(timeout, std::move(on_drained), core_queue, _jq, *_disk_jq);
+    };
 }
 
 void Client::_post_disk(std::function<void()> job) {
@@ -6497,6 +6535,11 @@ void Client::_apply_send_status(
         bool sync,
         std::optional<std::string_view> swarm_hash) {
     auto state = state_for(status);
+    // A send that fails while shutting down was cut off by us rather than refused by the swarm, and
+    // nobody can say whether it got there first.
+    if (state == SendState::failed && status != core::MessageSendStatus::encrypt_failed &&
+        core.state() == core::run_state::shutting_down)
+        state = SendState::interrupted;
     std::optional<ConversationId> convo;
     {
         auto c = core.database().conn();

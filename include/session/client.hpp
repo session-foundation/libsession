@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <oxen/quic/loop.hpp>
 #include <session/client/attachment.hpp>
@@ -120,6 +122,13 @@ class Client {
         _init();
     }
 
+    /// Shuts the Client down as `shutdown` does, with no time limit -- which finds nothing left to
+    /// do if that has already been done -- and then waits for every `shutdown` started earlier to
+    /// have finished, before any member is destroyed.
+    ///
+    /// Must not run on Core's loop thread or its disk loop thread, where the shutdown would be
+    /// waiting on itself: the exception `shutdown` throws there escapes the destructor and
+    /// terminates.
     ~Client();
 
     // -- The network ------------------------------------------------------------------------------
@@ -148,6 +157,43 @@ class Client {
         return _make_network(std::move(make), C{std::forward<Args>(args)...});
     }
 
+    // -- Shutting down ----------------------------------------------------------------------------
+
+    /// Shuts the Client down for good: the network goes, everything already under way -- on Core's
+    /// loop, on the Client's own queue and on the disk loop, and whatever that work hands on to the
+    /// others -- is finished, and the account's configs are written to the database.
+    ///
+    /// The network goes first because destroying it fails every request still in flight, so that
+    /// whatever was waiting on one is finished along with the rest rather than abandoned.  A send
+    /// cut off this way is recorded as `SendState::interrupted`, since nobody can say whether it
+    /// reached the swarm; one whose attachments were still uploading is `failed`, since nothing of
+    /// it can have.
+    ///
+    /// When to do this is the application's decision, since only it knows that the OS is about to
+    /// suspend it or that the process is ending, and `timeout` is how long it can give the work.
+    /// Once that runs out whatever is still queued is dropped -- a job already running finishes --
+    /// and the shutdown completes regardless.  `cb` is then handed `forced`: true if work was
+    /// dropped, false if everything finished.  With no timeout it waits for as long as the work
+    /// takes.
+    ///
+    /// This is the point of no return.  Once it has completed, the only thing to do with the Client
+    /// is destroy it: nothing is defended against calls made afterwards.
+    ///
+    /// Safe to call again, including while an earlier call is still under way.  Each call runs its
+    /// own drain with its own time limit and gets its own answer, so a later call with a short
+    /// limit cuts an earlier open-ended one short; that earlier one then reports that it dropped
+    /// nothing, since it was not the one that did.
+    ///
+    /// `cb` is delivered through the dispatcher, or on Core's loop if there is none.  With a
+    /// dispatcher, `cb` may destroy the Client.  Destroying it shuts it down with no time limit, so
+    /// an application that wants a bound calls this with one first.
+    ///
+    /// `await` blocks until the shutdown has completed and returns `forced`; it throws
+    /// std::logic_error if called on Core's loop thread or its disk loop thread, where it would be
+    /// waiting on itself.
+    void shutdown(std::optional<std::chrono::milliseconds> timeout, result_function<bool> cb);
+    bool shutdown(std::optional<std::chrono::milliseconds> timeout, await_t);
+
     // -- Conversations and messages ---------------------------------------------------------------
     //
     // None of these touches the database on the calling thread: they hand the work to Core's event
@@ -170,10 +216,10 @@ class Client {
     // one was given, so on the application's own thread.  A caller that would rather block on the
     // answer than be handed it passes `await` in place of the handler and takes the return value.
     //
-    // **Every `cb` is invoked exactly once**, unless the Client is destroyed before its work runs.
-    // That is what its leading `error` argument is for: unset when the call succeeded, and
-    // otherwise carrying what went wrong, so that a caller is never left waiting on an answer that
-    // will not come.  The other arguments then mean only what they always meant -- an unset
+    // **Every `cb` is invoked exactly once**, unless a `shutdown`'s time limit runs out before its
+    // work runs.  That is what its leading `error` argument is for: unset when the call succeeded,
+    // and otherwise carrying what went wrong, so that a caller is never left waiting on an answer
+    // that will not come.  The other arguments then mean only what they always meant -- an unset
     // `std::optional<Conversation>` says the conversation does not exist, and never that we could
     // not find out.
     //
@@ -767,7 +813,6 @@ class Client {
     // applying one twice changes nothing.
 
   private:
-    // Declared above `core`, which is declared last: see the note there.
     // Shared rather than held, so that a handler queued to another thread stays valid if the
     // Client is destroyed before it runs.
     std::shared_ptr<callbacks> _cbs;
@@ -1118,13 +1163,11 @@ class Client {
     void _reconcile_cache(std::vector<std::string> attachments, std::vector<std::string> pictures);
 
     // This Client's work on `core.disk_loop()`: everything it does on disk, and the decryption of
-    // what it downloads, none of which belongs on the network's loop or on Core's.  Stopped at the
-    // start of ~Client, so that nothing still waiting in it runs against a Client being torn down.
+    // what it downloads, none of which belongs on the network's loop or on Core's.  Drained with
+    // the other two queues by `shutdown`.
     //
-    // Above `core`, because the network posts to it -- each chunk as it arrives -- until `core`
-    // tears the network down.  So it outlives `core`, and holds the loop alive itself: a queue has
-    // to go before its loop does.  Emplaced in _init, since `core` does not exist yet when the
-    // members declared before it are built.
+    // Holds the loop alive itself, since a queue has to go before its loop does.  Emplaced in
+    // _init, since `core` does not exist yet when the members declared before it are built.
     std::shared_ptr<oxen::quic::Loop> _disk_loop;
     std::optional<oxen::quic::JobQueue> _disk_jq;
 
@@ -1645,6 +1688,21 @@ class Client {
     // dispatcher itself be an ordinary member.
     void _dispatch_out(std::function<void()> job);
 
+    // The same, through a dispatcher already read out of the Client: the end of a shutdown hands
+    // its handler over once it may no longer touch the Client.
+    static void _dispatch(const dispatcher& d, std::function<void()> job);
+
+    // The drain a shutdown runs: Core's queue, ours and the disk queue together, since work crosses
+    // between them in both directions.
+    core::Core::queue_drainer _drainer(std::optional<std::chrono::milliseconds> timeout);
+
+    // Non-blocking shutdowns started and not yet finished.  Their last step is a job on the loop's
+    // own queue that reaches `this`, which nothing stops before ~Core, so ~Client waits for this to
+    // reach zero before any member goes.
+    std::mutex _shutdown_mutex;
+    std::condition_variable _shutdown_finished;
+    int _shutdowns_running = 0;
+
     // Hands `result` to `cb`, on the application's thread, if it gave us one.
     template <typename Cb, typename R>
     void _report(Cb& cb, R result) {
@@ -1667,9 +1725,9 @@ class Client {
     template <typename Produce, typename Cb>
     void _async(Produce produce, Cb cb) {
         // `_jq`, not `loop`: this captures `this` and runs later, and ~Client has to be able to
-        // throw it away.  On the loop's own queue it would instead run during Core's destruction
-        // -- the loop thread keeps draining until ~Loop, which is the *last* thing ~Core does --
-        // reaching a Client whose components have already gone.
+        // stop it before anything is destroyed.  On the loop's own queue it would instead run
+        // during Core's destruction -- the loop thread keeps draining until ~Loop, which is the
+        // *last* thing ~Core does -- reaching a Client whose components have already gone.
         call([this, produce = std::move(produce), cb = std::move(cb)]() mutable {
             using Result = decltype(produce());
             try {
@@ -1734,14 +1792,9 @@ class Client {
     /// The account state this Client is built on: keys, device group, configs, receiving.  A
     /// Client-based application uses this for everything below the conversation layer.
     ///
-    /// Declared last, which is load-bearing rather than stylistic: members are destroyed in reverse
-    /// declaration order, so this is destroyed *first*.  Core's callbacks and loop jobs capture
-    /// `this` and reach the members above -- the signal registry, the send-id map, the pending
-    /// flush -- and Core's loop thread can be part-way through delivering one when a Client is
-    /// destroyed.  `quic::Loop::~Loop()` joins that thread, so once this member is gone no callback
-    /// can fire, and everything destroyed after it is unreachable by definition.
-    ///
-    /// Put anything a Core callback touches *above* this, never below.
+    /// Core's callbacks and jobs capture `this` and reach the members above -- the signal
+    /// registry, the send-id map, the pending flush.  None of them can run once ~Client has shut
+    /// down, which it does before any member is destroyed.
     core::Core core;
 
   private:
@@ -1771,22 +1824,18 @@ class Client {
         return _jq.call_get(std::forward<F>(f));
     }
 
-    // Client's own queue on Core's loop, rather than the loop's shared one, so that work deferred
-    // here is *cancelled* if the Client is destroyed with it still outstanding.  Running it instead
-    // would mean reporting a change to the subscribers of a Client that is going away, against a
-    // Core whose database is already being torn down.
+    // Client's own queue on Core's loop, rather than the loop's shared one, so that `shutdown` can
+    // drain it and stop it while everything its jobs reach is still whole.
     //
     // **Everything this class defers must go here**, not on `loop`.  The loop's own queue is not
     // emptied until `~Loop`, which is the last thing `~Core` does, so a job left on it keeps being
     // drained by the loop thread throughout the destruction of every Core member -- and every one
-    // of these jobs holds `this` and reaches through it into those members.  Stopping this queue
-    // is the first thing `~Client` does, while all of that is still whole.
+    // of these jobs holds `this` and reaches through it into those members.
     //
     // `loop.call_get()` is the exception and stays as it is: the calling thread is blocked inside
     // it, so there is no window in which the caller can have gone away.
     //
-    // Declared after `core` -- the one thing that belongs below it -- because a JobQueue needs its
-    // loop alive in order to stop, so it has to be destroyed while Core still exists.
+    // Declared after `core`, whose loop it runs on and has to be destroyed before.
     oxen::quic::JobQueue _jq{core.loop()};
 };
 
