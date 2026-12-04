@@ -269,6 +269,10 @@ struct schema_extension {
 /// (encryption, behaviour), or a Core-specific option tag (predefined_seed, callbacks,
 /// schema_extension).  All options can be passed in any order after the db_path positional
 /// argument.
+/// The default TTL for messages we store on the swarm, used unless a message needs a shorter one
+/// (for example, a disappearing message).
+inline constexpr std::chrono::milliseconds DEFAULT_MESSAGE_TTL = 14 * 24h;
+
 template <typename T>
 concept CoreOption = sqlite::DatabaseOption<std::remove_cvref_t<T>> ||
                      std::same_as<std::remove_cvref_t<T>, predefined_seed> ||
@@ -759,7 +763,7 @@ class Core {
     ///   inside the Content protobuf); used in the v1 Envelope when falling back to v1
     /// - pro_privkey -- optional Session Pro rotating Ed25519 private key (32-byte seed or
     ///   64-byte libsodium key).  When provided, a Pro signature is attached to the message.
-    /// - ttl -- time-to-live for the stored message; defaults to 14 days
+    /// - ttl -- time-to-live for the stored message; defaults to DEFAULT_MESSAGE_TTL
     /// - force_v2 -- when true, never fall back to v1; use v2 non-PFS if no PFS keys are
     ///   available
     int64_t send_dm(
@@ -767,7 +771,7 @@ class Core {
             std::span<const std::byte> content,
             sys_ms sent_timestamp,
             const ed25519::OptionalPrivKeySpan& pro_privkey = std::nullopt,
-            std::chrono::milliseconds ttl = 14 * 24h,
+            std::chrono::milliseconds ttl = DEFAULT_MESSAGE_TTL,
             bool force_v2 = false);
 
     /// Overload of send_dm() taking an unserialised Content protobuf, which is serialised and
@@ -787,7 +791,7 @@ class Core {
             const SessionProtos::Content& content,
             sys_ms sent_timestamp,
             const ed25519::OptionalPrivKeySpan& pro_privkey = std::nullopt,
-            std::chrono::milliseconds ttl = 14 * 24h,
+            std::chrono::milliseconds ttl = DEFAULT_MESSAGE_TTL,
             bool force_v2 = false);
 
     /// Returns the optional network interface, or nullptr if none is set.  Non-owning: a caller
