@@ -419,6 +419,27 @@ class Core {
             std::string body,
             int round);
 
+    // What a retrieve does once its answer is handled: subscribes to `node` if nothing reports
+    // more, or asks it for the next round of `unfinished`.
+    void _after_retrieve(
+            network::service_node node, std::vector<config::Namespace> unfinished, int round);
+
+    // How long one slice of a retrieve's one-to-one messages may run before the rest goes to the
+    // back of the queue.  Zero handles them all in one go.
+    std::chrono::microseconds _receive_slice_budget{RECEIVE_SLICE_BUDGET};
+    static constexpr std::chrono::microseconds RECEIVE_SLICE_BUDGET = std::chrono::milliseconds{50};
+
+    // How many retrieve answers are having their one-to-one messages handled in slices, and when
+    // the latest of them started.  A retrieve does not start while any is, so that it cannot fetch
+    // the slices not yet handled again.  A count, because two answers can be sliced at once: the
+    // last retrieve after a subscription is confirmed goes out without asking `_start_receiving`.
+    int _receiving_slices = 0;
+    std::chrono::steady_clock::time_point _receiving_slices_since;
+
+    // Slicing that started longer ago than this no longer holds retrieves back.  Every slice either
+    // queues the next or ends its run, so this is only reached through a bug, and logged as one.
+    static constexpr auto RECEIVING_SLICES_STALE = std::chrono::seconds{60};
+
     // Records where `node`'s next retrieve of `ns` resumes from.  The node is a parameter rather
     // than something read from the surroundings because the cursor is kept per (namespace, node):
     // writing one member's cursor from another's answer is individually plausible and shows up

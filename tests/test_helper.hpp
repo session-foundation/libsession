@@ -432,7 +432,24 @@ class TestHelper {
     /// to wait for that in the same way, and the queue is FIFO, so a round-trip through it is
     /// enough -- everything posted earlier has run by the time this returns.
     static void drain(core::Core& core) {
-        on_loop(core, [] {});
+        // A retrieve answer's messages are handled in slices, each queued behind the last, so one
+        // round trip can return between two of them.  Bounded, so that slicing that never ends
+        // fails the test instead of hanging it.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+        while (on_loop(core, [&core] { return core._receiving_slices > 0; }))
+            if (std::chrono::steady_clock::now() > deadline)
+                throw std::runtime_error{"drain: a retrieve answer's slices never finished"};
+    }
+
+    /// How long one slice of a retrieve's one-to-one messages may run; zero handles them all at
+    /// once.
+    static void set_receive_slice_budget(core::Core& core, std::chrono::microseconds budget) {
+        on_loop(core, [&] { core._receive_slice_budget = budget; });
+    }
+
+    /// Whether a retrieve answer's one-to-one messages are still being handled.
+    static bool receiving_slices(core::Core& core) {
+        return on_loop(core, [&core] { return core._receiving_slices > 0; });
     }
 
     /// Puts a swarm straight into the pool's cache.  get_swarm consults it first and answers from
