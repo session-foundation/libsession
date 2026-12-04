@@ -81,7 +81,8 @@ struct PushableCore {
     TempCore core;
     MockNetwork* net = nullptr;
 
-    PushableCore() {
+    template <typename... Opts>
+    explicit PushableCore(Opts&&... opts) : core{std::forward<Opts>(opts)...} {
         net = attach_mock_network(*core);
         net->current_node.remote_pubkey[0] = std::byte{0x01};
         net->sent_requests.clear();
@@ -270,8 +271,8 @@ TEST_CASE("Configs: a batch holds back the dump", "[core][configs]") {
             auto held = c->configs.batch();
             c->receive_messages(profile, config::Namespace::Contacts, true);
 
-            // The merge landed, but writing it out is deferred: nothing reads a half-processed
-            // batch.
+            // The merge is applied, but writing it out waits for the batch to end, so nothing reads
+            // a half-processed batch.
             CHECK(c->configs.contacts().size() == 1);
             CHECK(stored_dumps(c) == 1);
         }
@@ -296,6 +297,33 @@ struct ChangeWatcher {
 };
 
 }  // namespace
+
+TEST_CASE(
+        "Configs: with a shared database, a batch holds back local changes but not a merge",
+        "[core][configs]") {
+    TempCore c{core::shared_database{}};
+
+    TestHelper::on_loop(*c, [&] {
+        settle_new_account(c);
+        auto pushed = contacts_from_another_device(c, "05" + std::string(64, 'a'));
+        auto profile = as_swarm_messages(pushed);
+        REQUIRE(stored_dumps(c) == 1);
+
+        {
+            auto held = c->configs.batch();
+            c->configs.local().set_setting("some_toggle", true);
+            CHECK(stored_dumps(c) == 1);
+
+            // Written at once, inside the transaction where it took up the stored dump, since that
+            // transaction cannot stay open for the rest of the batch.
+            c->receive_messages(profile, config::Namespace::Contacts, true);
+            CHECK(c->configs.contacts().size() == 1);
+            CHECK(stored_dumps(c) == 2);
+        }
+
+        CHECK(stored_dumps(c) == 3);
+    });
+}
 
 TEST_CASE("Configs: a merge that changed something is reported", "[core][configs][notify]") {
     ChangeWatcher w;
@@ -348,19 +376,19 @@ TEST_CASE("Configs: a conflicting merge at our own seqno is reported", "[core][c
 
     // A local change of our own, at some seqno.
     //
-    // Wrapped in pieces rather than all at once: GENERATE and SECTION below have to stay at test
-    // scope, since Catch2 re-runs the case for each of them.
+    // Split into several loop jobs rather than one: the GENERATE and SECTION below must stay at
+    // test scope, because Catch2 re-runs the test case for each of them.
     auto our_seqno = TestHelper::on_loop(*c, [&] {
         c->configs.contacts().set(
                 c->configs.contacts().get_or_construct("05" + std::string(64, 'a')));
         return c->configs.contacts().seqno();
     });
 
-    // Our config can be in either of two states here, and _merge takes a different path for each:
-    // Dirty means the change has not been serialised into a message at all, so nothing else can
-    // have built on it; Waiting means a message exists and has gone to the swarm, so another device
-    // may well have seen it.  A generator rather than sections, so that this composes with the
-    // sections below into all four combinations rather than replacing them.
+    // Our config can be in either of two states here, and _merge handles each differently.  Dirty
+    // means the change has not been turned into a message yet, so nothing else can have built on
+    // it.  Waiting means a message exists and has gone to the swarm, so another device may well
+    // have seen it.  This uses a generator rather than sections so that it combines with the
+    // sections below into all four combinations, rather than replacing them.
     const bool already_a_message = GENERATE(false, true);
     CAPTURE(already_a_message);
     TestHelper::on_loop(*c, [&] {
@@ -795,6 +823,50 @@ TEST_CASE("Configs: pushing can be switched off entirely", "[core][configs][push
         c->configs.push_enabled = true;
         c->configs.push_now();
         CHECK(c.net->sent_requests.size() == 1);
+    });
+}
+
+TEST_CASE(
+        "Configs: a push answered after taking up the other process's whole state is not confirmed",
+        "[core][configs][push][shared-db]") {
+    PushableCore a{core::shared_database{}};
+    TestHelper::on_loop(*a.core, [&] { settle_new_account(a.core); });
+    auto b = std::make_unique<core::Core>(a.core.path, core::shared_database{});
+
+    TestHelper::on_loop(*b, [&] {
+        // The other process changes the profile; the change stays in memory until its settle...
+        b->configs.user_profile().set_nts_priority(3);
+        // ...while this one also changes it, at the same seqno, then writes and pushes it...
+        TestHelper::on_loop(*a.core, [&] {
+            a->configs.user_profile().set_name("Leia");
+            a->configs.store_dumps();
+            a->configs.push_now();
+        });
+        // ...and when the other process writes, it takes that up underneath its own change, still
+        // at the same seqno, and pushes both.
+        b->configs.store_dumps();
+        b->configs.user_profile().push();
+        b->configs.store_dumps();
+    });
+
+    TestHelper::on_loop(*a.core, [&] {
+        // This process takes up the other's state whole: nothing of ours is pending, and theirs is
+        // not dirty.
+        CHECK(a->configs.user_profile().get_nts_priority() == 3);
+        CHECK(a->configs.user_profile().get_name() == "Leia");
+    });
+
+    TestHelper::on_loop(*a.core, [&] {
+        // The answer is for the message that carried only the name, which this process no longer
+        // holds.
+        a.answer({"leia-only"});
+        CHECK(a->configs.user_profile().needs_push());
+
+        // So the config is pushed again, as the message it now holds.
+        a->configs.push_now();
+        auto subs = a.subrequests();
+        REQUIRE(subs.size() == 1);
+        CHECK(subs[0]["params"]["namespace"] == 2);
     });
 }
 
