@@ -258,6 +258,17 @@ inline std::string preview_body(const AnyConversation& c) {
     return p ? p->body : "";
 }
 
+/// Returns the Content stored for a message we sent.  What is stored is the copy for our own swarm,
+/// which differs from the recipient's copy only in `syncTarget`, so tests can use it to check what
+/// was sent.
+inline SessionProtos::Content stored_content(Client& c, int64_t message_id) {
+    auto raw = c.core.database().conn().prepared_get<std::string>(
+            "SELECT content FROM message_raw_content WHERE message = ?", message_id);
+    SessionProtos::Content content;
+    REQUIRE(content.ParseFromString(raw));
+    return content;
+}
+
 /// Reads something out of the account's configs, on Core's loop where they belong.
 ///
 /// The configs are the loop's -- see `core::detail::CoreComponent` -- and a test is on its own

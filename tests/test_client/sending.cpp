@@ -414,3 +414,85 @@ TEST_CASE("Client: sending to ourselves stores once", "[client][send]") {
 
     CHECK(c->conversation(ConversationId::dm(me), await)->messages(await).size() == 1);
 }
+
+TEST_CASE("Client: every sent message carries our profile", "[client][send][profile]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    const std::vector<std::byte> key(32, std::byte{0x5a});
+    auto updated = in_configs(*c, [&](auto& cfg) {
+        auto& p = cfg.user_profile();
+        p.set_name("Obi-Wan");
+        p.set_profile_pic("http://fs.example/file/abc", key);
+        return p.get_profile_updated();
+    });
+    REQUIRE(updated > std::chrono::sys_seconds{});
+
+    auto check = [&](const SessionProtos::Content& content) {
+        REQUIRE(content.has_datamessage());
+        const auto& data = content.datamessage();
+        REQUIRE(data.has_profile());
+        CHECK(data.profile().displayname() == "Obi-Wan");
+        CHECK(data.profile().profilepicture() == "http://fs.example/file/abc");
+        CHECK(data.profile().lastupdateseconds() == static_cast<uint64_t>(epoch_seconds(updated)));
+        CHECK(data.profilekey() == std::string(32, '\x5a'));
+    };
+
+    SECTION("a plain message") {
+        auto id = c->send_message(ConversationId::dm(me), {.body = "hello there"}, await);
+        check(stored_content(*c, id));
+    }
+
+    // A message with attachments is rebuilt after its uploads finish, so this checks that the
+    // rebuilt message gets the profile as well.
+    SECTION("a message with an attachment") {
+        auto dir = std::filesystem::temp_directory_path() / random::unique_id("test_profile", 7);
+        std::filesystem::create_directories(dir);
+        auto file = dir / "plans.txt";
+        std::ofstream{file, std::ios::binary} << "death star";
+
+        auto id = c->send_message(
+                ConversationId::dm(me),
+                {.body = "the plans", .attachments = {OutgoingAttachment{.path = file}}},
+                await);
+        sync(*c);
+        REQUIRE(accept_stores(*net) == 1);
+
+        auto content = stored_content(*c, id);
+        REQUIRE(content.datamessage().attachments_size() == 1);
+        check(content);
+
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST_CASE("Client: a name alone goes out without a picture", "[client][send][profile]") {
+    TempClient c;
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    in_configs(*c, [](auto& cfg) {
+        cfg.user_profile().set_name("Ben");
+        return 0;
+    });
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "hello"}, await);
+    auto data = stored_content(*c, id).datamessage();
+    REQUIRE(data.has_profile());
+    CHECK(data.profile().displayname() == "Ben");
+    CHECK_FALSE(data.profile().has_profilepicture());
+    CHECK_FALSE(data.has_profilekey());
+}
+
+TEST_CASE("Client: an empty profile sends nothing for one", "[client][send][profile]") {
+    TempClient c;
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "who am I"}, await);
+    auto data = stored_content(*c, id).datamessage();
+    CHECK_FALSE(data.has_profile());
+    CHECK_FALSE(data.has_profilekey());
+}

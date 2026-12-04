@@ -51,6 +51,35 @@ static MsgId new_msgid() {
     return static_cast<MsgId>(csrng());
 }
 
+/// Adds the user's display name and profile picture to an outgoing message.
+///
+/// The profile is included in every message because that is the only way a recipient ever learns
+/// it.  Recipients ignore a profile that is older (by `lastUpdateSeconds`) than the one they
+/// already have, so resending an unchanged profile is harmless.
+///
+/// The picture URL and its decryption key are always sent together, because a recipient cannot use
+/// one without the other.
+static void set_outgoing_profile(
+        SessionProtos::DataMessage& data, const config::UserProfile& profile) {
+    auto name = profile.get_name();
+    auto pic = profile.get_profile_pic();
+    bool has_name = name && !name->empty();
+    if (!has_name && pic.empty())
+        return;
+
+    auto* lp = data.mutable_profile();
+    if (has_name)
+        lp->set_displayname(std::string{*name});
+    if (!pic.empty()) {
+        lp->set_profilepicture(pic.url);
+        data.set_profilekey(reinterpret_cast<const char*>(pic.key.data()), pic.key.size());
+    }
+    // A profile that has never been updated has no meaningful timestamp, so the field is left
+    // unset rather than sent as 0.  Recipients treat a missing value as 0 anyway.
+    if (auto updated = profile.get_profile_updated(); updated > std::chrono::sys_seconds{})
+        lp->set_lastupdateseconds(static_cast<uint64_t>(epoch_seconds(updated)));
+}
+
 /// Fills in what every outgoing message carries, and returns its DataMessage for whatever else the
 /// caller has to add.
 ///
@@ -59,6 +88,7 @@ static MsgId new_msgid() {
 /// rather than by three copies of them staying in step.
 static SessionProtos::DataMessage* fill_outgoing_content(
         SessionProtos::Content& content,
+        const config::UserProfile& profile,
         sys_ms timestamp,
         std::optional<MsgId> msgid,
         std::string_view body) {
@@ -68,6 +98,7 @@ static SessionProtos::DataMessage* fill_outgoing_content(
     auto* data = content.mutable_datamessage();
     data->set_body(std::string{body});
     data->set_timestamp(static_cast<uint64_t>(epoch_ms(timestamp)));
+    set_outgoing_profile(*data, profile);
     return data;
 }
 
@@ -4290,7 +4321,7 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     }
 
     SessionProtos::Content content;
-    auto* data = fill_outgoing_content(content, now, msgid, body);
+    auto* data = fill_outgoing_content(content, core.configs.user_profile(), now, msgid, body);
     if (reply)
         set_quote(*data, *reply);
 
@@ -4480,7 +4511,7 @@ int64_t Client::_send_message(
     }
 
     SessionProtos::Content content;
-    fill_outgoing_content(content, now, msgid, body);
+    fill_outgoing_content(content, core.configs.user_profile(), now, msgid, body);
 
     auto serialised = content.SerializeAsString();
     auto raw = std::span{reinterpret_cast<const std::byte*>(serialised.data()), serialised.size()};
@@ -5956,7 +5987,8 @@ void Client::_finish_attachment_send(int64_t client_id) {
         // The identifier the row was stored with, not a fresh one: rebuilding the content does not
         // make this a different message, and a new identifier here would leave the copy we already
         // showed the user and the copy we send disagreeing about which message they are.
-        auto* data = fill_outgoing_content(content, from_epoch_ms(timestamp), msg_id, body);
+        auto* data = fill_outgoing_content(
+                content, core.configs.user_profile(), from_epoch_ms(timestamp), msg_id, body);
 
         // Rebuilt from the row for the same reason as everything else here: what goes out has to be
         // reconstructible by whatever finds the message, not only by the call that started it.
