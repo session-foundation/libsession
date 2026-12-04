@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <session/core.hpp>
 #include <session/network/session_network.hpp>
+#include <thread>
 
 #include "test_helper.hpp"
 
@@ -224,6 +225,53 @@ TEST_CASE(
         auto p = params_for(*mock_net->sent_requests[0].request.body, 21);
         CHECK(p["last_hash"] == "xyz");
     }
+}
+
+TEST_CASE("Receive: a one-shot Core never starts receiving", "[core][retrieve]") {
+    TempCore core{core::one_shot{}};
+    CHECK(core->one_shot());
+    // Attached as an application attaches one, which an ordinary Core starts receiving on.
+    auto net = std::make_unique<MockNetwork>(network::config::Config{});
+    auto* mock_net = net.get();
+    mock_net->core = &*core;
+    core->set_network(std::move(net));
+
+    // Short enough that an ordinary Core would have retrieved several times over.
+    core->set_retrieve_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+
+    CHECK(std::ranges::none_of(mock_net->sent_requests, [](const MockNetwork::SentRequest& r) {
+        return r.request.endpoint == "batch";
+    }));
+}
+
+TEST_CASE(
+        "Receive: nothing is retrieved while receiving is paused, and resuming retrieves at once",
+        "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_mock_network(*core);
+    auto retrieves = [&] {
+        return std::ranges::count_if(
+                mock_net->sent_requests,
+                [](const MockNetwork::SentRequest& r) { return r.request.endpoint == "batch"; });
+    };
+
+    core->set_receiving(false);
+    TestHelper::drain(*core);
+    mock_net->sent_requests.clear();
+
+    // Short enough that a Core still receiving would have retrieved several times over.
+    core->set_retrieve_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+    CHECK(retrieves() == 0);
+
+    // Not a whole interval later: the app is back and wants what arrived meanwhile.
+    core->set_retrieve_interval(1h);
+    core->set_receiving(true);
+    TestHelper::drain(*core);
+    CHECK(retrieves() == 1);
 }
 
 TEST_CASE("Receive: the sync cursor advances only after the batch is handled", "[core][retrieve]") {
