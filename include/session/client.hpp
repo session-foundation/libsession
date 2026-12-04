@@ -1456,6 +1456,7 @@ class Client {
             const SessionProtos::Content& content,
             const SessionProtos::Content& synced,
             sys_ms now,
+            std::chrono::milliseconds ttl,
             bool to_self);
 
     // Runs `work` on the loop thread, logging rather than propagating anything it throws: an

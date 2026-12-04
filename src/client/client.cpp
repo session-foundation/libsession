@@ -80,6 +80,53 @@ static void set_outgoing_profile(
         lp->set_lastupdateseconds(static_cast<uint64_t>(epoch_seconds(updated)));
 }
 
+namespace {
+    struct Expiry {
+        config::expiration_mode mode = config::expiration_mode::none;
+        std::chrono::seconds timer{0};
+
+        bool disappears() const { return mode != config::expiration_mode::none && timer > 0s; }
+
+        /// Returns the TTL to use when storing a message with this setting on the swarm.  For
+        /// delete-after-send this is the timer duration.  Delete-after-read uses the default TTL,
+        /// because its timer only starts once the recipient reads the message, and the swarm has
+        /// no way of knowing when that happens.
+        std::chrono::milliseconds ttl() const {
+            if (mode == config::expiration_mode::after_send && timer > 0s)
+                return std::min<std::chrono::milliseconds>(timer, core::DEFAULT_MESSAGE_TTL);
+            return core::DEFAULT_MESSAGE_TTL;
+        }
+    };
+}  // namespace
+
+/// Adds the conversation's disappearing-messages setting to an outgoing message.
+///
+/// Recipients decide whether a message disappears from the setting included in the message itself,
+/// not from their own copy of the conversation's setting, so it has to be included in every
+/// message.  It is set on the Content rather than the DataMessage because control messages (such
+/// as data extraction notifications) disappear as well.
+static void set_outgoing_expiry(SessionProtos::Content& content, const Expiry& expiry) {
+    if (!expiry.disappears())
+        return;
+    // The protobuf enum values are in the opposite order from config::expiration_mode, so this
+    // cannot be a simple cast.
+    content.set_expirationtype(
+            expiry.mode == config::expiration_mode::after_send
+                    ? SessionProtos::Content::DELETE_AFTER_SEND
+                    : SessionProtos::Content::DELETE_AFTER_READ);
+    content.set_expirationtimer(static_cast<uint32_t>(expiry.timer.count()));
+}
+
+/// Returns the disappearing-messages setting for Note to Self from the user profile config.  The
+/// config stores only a timer; the mode is always delete-after-send, because delete-after-read
+/// makes no sense when the sender is also the only reader.
+static Expiry nts_expiry(const config::UserProfile& profile) {
+    auto timer = profile.get_nts_expiry();
+    if (!timer || *timer <= 0s)
+        return {};
+    return {config::expiration_mode::after_send, *timer};
+}
+
 /// Fills in what every outgoing message carries, and returns its DataMessage for whatever else the
 /// caller has to add.
 ///
@@ -89,12 +136,14 @@ static void set_outgoing_profile(
 static SessionProtos::DataMessage* fill_outgoing_content(
         SessionProtos::Content& content,
         const config::UserProfile& profile,
+        const Expiry& expiry,
         sys_ms timestamp,
         std::optional<MsgId> msgid,
         std::string_view body) {
     content.set_sigtimestamp(static_cast<uint64_t>(epoch_ms(timestamp)));
     if (msgid)
         content.set_msgid(*msgid);
+    set_outgoing_expiry(content, expiry);
     auto* data = content.mutable_datamessage();
     data->set_body(std::string{body});
     data->set_timestamp(static_cast<uint64_t>(epoch_ms(timestamp)));
@@ -402,6 +451,20 @@ static std::optional<int64_t> find_conversation(sqlite::Connection& c, const Con
         return std::nullopt;
     return c.prepared_maybe_get<int64_t>(
             "SELECT id FROM conversations WHERE {} = ?"_format(kind.column), *subject);
+}
+
+static Expiry outgoing_expiry(Client& client, sqlite::Connection& c, const ConversationId& id) {
+    if (auto convo = find_conversation(c, id)) {
+        auto [mode, timer] = c.prepared_get<int, int64_t>(
+                "SELECT exp_mode, exp_timer FROM conversations WHERE id = ?", *convo);
+        return {static_cast<config::expiration_mode>(mode), std::chrono::seconds{timer}};
+    }
+    // A hidden Note to Self conversation has no row yet.  The row is created when this message is
+    // stored, and only then is the setting copied into it from the config, so the setting is read
+    // from the config directly to make sure this first message carries it too.
+    if (client.is_note_to_self(id))
+        return nts_expiry(client.core.configs.user_profile());
+    return {};
 }
 
 core::callbacks Client::_core_callbacks() {
@@ -3655,14 +3718,7 @@ void Client::_reconcile_user_profile() {
     auto name = profile.get_name();
     auto pic = profile.get_profile_pic();
     auto priority = profile.get_nts_priority();
-    auto expiry = profile.get_nts_expiry();
-
-    // Note-to-self carries a duration but no mode, because there is only one that means anything
-    // when the reader is also the writer: there is no moment at which someone else reads it.
-    int exp_mode = expiry && expiry->count() > 0
-                         ? static_cast<int>(config::expiration_mode::after_send)
-                         : static_cast<int>(config::expiration_mode::none);
-    int64_t exp_timer = expiry ? expiry->count() : 0;
+    auto expiry = nts_expiry(profile);
 
     bool profile_changed = false, convo_changed = false, order_changed = false, created = false,
          history_changed = false;
@@ -3714,8 +3770,8 @@ UPDATE conversations SET exp_mode = ?2, exp_timer = ?3
 WHERE id = ?1 AND (exp_mode, exp_timer) IS NOT (?2, ?3)
 )",
                                     *convo,
-                                    exp_mode,
-                                    exp_timer) > 0;
+                                    static_cast<int>(expiry.mode),
+                                    static_cast<int64_t>(expiry.timer.count())) > 0;
 
             // Retroactive, and idempotent, for the reasons given in _reconcile_contacts.
             auto delete_before = profile.get_nts_delete_before();
@@ -4315,13 +4371,17 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
     // Read before the content is built, because the quote goes inside it.  `_require_sendable` has
     // already established that this message exists and belongs to this conversation.
     std::optional<WireRef> reply;
-    if (msg.reply_to) {
+    Expiry expiry;
+    {
         auto c = core.database().conn();
-        reply = wire_ref(c, *msg.reply_to);
+        if (msg.reply_to)
+            reply = wire_ref(c, *msg.reply_to);
+        expiry = outgoing_expiry(*this, c, id);
     }
 
     SessionProtos::Content content;
-    auto* data = fill_outgoing_content(content, core.configs.user_profile(), now, msgid, body);
+    auto* data =
+            fill_outgoing_content(content, core.configs.user_profile(), expiry, now, msgid, body);
     if (reply)
         set_quote(*data, *reply);
 
@@ -4393,7 +4453,7 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
 
     log::debug(cat, "send_message: message {} to conversation {}", client_id, id.to_string());
 
-    _dispatch_sends(client_id, id, content, synced, now, to_self);
+    _dispatch_sends(client_id, id, content, synced, now, expiry.ttl(), to_self);
 
     return client_id;
 }
@@ -4404,11 +4464,12 @@ void Client::_dispatch_sends(
         const SessionProtos::Content& content,
         const SessionProtos::Content& synced,
         sys_ms now,
+        std::chrono::milliseconds ttl,
         bool to_self) {
     auto self = core.globals.session_id();
 
-    auto core_id =
-            to_self ? core.send_dm(self, synced, now) : core.send_dm(id.session_id(), content, now);
+    auto core_id = to_self ? core.send_dm(self, synced, now, std::nullopt, ttl)
+                           : core.send_dm(id.session_id(), content, now, std::nullopt, ttl);
     _send_ids[core_id] = OutgoingSend{client_id, to_self};
 
     // send_dm() reports its first status synchronously, i.e. before we knew the id to map it to.
@@ -4418,7 +4479,7 @@ void Client::_dispatch_sends(
     }
 
     if (!to_self) {
-        auto sync_id = core.send_dm(self, synced, now);
+        auto sync_id = core.send_dm(self, synced, now, std::nullopt, ttl);
         _sync_sends[sync_id] = client_id;
         if (auto stashed = _early_status.extract(sync_id)) {
             auto& [status, hash] = stashed.mapped();
@@ -4505,13 +4566,16 @@ int64_t Client::_send_message(
     auto msgid = new_msgid();
 
     std::optional<WireRef> reply;
-    if (msg.reply_to) {
+    Expiry expiry;
+    {
         auto c = core.database().conn();
-        reply = wire_ref(c, *msg.reply_to);
+        if (msg.reply_to)
+            reply = wire_ref(c, *msg.reply_to);
+        expiry = outgoing_expiry(*this, c, id);
     }
 
     SessionProtos::Content content;
-    fill_outgoing_content(content, core.configs.user_profile(), now, msgid, body);
+    fill_outgoing_content(content, core.configs.user_profile(), expiry, now, msgid, body);
 
     auto serialised = content.SerializeAsString();
     auto raw = std::span{reinterpret_cast<const std::byte*>(serialised.data()), serialised.size()};
@@ -5904,6 +5968,7 @@ void Client::_notify_media_saved(int64_t message_id, size_t index) {
     std::optional<ConversationId> convo_id;
     int64_t timestamp = 0;
     std::optional<MsgId> msgid;
+    Expiry expiry;
     {
         auto c = core.database().conn();
         auto row = c.prepared_maybe_get<int64_t, int, int64_t, std::optional<MsgId>>(
@@ -5921,6 +5986,7 @@ void Client::_notify_media_saved(int64_t message_id, size_t index) {
         convo_id = conversation_id_at(c, convo_row);
         timestamp = ts;
         msgid = id;
+        expiry = outgoing_expiry(*this, c, *convo_id);
     }
 
     if (convo_id->type() != ConversationId::Type::dm)
@@ -5930,6 +5996,9 @@ void Client::_notify_media_saved(int64_t message_id, size_t index) {
     auto now = clock_now_ms();
     content.set_sigtimestamp(static_cast<uint64_t>(epoch_ms(now)));
     content.set_msgid(new_msgid());
+    // Recipients show this notification in the conversation, so it should disappear along with
+    // the conversation's other messages.
+    set_outgoing_expiry(content, expiry);
 
     auto* note = content.mutable_dataextractionnotification();
     note->set_type(SessionProtos::DataExtractionNotification::MEDIA_SAVED);
@@ -5944,7 +6013,8 @@ void Client::_notify_media_saved(int64_t message_id, size_t index) {
 
     // Registered rather than fired blind: Core reports on every send, and a status for an id nobody
     // claims would sit in _early_status for the life of the process.
-    _quiet_sends.insert(core.send_dm(convo_id->session_id(), content, now));
+    _quiet_sends.insert(
+            core.send_dm(convo_id->session_id(), content, now, std::nullopt, expiry.ttl()));
 }
 
 void Client::_finish_attachment_send(int64_t client_id) {
@@ -5955,6 +6025,7 @@ void Client::_finish_attachment_send(int64_t client_id) {
     std::optional<ConversationId> convo_id;
     std::string body;
     int64_t timestamp = 0;
+    Expiry expiry;
     SessionProtos::Content content;
 
     {
@@ -5983,12 +6054,18 @@ void Client::_finish_attachment_send(int64_t client_id) {
         convo_id = conversation_id_at(c, convo_row);
         body = std::move(msg_body);
         timestamp = msg_ts;
+        expiry = outgoing_expiry(*this, c, *convo_id);
 
         // The identifier the row was stored with, not a fresh one: rebuilding the content does not
         // make this a different message, and a new identifier here would leave the copy we already
         // showed the user and the copy we send disagreeing about which message they are.
         auto* data = fill_outgoing_content(
-                content, core.configs.user_profile(), from_epoch_ms(timestamp), msg_id, body);
+                content,
+                core.configs.user_profile(),
+                expiry,
+                from_epoch_ms(timestamp),
+                msg_id,
+                body);
 
         // Rebuilt from the row for the same reason as everything else here: what goes out has to be
         // reconstructible by whatever finds the message, not only by the call that started it.
@@ -6085,6 +6162,7 @@ void Client::_finish_attachment_send(int64_t client_id) {
             content,
             synced,
             sys_ms{std::chrono::milliseconds{timestamp}},
+            expiry.ttl(),
             to_self);
 }
 

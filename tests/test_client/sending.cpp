@@ -496,3 +496,87 @@ TEST_CASE("Client: an empty profile sends nothing for one", "[client][send][prof
     CHECK_FALSE(data.has_profile());
     CHECK_FALSE(data.has_profilekey());
 }
+
+TEST_CASE("Client: a sent message carries the conversation's expiry", "[client][send][expiry]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+
+    constexpr auto peer =
+            "05fe94b7ad4b7f1cc1bb92671f1f0d243f226e115b33770465e82b503fc3e96e1f"_hex_b;
+    auto convo = ConversationId::dm(peer);
+    TestHelper::seed_pfs_nak(c->core, peer);
+    TestHelper::seed_pfs_nak(c->core, own_sid(*c));
+
+    // The expiry can only be set on an existing conversation, and sending the first message is
+    // what creates it.
+    auto first = c->send_message(convo, {.body = "first"}, await);
+    REQUIRE(accept_stores(*net) == 2);
+    CHECK_FALSE(stored_content(*c, first).has_expirationtype());
+
+    auto send = [&] {
+        auto id = c->send_message(convo, {.body = "this will self-destruct"}, await);
+        std::vector<int64_t> ttls;
+        for (const auto* r : stores(*net))
+            ttls.push_back(store_body(*r)["ttl"].get<int64_t>());
+        CHECK(accept_stores(*net) == 2);
+        return std::pair{stored_content(*c, id), ttls};
+    };
+
+    SECTION("after send") {
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
+        auto [content, ttls] = send();
+        CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_SEND);
+        CHECK(content.expirationtimer() == 60);
+        // Both the recipient's copy and the copy in our own swarm (read by our other devices)
+        // should use the timer as their TTL.
+        CHECK(ttls == std::vector<int64_t>{60'000, 60'000});
+    }
+
+    SECTION("after read") {
+        c->conversation(convo, await)
+                ->set_expiry(config::expiration_mode::after_read, 3600s, await);
+        auto [content, ttls] = send();
+        CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_READ);
+        CHECK(content.expirationtimer() == 3600);
+        // The swarm cannot know when a message is read, so delete-after-read messages use the
+        // default TTL.
+        auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
+        CHECK(ttls == std::vector<int64_t>{def, def});
+    }
+
+    SECTION("turned off again") {
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::none, 0s, await);
+        auto [content, ttls] = send();
+        CHECK_FALSE(content.has_expirationtype());
+        CHECK_FALSE(content.has_expirationtimer());
+        auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
+        CHECK(ttls == std::vector<int64_t>{def, def});
+    }
+}
+
+TEST_CASE(
+        "Client: the note that reveals note to self carries its expiry", "[client][send][expiry]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    // Note to Self is hidden and has no conversation row yet, but another device has set a timer
+    // in the config.  Sending the first message creates the row, and that message should still
+    // carry the timer.
+    in_configs(*c, [](auto& cfg) {
+        cfg.user_profile().set_nts_expiry(std::chrono::seconds{600});
+        return 0;
+    });
+    REQUIRE_FALSE(c->conversation(ConversationId::dm(me), await));
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "a reminder"}, await);
+    auto sent = stores(*net);
+    REQUIRE(sent.size() == 1);
+    CHECK(store_body(*sent[0])["ttl"].get<int64_t>() == 600'000);
+
+    auto content = stored_content(*c, id);
+    CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_SEND);
+    CHECK(content.expirationtimer() == 600);
+}
