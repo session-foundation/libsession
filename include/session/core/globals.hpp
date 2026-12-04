@@ -53,6 +53,13 @@ struct predefined_seed {
             std::span<const std::string_view> words, std::string_view lang_name = "English");
 };
 
+/// How much randomness a generated account seed carries, which fixes the length of its recovery
+/// phrase.
+enum class SeedSize {
+    Bits128,  ///< 13 words: the upper half of the 32-byte seed is zero.
+    Bits256,  ///< 25 words.
+};
+
 /// Thrown when something requiring the account's identity is used before there is one.  Only
 /// reachable when the Core was constructed with defer_account: without it, construction either
 /// finds a seed, is given one, or generates one.
@@ -128,11 +135,11 @@ class Globals final : detail::CoreComponent {
     // and its hidden flag a single write.
     void _store_seed(const cleared_b32& seed, bool hidden);
 
-    // Generates and stores a new account seed, and sets up what a new account needs.
-    void _generate_account();
+    // Generates and stores a new account seed of `size`, and sets up what a new account needs.
+    void _generate_account(SeedSize size);
 
     // What both public forms of each dispatch onto the loop; each asserts it got there.
-    void _create_account();
+    void _create_account(SeedSize size);
     void _restore_account(const predefined_seed& seed);
 
     // The unchecked counterparts of the public accessors, which do the work for them once they have
@@ -171,14 +178,19 @@ class Globals final : detail::CoreComponent {
 
     /// Generates a fresh account and stores it.
     ///
+    /// The only way to get a *new* account, whatever size of seed it wants.  Adopting a seed
+    /// generated elsewhere through `restore_account` makes an account indistinguishable from a
+    /// restored one, which is never given a device group of its own -- correctly, for a restore,
+    /// but a new account then has no group and no device that could ever admit it to one.
+    ///
     /// Two forms and no third: this rewrites the cached key material Core's loop reads, so it
     /// happens on the loop either way.  Code already there uses the `await` form and pays nothing,
     /// since `call_get` runs the job inline when it is already the loop thread.
     ///
     /// @throws std::logic_error if this account already has an identity: adopting a second one
     /// would orphan every message and key already stored against the first.
-    void create_account(result_function<> cb);
-    void create_account(await_t);
+    void create_account(SeedSize size, result_function<> cb);
+    void create_account(SeedSize size, await_t);
 
     /// Adopts an existing account seed, as typed from a recovery phrase or transferred from
     /// another device, and stores it.
