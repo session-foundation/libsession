@@ -5,6 +5,7 @@
 #include <oxen/quic/loop.hpp>
 #include <session/clock.hpp>
 #include <session/config/namespaces.hpp>
+#include <session/counted_job_queue.hpp>
 #include <session/crypto/ed25519.hpp>
 #include <session/mnemonics.hpp>
 #include <session/sodium_array.hpp>
@@ -862,6 +863,19 @@ class Core {
         return _jq.call_get(std::forward<F>(f));
     }
 
+    /// Whether Core's queue, or a queue counted with it, holds work that has not finished: a job
+    /// queued or running, not counting timers and delayed calls.  Safe to call from any thread.
+    ///
+    /// For an application about to be suspended, which wants what is already queued to finish
+    /// before it destroys this.  Destroying it does not wait: whatever is still queued then is
+    /// dropped, and only the config dumps are written.
+    bool work_pending() const { return _jq.pending() > 0; }
+
+    /// Core's queue, for a layer built on Core to count its own queues with:
+    /// `CountedJobQueue{loop, core.job_queue()}`.  Work handed between them is then never missed by
+    /// `work_pending()` on its way from one to the other.
+    const CountedJobQueue& job_queue() const { return _jq; }
+
     /// The account database, for a layer built on top of Core that keeps its own tables alongside
     /// Core's — the same layer that supplies a schema_extension to create them.
     ///
@@ -917,7 +931,7 @@ class Core {
     // Declared near the bottom so it is destroyed early, before the components its jobs reach.  It
     // has to be destroyed while `_loop` is still alive, which it is: `_loop` is declared first and
     // so is destroyed last.
-    quic::JobQueue _jq{_loop};
+    CountedJobQueue _jq{_loop};
 };
 
 }  // namespace session::core

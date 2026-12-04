@@ -1,6 +1,11 @@
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <chrono>
+#include <future>
+#include <session/config/user_profile.hpp>
 #include <session/core.hpp>
+#include <thread>
 
 #include "test_helper.hpp"
 
@@ -189,6 +194,87 @@ TEST_CASE("Globals: defer_account leaves the account unresolved", "[core][global
 
     std::error_code ec;
     std::filesystem::remove(path, ec);
+}
+
+TEST_CASE("Core: stops its queue at shutdown even when the final config dump fails", "[core]") {
+    TempCore core;
+    // A change still to be dumped, and nowhere to dump it: the final dump at shutdown throws.
+    TestHelper::on_loop(*core, [&] {
+        core->database().conn().sql.exec("DROP TABLE config_dumps");
+        core->configs.user_profile().set_name("Leia");
+    });
+
+    // Shutdown still goes, promptly. Whether the queue stopped before the members went cannot be
+    // seen from here: destroying the loop drops its jobs either way.
+    auto before = std::chrono::steady_clock::now();
+    core.core.reset();
+    CHECK(std::chrono::steady_clock::now() - before < 2s);
+}
+
+namespace {
+// Waits, up to a bound, for Core's queue to run dry.
+bool wait_until_dry(Core& core) {
+    auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (core.work_pending() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(1ms);
+    return !core.work_pending();
+}
+}  // namespace
+
+TEST_CASE("Core: work_pending counts a job from being queued until it finishes", "[core]") {
+    TempCore core;
+    REQUIRE(wait_until_dry(*core));
+
+    std::promise<void> started, release;
+    auto released = release.get_future().share();
+    core->call_soon([&, released] {
+        started.set_value();
+        released.wait();
+    });
+    CHECK(core->work_pending());
+    started.get_future().wait();
+    CHECK(core->work_pending());
+
+    core->call_soon([] {});
+    release.set_value();
+    CHECK(wait_until_dry(*core));
+
+    // A delayed call is not work waiting for its turn.
+    core->call_later(1h, [] {});
+    CHECK_FALSE(core->work_pending());
+}
+
+TEST_CASE("Core: destroying it drops queued jobs, then writes the config dumps", "[core]") {
+    TempCore core;
+    REQUIRE(wait_until_dry(*core));
+
+    // A job that changes a config and then holds the loop, so that the write the change queues for
+    // itself, and the job queued after it, are still waiting when Core is destroyed.
+    std::promise<void> started, release;
+    auto released = release.get_future().share();
+    std::atomic<bool> ran{false};
+    core->call_soon([&, released] {
+        core->configs.user_profile().set_name("Leia");
+        started.set_value();
+        released.wait();
+    });
+    core->call_soon([&] { ran = true; });
+    started.get_future().wait();
+
+    std::thread destroyer{[&] { core.core.reset(); }};
+    // Long enough for the destructor to have dropped the queue and to be waiting on the loop.
+    std::this_thread::sleep_for(200ms);
+    release.set_value();
+    destroyer.join();
+
+    CHECK_FALSE(ran);
+
+    core.core = std::make_unique<Core>(core.path);
+    auto name = TestHelper::on_loop(*core, [&] {
+        auto n = core->configs.user_profile().get_name();
+        return n ? std::string{*n} : std::string{};
+    });
+    CHECK(name == "Leia");
 }
 
 TEST_CASE("Globals: hide_seed withholds the mnemonic but not the seed", "[core][globals]") {

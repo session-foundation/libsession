@@ -91,10 +91,18 @@ Core::~Core() {
         _network->on_connection_lost = nullptr;
     }
 
-    // Before the Network goes, because a retrieve or a renew that fires while it is being torn down
-    // would reach it; stopping `_jq` below cancels them too, but only once the Network is already
-    // gone.  On the loop because the ids are only ever touched there.
-    call_get([this] {
+    // Whatever is still queued is dropped rather than run: an application that wants it finished
+    // waits for `work_pending()` to clear before destroying this.  `drop()` comes first because it
+    // takes effect at once, where `stop()` below has to wait its turn on the loop and lets the
+    // batch the loop is part-way through run to its end.  From here on nothing of ours that has not
+    // started runs, including whatever the Network's teardown below queues.
+    _jq.drop();
+
+    // Before the Network goes: a job of ours already running when the queue dropped may still be
+    // reaching it, and this waits for that job, since the loop runs one thing at a time.  The
+    // timers go here too, so that no retrieve or renew is armed against a Network that is gone.
+    // On the loop itself rather than our queue, which runs nothing more.
+    _loop.call_get([this] {
         for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
             _remove_timer(*timer);
     });
@@ -102,30 +110,32 @@ Core::~Core() {
     // Blocking, and it must not run on the Network's own loop -- it does not, because a Core is
     // destroyed by whoever owns it.  Before the queue is stopped rather than after: tearing the
     // Network down fails whatever it still holds, and those completions marshal onto our queue,
-    // which throws if it has already been stopped.  Queued here they are simply cancelled below.
+    // which throws if it has already been stopped.  Queued here they are simply skipped.
     _network.reset();
 
-    // One job that settles and then shuts the queue down from inside itself, which is what
-    // `process_job_queue` is written for -- it re-checks the running flag between jobs, so nothing
-    // else in the batch runs once this returns.  `stop()` clears the queue and deletes every armed
-    // `call_later`, so by the time the members below are destroyed there is no job, no timer and no
-    // deferred deleter left that could reach one of them.  None of what a component holds is
-    // thread-safe, so that guarantee is the point rather than a tidiness.
+    // `stop()` clears the queue and deletes every armed `call_later` and timer, so by the time the
+    // members below are destroyed there is no job, no timer and no deferred deleter left that could
+    // reach one of them.  None of what a component holds is thread-safe, so that guarantee is the
+    // point rather than a tidiness.
     //
-    // The dump goes first because a change settles a turn of the loop after it is made, and one
-    // made just before this is still queued ahead of us -- so it runs, and then this writes what it
-    // could not.
-    //
-    // Swallowed rather than propagated: this is a destructor, and a database that cannot be written
-    // is not something the caller tearing Core down can act on.
+    // Swallowed rather than propagated, here and below: this is a destructor, and neither a queue
+    // that will not stop cleanly nor a database that cannot be written is something the caller
+    // tearing Core down can act on.
     try {
-        call_get([this] {
-            if (globals.have_account())
-                configs.store_dumps();
-            _jq.stop();
-        });
+        _jq.stop();
     } catch (const std::exception& e) {
         log::warning(cat, "Could not shut Core's queue down cleanly: {}", e.what());
+    }
+
+    // Last, once nothing else of ours can run.  This writes every config changed since its last
+    // dump, so a change whose own write was among the dropped jobs is written here.
+    try {
+        _loop.call_get([this] {
+            if (globals.have_account())
+                configs.store_dumps();
+        });
+    } catch (const std::exception& e) {
+        log::error(cat, "Could not store the config dumps at shutdown: {}", e.what());
     }
 }
 

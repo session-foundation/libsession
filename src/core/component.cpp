@@ -26,7 +26,7 @@ quic::Loop& CoreComponent::loop() {
     return core._loop;
 }
 
-quic::JobQueue& CoreComponent::jq() {
+CountedJobQueue& CoreComponent::jq() {
     return core._jq;
 }
 
