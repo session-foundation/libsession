@@ -9,6 +9,7 @@
 #        COMMAND
 #        "${CMAKE_COMMAND}"
 #        "-DGIT=${GIT_EXECUTABLE}"
+#        "-DGIT_WORK_TREE=${PROJECT_SOURCE_DIR}"
 #        "-DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
 #        "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
 #        "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
@@ -17,7 +18,12 @@
 #        "-P" "${PROJECT_SOURCE_DIR}/cmake/GenVersion.cmake"
 #        DEPENDS
 #        "${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
-#        "${PROJECT_SOURCE_DIR}/.git/index")
+#        "${git_index}")
+#
+# where `git_index` is the index file's path as `git rev-parse --git-path index` reports it (made
+# absolute): not necessarily .git/index, since in a submodule or worktree .git is a file pointing
+# elsewhere.  GIT_WORK_TREE is where git is run, since a custom command's working directory is the
+# build directory, which need not be inside this repository -- or may be inside another one.
 #
 # to dynamically create build/.../version.cpp from src/.../version.cpp.in and have it get properly
 # recreated as part of the build whenever either version.cpp.in or the current git commit change.
@@ -26,6 +32,7 @@
 
 execute_process(
     COMMAND "${GIT}" rev-parse --short HEAD
+    WORKING_DIRECTORY "${GIT_WORK_TREE}"
     RESULT_VARIABLE git_result
     OUTPUT_VARIABLE git_commit
     OUTPUT_STRIP_TRAILING_WHITESPACE)
@@ -37,6 +44,7 @@ else()
     message(STATUS "Setting version tag to current git commit ${git_commit}")
 
 	execute_process(COMMAND "${GIT}" tag --list --points-at HEAD
+        WORKING_DIRECTORY "${GIT_WORK_TREE}"
         RESULT_VARIABLE git_result
         OUTPUT_VARIABLE git_tag
         OUTPUT_STRIP_TRAILING_WHITESPACE)

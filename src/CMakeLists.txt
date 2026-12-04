@@ -288,12 +288,28 @@ if(LIBSESSION_UTIL_VERSIONTAG)
     configure_file("${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in" "${CMAKE_CURRENT_BINARY_DIR}/version.cpp")
 else()
     find_package(Git)
-    if(EXISTS "${PROJECT_SOURCE_DIR}/.git/index" AND GIT_FOUND)
+    # Asked of git rather than assumed to be .git/index: in a submodule or a worktree, .git is a
+    # file pointing elsewhere, and the index lives there.
+    if(GIT_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" rev-parse --git-path index
+            WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}"
+            RESULT_VARIABLE git_result
+            OUTPUT_VARIABLE git_index
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET)
+        # --git-path answers relative to the working directory in an ordinary checkout.
+        if(NOT git_result)
+            get_filename_component(git_index "${git_index}" ABSOLUTE BASE_DIR "${PROJECT_SOURCE_DIR}")
+        endif()
+    endif()
+    if(GIT_FOUND AND NOT git_result AND EXISTS "${git_index}")
         add_custom_command(
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/version.cpp"
             COMMAND
             "${CMAKE_COMMAND}"
             "-DGIT=${GIT_EXECUTABLE}"
+            "-DGIT_WORK_TREE=${PROJECT_SOURCE_DIR}"
             "-DPROJECT_VERSION_MAJOR=${PROJECT_VERSION_MAJOR}"
             "-DPROJECT_VERSION_MINOR=${PROJECT_VERSION_MINOR}"
             "-DPROJECT_VERSION_PATCH=${PROJECT_VERSION_PATCH}"
@@ -302,7 +318,7 @@ else()
             "-P" "${PROJECT_SOURCE_DIR}/cmake/GenVersion.cmake"
             DEPENDS
             "${CMAKE_CURRENT_SOURCE_DIR}/version.cpp.in"
-            "${PROJECT_SOURCE_DIR}/.git/index")
+            "${git_index}")
     else()
         message(STATUS "Git was not found or this is not a git checkout. Setting version tag to 'unknown'")
         set(PROJECT_VERSION_TAG "nogit")
