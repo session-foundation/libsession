@@ -96,12 +96,22 @@ struct Client::Expiry {
 
     bool disappears() const { return mode != config::expiration_mode::none && timer > 0s; }
 
-    /// Returns the TTL to use when storing a message with this setting on the swarm.  For
+    /// Returns the TTL to use for the copy of a message stored in the recipient's swarm.  For
     /// delete-after-send this is the timer duration.  Delete-after-read uses the default TTL,
-    /// because its timer only starts once the recipient reads the message, and the swarm has no
-    /// way of knowing when that happens.
-    std::chrono::milliseconds ttl() const {
-        if (mode == config::expiration_mode::after_send && timer > 0s)
+    /// because its timer only starts once the recipient reads the message; shortening the swarm
+    /// copy after that is up to the recipient.
+    std::chrono::milliseconds recipient_ttl() const {
+        if (mode == config::expiration_mode::after_send)
+            return sender_ttl();
+        return core::DEFAULT_MESSAGE_TTL;
+    }
+
+    /// Returns the TTL to use for the copy of a message addressed to our own account, which is the
+    /// copy our other devices read.  This is the timer duration in both modes: for
+    /// delete-after-read, we have read our own message as soon as we send it, so its timer starts
+    /// immediately.
+    std::chrono::milliseconds sender_ttl() const {
+        if (disappears())
             return std::min<std::chrono::milliseconds>(timer, core::DEFAULT_MESSAGE_TTL);
         return core::DEFAULT_MESSAGE_TTL;
     }
@@ -4443,7 +4453,7 @@ int64_t Client::_send_message(const ConversationId& id, const OutgoingMessage& m
 
     log::debug(cat, "send_message: message {} to conversation {}", client_id, id.to_string());
 
-    _dispatch_sends(client_id, id, content, synced, now, expiry.ttl(), to_self);
+    _dispatch_sends(client_id, id, content, synced, now, expiry, to_self);
 
     return client_id;
 }
@@ -4454,12 +4464,14 @@ void Client::_dispatch_sends(
         const SessionProtos::Content& content,
         const SessionProtos::Content& synced,
         sys_ms now,
-        std::chrono::milliseconds ttl,
+        const Expiry& expiry,
         bool to_self) {
     auto self = core.globals.session_id();
 
-    auto core_id = to_self ? core.send_dm(self, synced, now, std::nullopt, ttl)
-                           : core.send_dm(id.session_id(), content, now, std::nullopt, ttl);
+    auto core_id =
+            to_self ? core.send_dm(self, synced, now, std::nullopt, expiry.sender_ttl())
+                    : core.send_dm(
+                              id.session_id(), content, now, std::nullopt, expiry.recipient_ttl());
     _send_ids[core_id] = OutgoingSend{client_id, to_self};
 
     // send_dm() reports its first status synchronously, i.e. before we knew the id to map it to.
@@ -4469,7 +4481,7 @@ void Client::_dispatch_sends(
     }
 
     if (!to_self) {
-        auto sync_id = core.send_dm(self, synced, now, std::nullopt, ttl);
+        auto sync_id = core.send_dm(self, synced, now, std::nullopt, expiry.sender_ttl());
         _sync_sends[sync_id] = client_id;
         if (auto stashed = _early_status.extract(sync_id)) {
             auto& [status, hash] = stashed.mapped();
@@ -6003,8 +6015,8 @@ void Client::_notify_media_saved(int64_t message_id, size_t index) {
 
     // Registered rather than fired blind: Core reports on every send, and a status for an id nobody
     // claims would sit in _early_status for the life of the process.
-    _quiet_sends.insert(
-            core.send_dm(convo_id->session_id(), content, now, std::nullopt, expiry.ttl()));
+    _quiet_sends.insert(core.send_dm(
+            convo_id->session_id(), content, now, std::nullopt, expiry.recipient_ttl()));
 }
 
 void Client::_finish_attachment_send(int64_t client_id) {
@@ -6147,7 +6159,7 @@ void Client::_finish_attachment_send(int64_t client_id) {
             content,
             synced,
             sys_ms{std::chrono::milliseconds{timestamp}},
-            expiry.ttl(),
+            expiry,
             to_self);
 }
 

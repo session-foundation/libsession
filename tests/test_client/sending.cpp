@@ -513,45 +513,54 @@ TEST_CASE("Client: a sent message carries the conversation's expiry", "[client][
     REQUIRE(accept_stores(*net) == 2);
     CHECK_FALSE(stored_content(*c, first).has_expirationtype());
 
+    // Returns the stored content, and the TTLs of the recipient's copy and of our own copy.
+    auto my_hex = oxenc::to_hex(own_sid(*c));
     auto send = [&] {
         auto id = c->send_message(convo, {.body = "this will self-destruct"}, await);
-        std::vector<int64_t> ttls;
-        for (const auto* r : stores(*net))
-            ttls.push_back(store_body(*r)["ttl"].get<int64_t>());
+        int64_t peer_ttl = 0, own_ttl = 0;
+        auto sent = stores(*net);
+        REQUIRE(sent.size() == 2);
+        for (const auto* r : sent) {
+            auto body = store_body(*r);
+            (body["pubkey"].get<std::string>() == my_hex ? own_ttl : peer_ttl) =
+                    body["ttl"].get<int64_t>();
+        }
         CHECK(accept_stores(*net) == 2);
-        return std::pair{stored_content(*c, id), ttls};
+        return std::tuple{stored_content(*c, id), peer_ttl, own_ttl};
     };
+    auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
 
     SECTION("after send") {
         c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
-        auto [content, ttls] = send();
+        auto [content, peer_ttl, own_ttl] = send();
         CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_SEND);
         CHECK(content.expirationtimer() == 60);
         // Both the recipient's copy and the copy in our own swarm (read by our other devices)
         // should use the timer as their TTL.
-        CHECK(ttls == std::vector<int64_t>{60'000, 60'000});
+        CHECK(peer_ttl == 60'000);
+        CHECK(own_ttl == 60'000);
     }
 
     SECTION("after read") {
         c->conversation(convo, await)
                 ->set_expiry(config::expiration_mode::after_read, 3600s, await);
-        auto [content, ttls] = send();
+        auto [content, peer_ttl, own_ttl] = send();
         CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_READ);
         CHECK(content.expirationtimer() == 3600);
-        // The swarm cannot know when a message is read, so delete-after-read messages use the
-        // default TTL.
-        auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
-        CHECK(ttls == std::vector<int64_t>{def, def});
+        // The recipient's timer starts when they read the message, so their copy gets the default
+        // TTL.  We have read our own message already, so our copy uses the timer.
+        CHECK(peer_ttl == def);
+        CHECK(own_ttl == 3'600'000);
     }
 
     SECTION("turned off again") {
         c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
         c->conversation(convo, await)->set_expiry(config::expiration_mode::none, 0s, await);
-        auto [content, ttls] = send();
+        auto [content, peer_ttl, own_ttl] = send();
         CHECK_FALSE(content.has_expirationtype());
         CHECK_FALSE(content.has_expirationtimer());
-        auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
-        CHECK(ttls == std::vector<int64_t>{def, def});
+        CHECK(peer_ttl == def);
+        CHECK(own_ttl == def);
     }
 }
 
