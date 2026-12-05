@@ -1299,17 +1299,14 @@ PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) 
     if (!net)
         throw std::logic_error{"prefetch_pfs_keys called without a network object"};
 
-    // One copy of session_id for async use; subsequently moved into lambdas.
-    b33 sid;
-    std::ranges::copy(session_id, sid.begin());
-
     // Skip the fetch if the cached entry is still fresh, or a recent NAK suppresses retrying.
     // Otherwise determine whether we have a stale (but usable) key or no key at all.
     auto status = PfsKeyStatus::fetching;
     {
         auto conn = db.conn();
         if (auto row = conn.prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
-                    "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?", sid)) {
+                    "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?",
+                    session_id)) {
             auto [fetched_at, nak_at] = *row;
             if (fetched_at) {
                 auto age = clock_now_s() - from_epoch_s(*fetched_at);
@@ -1349,38 +1346,56 @@ PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) 
         }
     }
 
-    // The swarm is indexed by the x25519 pubkey — the session_id without its 0x05 prefix.
-    network::x25519_pubkey x25519_pub;
-    std::ranges::copy(session_id.subspan<1>(), x25519_pub.begin());
-
-    auto now_ms = epoch_ms(clock_now_ms());
-
-    // AccountPubkeys (-21) allows unauthenticated retrieve: no signature needed.
-    nlohmann::json params = {
-            {"pubkey", oxenc::to_hex(session_id)},
-            {"namespace", static_cast<int16_t>(config::Namespace::AccountPubkeys)},
-    };
-
-    _swarm_request(
-            x25519_pub,
-            "retrieve",
-            [body = params.dump()](const network::service_node&) { return to_vector(body); },
-            [this, sid = std::move(sid)](SwarmResponse res) {
-                if (!res.ok() || !res.body) {
-                    log::warning(
-                            cat,
-                            "Failed to fetch PFS keys for {}: {}",
-                            sid,
-                            res.timeout ? "timed out"
-                            : res.body  ? *res.body
-                                        : "request failed");
-                    _pfs_fetch_done(sid, PfsKeyFetch::failed);
-                    return;
-                }
-
-                return _handle_pfs_response(sid, std::move(*res.body));
-            });
+    if (_loop.inside())
+        _fetch_pfs_keys(session_id);
+    else {
+        // Copied, since the job may run after the caller's span has gone.
+        b33 sid;
+        std::ranges::copy(session_id, sid.begin());
+        call([this, sid] { _fetch_pfs_keys(sid); });
+    }
     return status;
+}
+
+void Core::_fetch_pfs_keys(std::span<const std::byte, 33> session_id) {
+    // Kept for the answer, which arrives long after this returns.
+    b33 sid;
+    std::ranges::copy(session_id, sid.begin());
+    try {
+        // The swarm is indexed by the x25519 pubkey — the session_id without its 0x05 prefix.
+        network::x25519_pubkey x25519_pub;
+        std::ranges::copy(session_id.subspan<1>(), x25519_pub.begin());
+
+        // AccountPubkeys (-21) allows unauthenticated retrieve: no signature needed.
+        nlohmann::json params = {
+                {"pubkey", oxenc::to_hex(sid)},
+                {"namespace", static_cast<int16_t>(config::Namespace::AccountPubkeys)},
+        };
+
+        _swarm_request(
+                x25519_pub,
+                "retrieve",
+                [body = params.dump()](const network::service_node&) { return to_vector(body); },
+                [this, sid](SwarmResponse res) {
+                    if (!res.ok() || !res.body) {
+                        log::warning(
+                                cat,
+                                "Failed to fetch PFS keys for {}: {}",
+                                sid,
+                                res.timeout ? "timed out"
+                                : res.body  ? *res.body
+                                            : "request failed");
+                        _pfs_fetch_done(sid, PfsKeyFetch::failed);
+                        return;
+                    }
+
+                    return _handle_pfs_response(sid, std::move(*res.body));
+                });
+    } catch (const std::exception& e) {
+        // Otherwise the sends queued behind this fetch would wait for it for ever.
+        log::warning(cat, "Could not start a PFS key fetch for {}: {}", sid, e.what());
+        _pfs_fetch_done(sid, PfsKeyFetch::failed);
+    }
 }
 
 bool Core::_store_pfs_keys(
@@ -1673,44 +1688,34 @@ void Core::_do_send_dm(
         const ed25519::OptionalPrivKeySpan& pro_privkey,
         std::chrono::milliseconds ttl,
         bool force_v2) {
-    auto fire_status = [&](MessageSendStatus status) {
-        if (callbacks.message_send_status) {
-            try {
-                callbacks.message_send_status(message_id, status, std::nullopt);
-            } catch (const std::exception& e) {
-                log::error(cat, "message_send_status callback threw: {}", e.what());
-            }
-        }
-    };
-
-    // Look up cached PFS keys for the recipient.
-    using X = sqlite::blob_guts<b32>;
-    using M = sqlite::blob_guts<std::array<std::byte, 1184>>;
-    auto row = db.conn()
-                       .prepared_maybe_get<
-                               std::optional<int64_t>,
-                               std::optional<int64_t>,
-                               std::optional<X>,
-                               std::optional<M>>(
-                               "SELECT fetched_at, nak_at, pubkey_x25519, pubkey_mlkem768"
-                               " FROM pfs_key_cache WHERE session_id = ?",
-                               recipient);
-
-    const b32* pfs_x25519 = nullptr;
-    const std::array<std::byte, 1184>* pfs_mlkem768 = nullptr;
-    if (row) {
-        auto& [fetched_at, nak_at, pk_x, pk_m] = *row;
-        if (fetched_at && pk_x && pk_m) {
-            pfs_x25519 = &static_cast<const b32&>(*pk_x);
-            pfs_mlkem768 = &static_cast<const std::array<std::byte, 1184>&>(*pk_m);
-        }
-    }
-
     // Encrypt the message.  v2 (PFS or nopfs) produces the complete wire format directly
     // (0x00 0x02 | ki | E | mlkem_ct | encrypted_inner) — no protobuf wrapping.  v1 uses
     // encode_dm_v1 which wraps in Envelope + WebSocketMessage protobufs.
     std::vector<std::byte> payload;
     try {
+        // Look up cached PFS keys for the recipient.
+        using X = sqlite::blob_guts<b32>;
+        using M = sqlite::blob_guts<std::array<std::byte, 1184>>;
+        auto row = db.conn()
+                           .prepared_maybe_get<
+                                   std::optional<int64_t>,
+                                   std::optional<int64_t>,
+                                   std::optional<X>,
+                                   std::optional<M>>(
+                                   "SELECT fetched_at, nak_at, pubkey_x25519, pubkey_mlkem768"
+                                   " FROM pfs_key_cache WHERE session_id = ?",
+                                   recipient);
+
+        const b32* pfs_x25519 = nullptr;
+        const std::array<std::byte, 1184>* pfs_mlkem768 = nullptr;
+        if (row) {
+            auto& [fetched_at, nak_at, pk_x, pk_m] = *row;
+            if (fetched_at && pk_x && pk_m) {
+                pfs_x25519 = &static_cast<const b32&>(*pk_x);
+                pfs_mlkem768 = &static_cast<const std::array<std::byte, 1184>&>(*pk_m);
+            }
+        }
+
         auto seed = globals.account_seed();
         auto ed_sec = seed.ed25519_secret();
 
@@ -1736,12 +1741,12 @@ void Core::_do_send_dm(
                 payload.size());
     } catch (const std::exception& e) {
         log::warning(cat, "send_dm: encryption failed for message {}: {}", message_id, e.what());
-        fire_status(MessageSendStatus::encrypt_failed);
+        _send_status(message_id, MessageSendStatus::encrypt_failed);
         return;
     }
 
     // Dispatch to swarm.
-    fire_status(MessageSendStatus::sending);
+    _send_status(message_id, MessageSendStatus::sending);
     try {
         _send_to_swarm(
                 recipient,
@@ -1749,20 +1754,27 @@ void Core::_do_send_dm(
                 std::move(payload),
                 ttl,
                 [this, message_id](bool success, std::optional<std::string_view> swarm_hash) {
-                    if (callbacks.message_send_status) {
-                        try {
-                            callbacks.message_send_status(
-                                    message_id,
-                                    success ? MessageSendStatus::success
-                                            : MessageSendStatus::network_error,
-                                    swarm_hash);
-                        } catch (const std::exception& e) {
-                            log::error(cat, "message_send_status callback threw: {}", e.what());
-                        }
-                    }
+                    _send_status(
+                            message_id,
+                            success ? MessageSendStatus::success : MessageSendStatus::network_error,
+                            swarm_hash);
                 });
     } catch (const std::logic_error&) {
-        fire_status(MessageSendStatus::no_network);
+        _send_status(message_id, MessageSendStatus::no_network);
+    } catch (const std::exception& e) {
+        log::warning(cat, "send_dm: could not dispatch message {}: {}", message_id, e.what());
+        _send_status(message_id, MessageSendStatus::network_error);
+    }
+}
+
+void Core::_send_status(
+        int64_t message_id, MessageSendStatus status, std::optional<std::string_view> swarm_hash) {
+    if (!callbacks.message_send_status)
+        return;
+    try {
+        callbacks.message_send_status(message_id, status, swarm_hash);
+    } catch (const std::exception& e) {
+        log::error(cat, "message_send_status callback threw: {}", e.what());
     }
 }
 
@@ -1808,61 +1820,86 @@ int64_t Core::send_dm(
         bool force_v2) {
     auto id = _next_message_id++;
 
+    if (_loop.inside()) {
+        send_dm(id, recipient_session_id, content, sent_timestamp, pro_privkey, ttl, force_v2);
+        return id;
+    }
+
+    // Copied, since the job may run after the caller's spans have gone; the key into storage that
+    // is wiped when the job is done with it.
+    b33 recipient;
+    std::ranges::copy(recipient_session_id, recipient.begin());
+    std::optional<cleared_b64> pro_key;
+    if (pro_privkey)
+        std::memcpy(pro_key.emplace().data(), pro_privkey->data(), 64);
+
+    call([this,
+          id,
+          recipient,
+          content = std::vector<std::byte>{content.begin(), content.end()},
+          sent_timestamp,
+          pro_key = std::move(pro_key),
+          ttl,
+          force_v2] {
+        send_dm(id,
+                recipient,
+                content,
+                sent_timestamp,
+                pro_key ? ed25519::OptionalPrivKeySpan{*pro_key} : ed25519::OptionalPrivKeySpan{},
+                ttl,
+                force_v2);
+    });
+    return id;
+}
+
+void Core::send_dm(
+        int64_t id,
+        std::span<const std::byte, 33> recipient,
+        std::span<const std::byte> content,
+        sys_ms sent_timestamp,
+        const ed25519::OptionalPrivKeySpan& pro_privkey,
+        std::chrono::milliseconds ttl,
+        bool force_v2) {
     log::debug(
             cat,
             "send_dm: message {} to {} ({}B content)",
             id,
-            oxenc::to_hex(recipient_session_id),
+            oxenc::to_hex(recipient),
             content.size());
 
     // Check cache state to decide whether we can send immediately or must queue.
-    auto conn = db.conn();
-    auto row = conn.prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
-            "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?",
-            recipient_session_id);
-
-    bool have_cached_key = false;
-    bool is_nak = false;
-
-    if (row) {
-        auto& [fetched_at, nak_at] = *row;
-        if (fetched_at)
-            have_cached_key = true;
-        else if (nak_at)
-            is_nak = true;
+    bool known;
+    try {
+        auto row = db.conn().prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
+                "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?", recipient);
+        known = row && (std::get<0>(*row) || std::get<1>(*row));
+    } catch (const std::exception& e) {
+        log::warning(cat, "send_dm: could not prepare message {}: {}", id, e.what());
+        return _send_status(id, MessageSendStatus::encrypt_failed);
     }
 
-    if (have_cached_key || is_nak) {
-        // Can send immediately: either we have keys (use v2 PFS) or it's a NAK (use v1 or v2
-        // nopfs).
-        _do_send_dm(id, recipient_session_id, content, sent_timestamp, pro_privkey, ttl, force_v2);
-    } else if (_network) {
-        // No cache entry at all: need to fetch keys first.  Queue the send and initiate a
-        // prefetch; _pfs_fetch_done() releases it when the fetch settles, whatever the outcome.
-        PendingSend pending;
-        pending.id = id;
-        std::ranges::copy(recipient_session_id, pending.recipient.begin());
-        pending.content.assign(content.begin(), content.end());
-        pending.sent_timestamp = sent_timestamp;
-        if (pro_privkey) {
-            auto& stored = pending.pro_privkey.emplace();
-            std::memcpy(stored.data(), pro_privkey->data(), 64);
-        }
-        pending.ttl = ttl;
-        pending.force_v2 = force_v2;
-        _pending_sends.push_back(std::move(pending));
+    // Either we have keys (use v2 PFS) or it is a NAK (use v1 or v2 nopfs): send at once.
+    if (known)
+        return _do_send_dm(id, recipient, content, sent_timestamp, pro_privkey, ttl, force_v2);
 
-        if (callbacks.message_send_status)
-            callbacks.message_send_status(id, MessageSendStatus::awaiting_keys, std::nullopt);
+    if (!_network)
+        return _send_status(id, MessageSendStatus::no_network);
 
-        prefetch_pfs_keys(recipient_session_id);
-    } else {
-        // No cache and no network: fire immediate failure.
-        if (callbacks.message_send_status)
-            callbacks.message_send_status(id, MessageSendStatus::no_network, std::nullopt);
-    }
+    // No cache entry at all: need to fetch keys first.  Queue the send and start the fetch;
+    // _pfs_fetch_done() releases it when the fetch settles, whatever the outcome.
+    PendingSend pending;
+    pending.id = id;
+    std::ranges::copy(recipient, pending.recipient.begin());
+    pending.content.assign(content.begin(), content.end());
+    pending.sent_timestamp = sent_timestamp;
+    if (pro_privkey)
+        std::memcpy(pending.pro_privkey.emplace().data(), pro_privkey->data(), 64);
+    pending.ttl = ttl;
+    pending.force_v2 = force_v2;
+    _pending_sends.push_back(std::move(pending));
 
-    return id;
+    _send_status(id, MessageSendStatus::awaiting_keys);
+    _fetch_pfs_keys(recipient);
 }
 
 int64_t Core::send_dm(

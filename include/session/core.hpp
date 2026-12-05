@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <concepts>
 #include <memory>
 #include <oxen/quic/loop.hpp>
@@ -501,8 +502,9 @@ class Core {
     // Stores a NAK (no keys found) for a remote session_id in the pfs_key_cache.
     void _store_pfs_nak(std::span<const std::byte, 33> session_id);
 
-    // Monotonic message ID counter for send_dm().
-    int64_t _next_message_id{1};
+    // Monotonic message ID counter for send_dm().  Atomic because the id is taken on the caller's
+    // thread, so that send_dm can return it without waiting for the loop.
+    std::atomic<int64_t> _next_message_id{1};
 
     // Queued sends waiting for a PFS key fetch to complete.
     struct PendingSend {
@@ -515,6 +517,29 @@ class Core {
         bool force_v2;
     };
     std::vector<PendingSend> _pending_sends;
+
+    // The public send_dm's work, on the loop, under the id it has already taken: sends at once if
+    // the recipient's keys (or their absence) are known, and otherwise queues the send behind a
+    // key fetch.
+    void send_dm(
+            int64_t id,
+            std::span<const std::byte, 33> recipient,
+            std::span<const std::byte> content,
+            sys_ms sent_timestamp,
+            const ed25519::OptionalPrivKeySpan& pro_privkey,
+            std::chrono::milliseconds ttl,
+            bool force_v2);
+
+    // prefetch_pfs_keys's fetch, on the loop.  Ends in _pfs_fetch_done however it goes.
+    void _fetch_pfs_keys(std::span<const std::byte, 33> session_id);
+
+    // Reports a send's status to the application, containing whatever its handler throws: a status
+    // is reported from deep inside a send, where an escaping exception would end it without a
+    // terminal status.
+    void _send_status(
+            int64_t message_id,
+            MessageSendStatus status,
+            std::optional<std::string_view> swarm_hash = std::nullopt);
 
     // Drains pending sends whose PFS key fetch has completed.
     void _flush_pending_sends(std::span<const std::byte, 33> session_id);
@@ -676,6 +701,13 @@ class Core {
     ///              pfs_keys_fetched callback will fire when it completes.
     /// - nak     -- a recent fetch returned no keys; re-fetching is suppressed for
     ///              PFS_KEY_NAK_DURATION (1h).
+    ///
+    /// Callable from any thread.  The cache is read on the calling thread, which is what the
+    /// return value describes; the fetch itself is started on Core's loop, so this returns without
+    /// waiting for it.  A fetch that cannot be started is reported, like one that fails, through
+    /// pfs_keys_fetched.
+    ///
+    /// @throws std::logic_error if no network is attached.
     PfsKeyStatus prefetch_pfs_keys(std::span<const std::byte, 33> session_id);
 
     /// Sets the interval between retrieves from the account's swarm while a network is attached and
@@ -743,6 +775,14 @@ class Core {
     ///
     /// Returns a unique message_id that will later be reported via the message_send_status
     /// callback.
+    ///
+    /// Callable from any thread, and returns at once with the id: the work is done on Core's loop,
+    /// directly if this is called there and otherwise queued with copies of the arguments, since
+    /// the spans only live for the call.  So a status for that id may be reported before this
+    /// returns -- always the case on the loop, where `awaiting_keys` is reported from inside the
+    /// call -- and nothing has necessarily been sent by then.  Everything that goes wrong after the
+    /// id has been taken is reported as a status: a send that cannot be prepared as
+    /// `encrypt_failed`, one that cannot be dispatched as `no_network` or `network_error`.
     ///
     /// Version selection:
     /// - If fresh/stale PFS+PQ account keys are cached for the recipient, a v2 PFS message is
