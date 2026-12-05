@@ -235,21 +235,22 @@ void Globals::_store_seed(const cleared_b32& seed, bool hidden) {
     _cache_seed(seed);
 }
 
-// Generates the 16-byte/128-bit seed that Session accounts use: 16 random bytes followed by 16
-// zeros.
-// FIXME: we should allow full 32-byte seeds here.
-static cleared_b32 generate_seed() {
-    cleared_b32 seed;
-    random::fill(std::span{seed}.first<16>());
-    std::memset(seed.data() + 16, 0, 16);
+// A 128-bit seed is the first 16 bytes of the 32, with the rest zero: that is what `seed_mnemonic`
+// recognises as encodable in 13 words.
+static cleared_b32 generate_seed(SeedSize size) {
+    cleared_b32 seed{};
+    if (size == SeedSize::Bits128)
+        random::fill(std::span{seed}.first<16>());
+    else
+        random::fill(seed);
     return seed;
 }
 
-void Globals::_generate_account() {
+void Globals::_generate_account(SeedSize size) {
     log::info(cat, "Generated new Session account seed");
     // Never hidden: an account whose recovery password cannot be shown even once could never be
     // backed up.
-    _store_seed(generate_seed(), false);
+    _store_seed(generate_seed(size), false);
     core.configs.initialise_new_account();
 
     // A generated account owes a device group; a restored one does not, since it may already have
@@ -269,7 +270,7 @@ void Globals::init() {
         _store_seed(_predefined_seed->bytes, _predefined_seed->hidden);
         _predefined_seed.reset();  // Clear now that it has been consumed
     } else if (!_defer_account) {
-        _generate_account();
+        _generate_account(SeedSize::Bits128);
     } else {
         // defer_account, and nothing stored: the application chooses an identity before this
         // account can do anything.  Nothing else in Core needs the seed at init time -- Devices
@@ -280,21 +281,21 @@ void Globals::init() {
     tx.commit();
 }
 
-void Globals::create_account(result_function<> cb) {
-    async([this] { _create_account(); }, std::move(cb));
+void Globals::create_account(SeedSize size, result_function<> cb) {
+    async([this, size] { _create_account(size); }, std::move(cb));
 }
 
-void Globals::create_account(await_t) {
-    jq().call_get([this] { _create_account(); });
+void Globals::create_account(SeedSize size, await_t) {
+    jq().call_get([this, size] { _create_account(size); });
 }
 
-void Globals::_create_account() {
+void Globals::_create_account(SeedSize size) {
     assert(on_loop());
     if (_have_account)
         throw std::logic_error{"This account already has an identity"};
     auto c = conn();
     auto tx = c.begin_immediate();
-    _generate_account();
+    _generate_account(size);
     tx.commit();
 
     // After the commit, not inside it: establishing the group opens transactions of its own, and
