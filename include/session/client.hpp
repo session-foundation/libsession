@@ -63,6 +63,7 @@
 namespace SessionProtos {
 class Content;
 class DataExtractionNotification;
+class DataMessage;
 class UnsendRequest;
 }  // namespace SessionProtos
 
@@ -1447,6 +1448,25 @@ class Client {
             std::span<const std::byte, 33> sender,
             const SessionProtos::DataExtractionNotification& note,
             sys_ms when);
+
+    // A conversation's disappearing-messages setting, as it applies to messages we send.  It is
+    // defined in client.cpp, because nothing outside that file needs its details.
+    struct Expiry;
+
+    // Returns the disappearing-messages setting that a message sent to `id` should carry.
+    Expiry _outgoing_expiry(sqlite::Connection& c, const ConversationId& id);
+
+    // Fills in the fields that every outgoing message carries (timestamps, message id, body,
+    // disappearing-messages setting and our profile), and returns the DataMessage so that the
+    // caller can add anything else.  A plain send, the placeholder stored while attachments
+    // upload, and the message rebuilt after the uploads finish all use this, so they always agree
+    // on these fields.
+    SessionProtos::DataMessage* _fill_outgoing_content(
+            SessionProtos::Content& content,
+            const Expiry& expiry,
+            sys_ms timestamp,
+            std::optional<int64_t> msgid,
+            std::string_view body);
 
     // Hands a stored message to Core: the recipient's copy and, unless it is a note to self, the
     // copy for our own swarm.  Shared by the plain and attachment-carrying sends.
