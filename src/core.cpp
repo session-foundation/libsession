@@ -446,42 +446,47 @@ void Core::_swarm_attempt(std::shared_ptr<SwarmOp> op) {
     net->get_swarm(
             swarm_pubkey,
             false,
-            [this, op = std::move(op), net](
+            [this, op = std::move(op)](
                     network::swarm::swarm_id_t, std::vector<network::service_node> swarm) mutable {
-                auto fail = [&op](int16_t status, std::string why) {
-                    op->on_done(
-                            {false,
-                             status,
-                             std::move(why),
-                             op->spent.empty() ? network::service_node{} : op->spent.back()});
-                };
+                // Onto our queue before anything else: a Network answers on its own thread, and
+                // what follows reads `_network` and finishes the operation, both Core's.  Run
+                // after the Network has gone, it finds none and fails the operation.
+                call([this, op = std::move(op), swarm = std::move(swarm)]() mutable {
+                    auto fail = [&op](int16_t status, std::string why) {
+                        op->on_done(
+                                {false,
+                                 status,
+                                 std::move(why),
+                                 op->spent.empty() ? network::service_node{} : op->spent.back()});
+                    };
 
-                if (swarm.empty())
-                    return fail(network::ERROR_NO_SNODE_POOL, "no swarm members available");
+                    if (swarm.empty())
+                        return fail(network::ERROR_NO_SNODE_POOL, "no swarm members available");
 
-                if (op->prefer) {
-                    auto pinned = *op->prefer;
-                    return _swarm_send(std::move(op), std::move(pinned));
-                }
+                    if (op->prefer) {
+                        auto pinned = *op->prefer;
+                        return _swarm_send(std::move(op), std::move(pinned));
+                    }
 
-                // The first member not already spent.  get_swarm shuffles and partitions by strike
-                // count, so this is the least-struck members first in a random order among equals
-                // -- the right preference anyway; what matters is only that a member already tried
-                // is never chosen again, which is what ends the walk.
-                auto next = std::ranges::find_if(swarm, [&op](const network::service_node& n) {
-                    return std::ranges::find(op->spent, n) == op->spent.end();
+                    // The first member not already spent.  get_swarm shuffles and partitions by
+                    // strike count, so this is the least-struck members first in a random order
+                    // among equals -- the right preference anyway; what matters is only that a
+                    // member already tried is never chosen again, which is what ends the walk.
+                    auto next = std::ranges::find_if(swarm, [&op](const network::service_node& n) {
+                        return std::ranges::find(op->spent, n) == op->spent.end();
+                    });
+
+                    if (next == swarm.end()) {
+                        log::warning(
+                                cat,
+                                "No swarm member left to try for '{}': all {} are spent.",
+                                op->endpoint,
+                                op->spent.size());
+                        return fail(network::ERROR_INVALID_DESTINATION, "no usable swarm member");
+                    }
+
+                    _swarm_send(std::move(op), *next);
                 });
-
-                if (next == swarm.end()) {
-                    log::warning(
-                            cat,
-                            "No swarm member left to try for '{}': all {} are spent.",
-                            op->endpoint,
-                            op->spent.size());
-                    return fail(network::ERROR_INVALID_DESTINATION, "no usable swarm member");
-                }
-
-                _swarm_send(std::move(op), *next);
             });
 }
 
