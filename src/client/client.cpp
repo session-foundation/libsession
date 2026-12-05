@@ -2717,6 +2717,9 @@ bool Client::_delete_message_everywhere(int64_t message_id) {
         // Registered rather than fired blind: Core reports on every send, and a status for an id
         // nobody claims would sit in _early_status for the life of the process.
         _quiet_sends.insert(core.send_dm(*recipient, content, now));
+        // A linked device that already stored the sync copy does not notice a
+        // swarm delete. It does honour an unsend request from this account.
+        _quiet_sends.insert(core.send_dm(core.globals.session_id(), content, now));
     }
 
     return true;
