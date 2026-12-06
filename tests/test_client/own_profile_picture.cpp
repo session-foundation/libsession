@@ -92,9 +92,19 @@ std::vector<size_t> extends(MockNetwork& net) {
     return out;
 }
 
-void reply(Client& c, MockNetwork& net, size_t i, bool ok, int16_t status) {
+// Answers extend request `i`; a success says the file is kept until `expires`, or does not say.
+void reply(
+        Client& c,
+        MockNetwork& net,
+        size_t i,
+        bool ok,
+        int16_t status,
+        std::optional<int64_t> expires = std::nullopt) {
     auto cb = net.sent_requests[i].callback;
-    cb(ok, false, status, {}, ok ? std::optional<std::string>{R"({"expires": 0})"} : std::nullopt);
+    std::optional<std::string> body;
+    if (ok)
+        body = R"({{"expires": {}}})"_format(expires.value_or(0));
+    cb(ok, false, status, {}, std::move(body));
     sync(c);
 }
 
@@ -195,6 +205,53 @@ TEST_CASE(
         CHECK(net->served.size() == 1);
     }
 
+    SECTION("of two sets, the later wins whichever upload finishes first") {
+        auto other =
+                prepare(*c, write_file(dir.path, "other.png", photo()), image::Square{0, 0, 500});
+        auto third =
+                prepare(*c, write_file(dir.path, "third.png", photo()), image::Square{100, 0, 500});
+        net->hold_uploads = true;
+        std::optional<Expected<void>> earlier, later;
+        c->set_profile_picture(other.bytes, [&](Expected<void> r) { earlier = std::move(r); });
+        c->set_profile_picture(third.bytes, [&](Expected<void> r) { later = std::move(r); });
+        sync(*c);
+        REQUIRE(net->held.size() == 2);
+
+        std::swap(net->held[0], net->held[1]);
+        net->release_upload();
+        sync(*c);
+        REQUIRE(later);
+        CHECK(*later);
+        auto now = our_picture(*c);
+        CHECK(now.url != pic.url);
+
+        // The earlier one finishes last and records nothing, but it was asked for and is not an
+        // error: what was asked for last is what the profile holds.
+        net->release_upload();
+        sync(*c);
+        REQUIRE(earlier);
+        CHECK(*earlier);
+        CHECK(our_picture(*c).url == now.url);
+    }
+
+    SECTION("a removal made while a set uploads wins") {
+        auto moving =
+                prepare(*c, write_file(dir.path, "pick.gif", animation()), std::nullopt, true);
+        net->hold_uploads = true;
+        std::optional<Expected<void>> set;
+        c->set_profile_picture(moving.bytes, [&](Expected<void> r) { set = std::move(r); });
+        sync(*c);
+        REQUIRE(net->held.size() == 1);
+
+        c->remove_profile_picture(await);
+        net->release_upload();
+        sync(*c);
+        REQUIRE(set);
+        CHECK(*set);
+        CHECK(our_picture(*c).empty());
+        CHECK_FALSE(flagged_animated(*c));
+    }
+
     SECTION("an animated one is flagged, and removing it clears the flag with it") {
         auto moving =
                 prepare(*c, write_file(dir.path, "pick.gif", animation()), std::nullopt, true);
@@ -226,7 +283,13 @@ TEST_CASE(
     sync(*c);
     CHECK(extends(*net).empty());
 
-    ScopedClockOffset clock{3h};
+    // Kept once a day.
+    ScopedClockOffset clock{23h};
+    TestHelper::keep_profile_picture(*c);
+    sync(*c);
+    CHECK(extends(*net).empty());
+
+    clock.advance(2h);
     TestHelper::keep_profile_picture(*c);
     sync(*c);
     auto asked = extends(*net);
@@ -239,7 +302,7 @@ TEST_CASE(
         sync(*c);
         CHECK(extends(*net).size() == 1);
 
-        clock.advance(3h);
+        clock.advance(25h);
         TestHelper::keep_profile_picture(*c);
         sync(*c);
         CHECK(extends(*net).size() == 2);
@@ -264,6 +327,19 @@ TEST_CASE(
         CHECK(now.url != first.url);
         // The same bytes, so the same key.
         CHECK(now.key == first.key);
+    }
+
+    SECTION("a failure after the expiry the server last gave uploads it again") {
+        // A file server keeping files for less than the fortnight asked for.
+        reply(*c, *net, asked[0], true, 200, epoch_seconds(clock_now_s() + 1h));
+        clock.advance(25h);
+        TestHelper::keep_profile_picture(*c);
+        sync(*c);
+        auto again = extends(*net);
+        REQUIRE(again.size() == 2);
+        reply(*c, *net, again[1], false, 500);
+        CHECK(net->served.size() == 2);
+        CHECK(our_picture(*c).url != first.url);
     }
 
     SECTION("a file gone from the server is uploaded again however recent") {
@@ -317,7 +393,7 @@ TEST_CASE(
                 c->core, [&] { c->core.configs.user_profile().set_profile_pic(url, key); });
         TestHelper::write_cached(*c, cache::PROFILE_DIR, url, big);
         // Setting it was a profile change, which restarts the clock as an extension does.
-        clock.advance(3h);
+        clock.advance(25h);
 
         auto served = net->served.size();
         TestHelper::keep_profile_picture(*c);

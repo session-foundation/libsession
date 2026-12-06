@@ -942,11 +942,11 @@ class Client {
     /// screen draws `profile_picture_preview` and measures its square on that.
     ///
     /// Once set, it is kept on the file server for as long as the application is used, which
-    /// nothing has to ask for: after a poll that reaches our swarm, its expiry is extended if two
-    /// hours have passed.  It is uploaded again, from our copy, when the file server no longer has
-    /// it, or when extending fails and the profile is twelve days old -- files expire after
-    /// fourteen.  One larger than this device makes, set by a client with other rules, is made
-    /// again from our copy and uploaded.
+    /// nothing has to ask for: after a poll that reaches our swarm, its expiry is extended if a
+    /// day has passed.  It is uploaded again, from our copy, when extending fails and the file
+    /// server no longer has it, the expiry it last gave has passed, or the profile is twelve days
+    /// old -- files expire after fourteen.  One larger than this device makes, set by a client
+    /// with other rules, is made again from our copy and uploaded.
 
     /// The picture in `file` as a crop screen shows it: see `image::profile_picture_preview`.
     ///
@@ -981,6 +981,10 @@ class Client {
     /// `err::network_unavailable`, and with `err::profile_picture_not_prepared` for bytes that are
     /// not a profile picture -- not a WebP, not square, or larger than
     /// `image::profile_picture_edge` or `image::max_profile_picture_size`.
+    ///
+    /// The last call to this or `remove_profile_picture` wins: an upload that finishes after a
+    /// later one was made records nothing, and reports success, since what was asked for last is
+    /// what the profile holds.
     void set_profile_picture(std::vector<std::byte> picture, result_function<> cb);
 
     /// Clears our profile picture, and its animated flag.  The file stays on the file server until
@@ -1934,15 +1938,21 @@ class Client {
     // Uploads our profile picture and records it: in the cache under its url, then in the
     // UserProfile config, then in our own account row.  Recorded as the picture itself, or with
     // `reupload_of` as the re-upload of the picture at that url -- and then only if it is still
-    // ours, since one set while the upload ran is newer.  `done` is called on Core's loop, once,
-    // with the upload's failure or nothing.
+    // ours, since one set while the upload ran is newer.  Either is recorded only if
+    // `_picture_change` is still `change`.  `done` is called on Core's loop, once, with the
+    // upload's failure or nothing.
     void _upload_profile_picture(
             std::shared_ptr<const std::vector<std::byte>> body,
             std::optional<std::string> reupload_of,
+            uint64_t change,
             std::function<void(Expected<void>)> done);
 
+    // Counts the sets and removals of our profile picture made here, so that an upload finishing
+    // after a later one can tell it is no longer what was asked for.  Core's loop's.
+    uint64_t _picture_change = 0;
+
     // Keeps our profile picture on the file server, as `set_profile_picture` describes.  Run after
-    // each poll; does nothing but read the config and `globals` unless two hours have passed.
+    // each poll; does nothing but read the config and `globals` unless a day has passed.
     void _keep_profile_picture();
 
     // The rest of the work: `picture` is our copy of what `url` serves.

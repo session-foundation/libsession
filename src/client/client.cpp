@@ -9,6 +9,7 @@
 #include <debug_print.hpp>
 #include <fstream>
 #include <future>
+#include <nlohmann/json.hpp>
 #include <oxen/log.hpp>
 #include <oxen/quic/loop.hpp>
 #include <session/attachments.hpp>
@@ -1648,18 +1649,54 @@ void Client::set_display_name(std::string_view name, await_t) {
 }
 
 namespace {
-    // Which of our profile pictures this device last kept on the file server, and when, in unix
-    // seconds.  Device-local: each device keeps the picture alive for itself, and a config write
-    // every two hours would be a push every two hours for no reader.
+    // Which of our profile pictures this device last kept on the file server, when, and until
+    // when the server said it would keep it (0 when it did not say), in unix seconds.
+    // Device-local: each device keeps the picture alive for itself, and a config write each time
+    // would be a push from every device for no reader.
     constexpr auto PICTURE_KEPT_URL_KEY = "client:profile_picture_kept_url";
     constexpr auto PICTURE_KEPT_AT_KEY = "client:profile_picture_kept_at";
+    constexpr auto PICTURE_EXPIRES_KEY = "client:profile_picture_expires";
 
-    // As the other clients keep theirs.  Files expire fourteen days after their last upload or
-    // extension.
-    constexpr auto PICTURE_EXTEND_INTERVAL = 2h;
+    // Files expire fourteen days after their last upload or extension, so once a day leaves a
+    // fortnight of missed days, and every linked device extending on its own clock costs one small
+    // request each a day.
+    constexpr auto PICTURE_EXTEND_INTERVAL = 24h;
     constexpr auto PICTURE_REUPLOAD_AGE = 12 * 24h;
     constexpr auto PICTURE_TTL = 14 * 24h;
     constexpr auto PICTURE_EXTEND_TIMEOUT = 30s;
+
+    // Records that the picture at `url` was kept on the file server just now: uploaded, or its
+    // expiry extended to `expires`.
+    void record_kept(
+            core::Globals& globals,
+            const std::string& url,
+            std::optional<std::chrono::sys_seconds> expires) {
+        globals.set(PICTURE_KEPT_URL_KEY, url);
+        globals.set(PICTURE_KEPT_AT_KEY, epoch_seconds(clock_now_s()));
+        globals.set(PICTURE_EXPIRES_KEY, expires ? epoch_seconds(*expires) : int64_t{0});
+    }
+
+    // Whether the file server said the picture at `url` would be gone by now.
+    bool kept_expired(core::Globals& globals, const std::string& url) {
+        if (globals.get_text(PICTURE_KEPT_URL_KEY) != url)
+            return false;
+        auto expires = globals.get_integer(PICTURE_EXPIRES_KEY).value_or(0);
+        return expires > 0 && epoch_seconds(clock_now_s()) >= expires;
+    }
+
+    // The expiry a file server's reply to an upload or an extension gives, if it gives one.
+    std::optional<std::chrono::sys_seconds> reply_expiry(const std::optional<std::string>& body) {
+        if (!body)
+            return std::nullopt;
+        try {
+            auto json = nlohmann::json::parse(*body);
+            if (auto it = json.find("expires"); it != json.end() && it->is_number())
+                if (auto at = static_cast<int64_t>(it->get<double>()); at > 0)
+                    return std::chrono::sys_seconds{std::chrono::seconds{at}};
+        } catch (const std::exception&) {
+        }
+        return std::nullopt;
+    }
 
     std::optional<image::Info> probe_bytes(std::span<const std::byte> bytes) {
         try {
@@ -1802,13 +1839,15 @@ void Client::set_profile_picture(std::vector<std::byte> picture, result_function
                     Error{err::profile_picture_not_prepared,
                           "not a profile picture as prepare_profile_picture makes one"});
         _upload_profile_picture(
-                std::move(body), std::nullopt, [this, cb = std::move(cb)](Expected<void> r) {
-                    _report(cb, std::move(r));
-                });
+                std::move(body),
+                std::nullopt,
+                ++_picture_change,
+                [this, cb = std::move(cb)](Expected<void> r) { _report(cb, std::move(r)); });
     });
 }
 
 void Client::_clear_profile_picture() {
+    ++_picture_change;
     auto& profile = core.configs.user_profile();
     profile.set_profile_pic(config::profile_pic{});
     profile.set_animated_avatar(false);
@@ -1827,6 +1866,7 @@ void Client::remove_profile_picture(await_t) {
 void Client::_upload_profile_picture(
         std::shared_ptr<const std::vector<std::byte>> body,
         std::optional<std::string> reupload_of,
+        uint64_t change,
         std::function<void(Expected<void>)> done) {
     auto net = core.network();
     if (!net)
@@ -1844,6 +1884,7 @@ void Client::_upload_profile_picture(
             [this,
              body,
              reupload_of = std::move(reupload_of),
+             change,
              server = net->file_server_config,
              done = std::move(done)](
                     std::variant<std::pair<network::file_metadata, cleared_b32>, int16_t> result,
@@ -1852,6 +1893,7 @@ void Client::_upload_profile_picture(
                 call([this,
                       body,
                       reupload_of = std::move(reupload_of),
+                      change,
                       server = std::move(server),
                       done = std::move(done),
                       result = std::move(result)]() mutable {
@@ -1875,9 +1917,18 @@ void Client::_upload_profile_picture(
                                    url,
                                    pic_key = std::move(pic_key),
                                    animated = info && info->animated(),
+                                   expires = meta.expiry,
                                    reupload_of = std::move(reupload_of),
+                                   change,
                                    done = std::move(done)]() mutable {
                         try {
+                            if (change != _picture_change) {
+                                log::info(
+                                        cat,
+                                        "Not recording our profile picture's upload: a later "
+                                        "change was made meanwhile");
+                                return done(Expected<void>{});
+                            }
                             auto& profile = core.configs.user_profile();
                             if (reupload_of) {
                                 if (profile.get_profile_pic().url != *reupload_of) {
@@ -1892,6 +1943,11 @@ void Client::_upload_profile_picture(
                                 profile.set_profile_pic(url, pic_key);
                                 profile.set_animated_avatar(animated);
                             }
+                            record_kept(
+                                    core.globals,
+                                    url,
+                                    expires.time_since_epoch().count() != 0 ? std::optional{expires}
+                                                                            : std::nullopt);
                             // A local change is not a merge, so nothing reports it back to put it
                             // in our own row.
                             _reconcile_user_profile();
@@ -1939,7 +1995,7 @@ void Client::_keep_profile_picture() {
         if (pic.empty())
             return;
 
-        // Kept within the last two hours, by any device that changed the profile or by this one
+        // Kept within the last day, by any device that changed the profile or by this one
         // extending it.  A profile never timestamped is due at once.
         auto updated = profile.get_profile_updated();
         auto kept = updated;
@@ -2010,10 +2066,11 @@ void Client::_keep_profile_picture(std::string url, std::vector<std::byte> pictu
                         bool /*timeout*/,
                         int16_t status,
                         std::vector<std::pair<std::string, std::string>> /*headers*/,
-                        std::optional<std::string> /*body*/) mutable {
+                        std::optional<std::string> body) mutable {
                     call([this,
                           success,
                           status,
+                          expires = reply_expiry(body),
                           url = std::move(url),
                           picture = std::move(picture)]() mutable {
                         try {
@@ -2023,21 +2080,19 @@ void Client::_keep_profile_picture(std::string url, std::vector<std::byte> pictu
                                 return;
                             }
                             if (success) {
-                                core.globals.set(PICTURE_KEPT_URL_KEY, url);
-                                core.globals.set(
-                                        PICTURE_KEPT_AT_KEY,
-                                        static_cast<int64_t>(
-                                                clock_now_s().time_since_epoch().count()));
+                                record_kept(core.globals, url, expires);
                                 log::debug(cat, "Extended our profile picture's expiry");
                                 _keeping_picture = false;
                                 return;
                             }
-                            // Gone from the server: uploading it again is the only way back, and
-                            // puts a new url in the profile.  Any other failure is left to the next
-                            // try unless the file is close to expiring.
+                            // Gone from the server, by its answer or by the expiry it last gave:
+                            // uploading it again is the only way back, and puts a new url in the
+                            // profile.  A 404 also answers an id too old to extend.  Any other
+                            // failure is left to the next try unless the file is close to expiring.
                             auto age = clock_now_s() -
                                        core.configs.user_profile().get_profile_updated();
-                            if (status != 404 && age < PICTURE_REUPLOAD_AGE) {
+                            if (status != 404 && !kept_expired(core.globals, url) &&
+                                age < PICTURE_REUPLOAD_AGE) {
                                 log::info(
                                         cat,
                                         "Extending our profile picture's expiry failed ({}); "
@@ -2067,10 +2122,12 @@ void Client::_keep_profile_picture(std::string url, std::vector<std::byte> pictu
 
 void Client::_reupload_profile_picture(
         std::string url, std::vector<std::byte> picture, bool conforms) {
-    auto upload = [this, url](std::vector<std::byte> bytes) {
+    // A set or removal made here while the picture is remade or uploaded is newer.
+    auto upload = [this, url, change = _picture_change](std::vector<std::byte> bytes) {
         _upload_profile_picture(
                 std::make_shared<const std::vector<std::byte>>(std::move(bytes)),
                 url,
+                change,
                 [this](Expected<void> r) {
                     if (!r)
                         log::warning(
