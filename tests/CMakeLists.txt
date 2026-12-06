@@ -181,7 +181,8 @@ endif()
 
 add_library(shared-link-check MODULE shared_link_check.cpp)
 target_link_libraries(shared-link-check PRIVATE libsession::client libsession::image)
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+# A sanitizer runtime is linked only into executables: a shared object leaves its hooks undefined.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CXX_FLAGS MATCHES "-fsanitize")
     # So that what an application calls is shown to be linked in, not only that what is linked is
     # position-independent.
     target_link_options(shared-link-check PRIVATE "LINKER:--no-undefined")
