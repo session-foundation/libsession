@@ -195,6 +195,11 @@ session_dep(libutf8proc 2.5)
 add_subdirectory(src)
 add_subdirectory(proto)
 
+# A project that add_subdirectory()s libsession links this list; linking our targets brings in
+# everything they link.
+set(LIBSESSION_STATIC_BUNDLE_LIBS "${libsession_export_targets}" CACHE INTERNAL
+    "libsession's library targets")
+
 if(STATIC_BUNDLE)
 
     include(combine_archives)

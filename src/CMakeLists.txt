@@ -135,6 +135,7 @@ add_subdirectory(mnemonics)
 # design: core neither knows nor links this.
 add_libsession_util_library(client
     client/client.cpp
+    client/content_type_sql.cpp
     client/conversation.cpp
     client/download_cache.cpp
     client/conversation_id.cpp
@@ -146,6 +147,7 @@ target_link_libraries(
     PUBLIC
     core
     PRIVATE
+    image
     libsession::protos
 )
 
@@ -243,6 +245,9 @@ add_libsession_util_library(image
     image/probe.cpp
     image/source.cpp
     image/thumbhash.cpp
+    image/rendition.cpp
+    image/sendable.cpp
+    image/thumbnail.cpp
     image/vips.cpp
 )
 target_link_libraries(image
