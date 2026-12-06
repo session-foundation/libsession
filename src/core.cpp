@@ -971,6 +971,13 @@ void Core::_handle_retrieve_response(
     // which is exactly the state a subscription has to start from, or the gap between the last
     // retrieve and the subscription taking effect would be lost.
     if (unfinished.empty()) {
+        if (callbacks.polled) {
+            try {
+                callbacks.polled();
+            } catch (const std::exception& e) {
+                log::warning(cat, "polled callback threw: {}", e.what());
+            }
+        }
         _maybe_subscribe(node);
         return;
     }

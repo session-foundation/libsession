@@ -231,6 +231,13 @@ struct callbacks {
     /// Callback fired once `set_network` (or `make_network`) has attached a network, on the
     /// caller's thread, so that work which needs one can start.
     std::function<void()> network_attached;
+
+    /// Callback fired on Core's loop when a poll has fetched everything the swarm member had for
+    /// us: the account is reaching its swarm, so work that wants the application in use and online
+    /// can go ahead.  Polling stops while a subscription carries messages instead and starts again
+    /// whenever receiving resumes, so this fires each time the application comes back and then at
+    /// most once a poll interval.
+    std::function<void()> polled;
 };
 
 }  // namespace session::core
