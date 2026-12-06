@@ -25,6 +25,7 @@
 #include <session/hash.hpp>
 #include <session/image/content_types.hpp>
 #include <session/image/probe.hpp>
+#include <session/image/profile_picture.hpp>
 #include <session/image/rendition.hpp>
 #include <session/image/sendable.hpp>
 #include <session/image/thumbhash.hpp>
@@ -412,6 +413,9 @@ core::callbacks Client::_core_callbacks() {
     };
 
     cb.network_attached = [this] { call([this] { _reload_auto_downloads(); }); };
+    // `call_soon`: this fires part-way through handling a poll, which the keep-alive's own work
+    // has no business running inside.
+    cb.polled = [this] { call_soon([this] { _keep_profile_picture(); }); };
 
     return cb;
 }
@@ -1641,6 +1645,464 @@ void Client::set_display_name(std::string_view name, result_function<> cb) {
 
 void Client::set_display_name(std::string_view name, await_t) {
     call_get([this, name] { core.configs.user_profile().set_name(name); });
+}
+
+namespace {
+    // Which of our profile pictures this device last kept on the file server, and when, in unix
+    // seconds.  Device-local: each device keeps the picture alive for itself, and a config write
+    // every two hours would be a push every two hours for no reader.
+    constexpr auto PICTURE_KEPT_URL_KEY = "client:profile_picture_kept_url";
+    constexpr auto PICTURE_KEPT_AT_KEY = "client:profile_picture_kept_at";
+
+    // As the other clients keep theirs.  Files expire fourteen days after their last upload or
+    // extension.
+    constexpr auto PICTURE_EXTEND_INTERVAL = 2h;
+    constexpr auto PICTURE_REUPLOAD_AGE = 12 * 24h;
+    constexpr auto PICTURE_TTL = 14 * 24h;
+    constexpr auto PICTURE_EXTEND_TIMEOUT = 30s;
+
+    std::optional<image::Info> probe_bytes(std::span<const std::byte> bytes) {
+        try {
+            image::Source source{bytes};
+            return image::probe(source);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
+    // What set_profile_picture accepts: a profile picture as image::profile_picture makes one.
+    bool prepared_picture(const std::optional<image::Info>& info) {
+        return info && info->format == image::Format::webp && info->width == info->height &&
+               info->width <= image::profile_picture_edge &&
+               info->size <= image::max_profile_picture_size;
+    }
+
+    // What the keep-alive uploads again as it is: within the edge and the size, in any format a
+    // client might have set.  Looser than `prepared_picture` on purpose, so that clients making
+    // pictures to slightly different rules do not each remake what the other uploaded.
+    bool conforming_picture(const std::optional<image::Info>& info) {
+        return info && info->width <= image::profile_picture_edge &&
+               info->height <= image::profile_picture_edge &&
+               info->size <= image::max_profile_picture_size;
+    }
+
+    // Runs `make`, the making of a profile picture or its preview, and turns what it throws into
+    // the profile picture errors.  The message can name the user's file, so it is the caller's and
+    // goes to no log.
+    template <typename Make>
+    auto picture_work(Make&& make) -> Expected<decltype(make())> {
+        try {
+            return make();
+        } catch (const session::error& e) {
+            return unexpected{e.err()};
+        } catch (const std::invalid_argument& e) {
+            return unexpected{Error{err::profile_picture_bad_square, e.what()}};
+        } catch (const std::exception& e) {
+            return unexpected{Error{err::profile_picture_unreadable, e.what()}};
+        }
+    }
+
+    // The picture's header, refused unless `profile_picture` would make something of it.
+    image::Info probe_for_picture(image::Source& source, bool keep_animation) {
+        auto info = image::probe(source);
+        if (!info)
+            throw session::error{err::profile_picture_unreadable, "not a picture"};
+        switch (image::profile_picture_verdict(*info, keep_animation)) {
+            case image::ProfilePictureVerdict::cannot_decode:
+                throw session::error{
+                        err::profile_picture_unreadable, "not a picture this build decodes"};
+            case image::ProfilePictureVerdict::too_large:
+                throw session::error{err::profile_picture_too_large, "too large to decode"};
+            case image::ProfilePictureVerdict::encode: break;
+        }
+        return *info;
+    }
+
+    // The file id and server to extend our picture's expiry on: the attached network's own server
+    // when the url names it, else the server the url names with its key.  Nullopt for a url
+    // naming a server without saying its key, which there is no way to ask.
+    std::optional<std::pair<std::string, network::config::FileServer>> extend_target(
+            std::string_view url, const network::config::FileServer& ours) {
+        auto info = network::file_server::parse_download_url(url);
+        if (!info || info->file_id.empty())
+            return std::nullopt;
+        if (info->host == ours.host &&
+            (!info->custom_pubkey_hex || *info->custom_pubkey_hex == ours.pubkey_hex))
+            return std::pair{info->file_id, ours};
+        if (!info->custom_pubkey_hex)
+            return std::nullopt;
+        network::config::FileServer theirs = ours;
+        theirs.scheme = info->scheme;
+        theirs.host = info->host;
+        theirs.port = info->port.value_or(info->scheme == "https" ? 443 : 80);
+        theirs.pubkey_hex = *info->custom_pubkey_hex;
+        return std::pair{info->file_id, std::move(theirs)};
+    }
+}  // namespace
+
+template <typename T, typename Make>
+void Client::_make_picture(Make make, result_function<T> cb) {
+    call([this, make = std::move(make), cb = std::move(cb)]() mutable {
+        bool posted = _post_derive([this, make, cb]() mutable {
+            call([this, cb, made = make()]() mutable { _report(cb, std::move(made)); });
+        });
+        if (!posted)
+            _fail<T>(cb, Error{err::profile_picture_unreadable, "the client is shutting down"});
+    });
+}
+
+void Client::profile_picture_preview(
+        std::filesystem::path file,
+        uint32_t edge,
+        result_function<image::ProfilePicturePreview> cb) {
+    _make_picture(
+            [file = std::move(file), edge] {
+                return picture_work([&] {
+                    image::Source source{file};
+                    probe_for_picture(source, /*keep_animation=*/false);
+                    return image::profile_picture_preview(source, edge);
+                });
+            },
+            std::move(cb));
+}
+
+void Client::prepare_profile_picture(
+        std::filesystem::path file,
+        std::optional<image::Square> crop,
+        bool allow_animated,
+        result_function<image::ProfilePicture> cb) {
+    _make_picture(
+            [file = std::move(file), crop, allow_animated] {
+                return picture_work([&] {
+                    image::Source source{file};
+                    auto info = probe_for_picture(source, allow_animated);
+                    if (!allow_animated && image::profile_picture_animated(info))
+                        throw session::error{
+                                err::profile_picture_animated,
+                                "an animated picture is not allowed"};
+                    auto made = image::profile_picture(source, crop, allow_animated);
+                    if (!made)
+                        throw session::error{
+                                err::profile_picture_too_large,
+                                "larger than {} bytes at every quality"_format(
+                                        image::max_profile_picture_size)};
+                    return *std::move(made);
+                });
+            },
+            std::move(cb));
+}
+
+void Client::set_profile_picture(std::vector<std::byte> picture, result_function<> cb) {
+    call([this,
+          body = std::make_shared<const std::vector<std::byte>>(std::move(picture)),
+          cb = std::move(cb)]() mutable {
+        if (!prepared_picture(probe_bytes(*body)))
+            return _fail(
+                    cb,
+                    Error{err::profile_picture_not_prepared,
+                          "not a profile picture as prepare_profile_picture makes one"});
+        _upload_profile_picture(
+                std::move(body), std::nullopt, [this, cb = std::move(cb)](Expected<void> r) {
+                    _report(cb, std::move(r));
+                });
+    });
+}
+
+void Client::_clear_profile_picture() {
+    auto& profile = core.configs.user_profile();
+    profile.set_profile_pic(config::profile_pic{});
+    profile.set_animated_avatar(false);
+    // A local change is not a merge, so nothing reports it back to put it in our own row.
+    _reconcile_user_profile();
+}
+
+void Client::remove_profile_picture(result_function<> cb) {
+    _async([this] { _clear_profile_picture(); }, std::move(cb));
+}
+
+void Client::remove_profile_picture(await_t) {
+    call_get([this] { _clear_profile_picture(); });
+}
+
+void Client::_upload_profile_picture(
+        std::shared_ptr<const std::vector<std::byte>> body,
+        std::optional<std::string> reupload_of,
+        std::function<void(Expected<void>)> done) {
+    auto net = core.network();
+    if (!net)
+        return done(unexpected{Error{err::network_unavailable, "no network is attached"}});
+
+    network::FileUploadRequest req;
+    req.data = body;
+    req.domain = attachment::Domain::PROFILE_PIC;
+    // As for an attachment: the limit this guards is the one onion requests impose, and the file
+    // goes to the file server rather than through them.
+    req.allow_large = true;
+    req.request_timeout = ATTACHMENT_REQUEST_TIMEOUT;
+    req.overall_timeout = ATTACHMENT_OVERALL_TIMEOUT;
+    req.on_complete =
+            [this,
+             body,
+             reupload_of = std::move(reupload_of),
+             server = net->file_server_config,
+             done = std::move(done)](
+                    std::variant<std::pair<network::file_metadata, cleared_b32>, int16_t> result,
+                    bool /*timeout*/) mutable {
+                // Delivered on the network's loop; the config and the cache are Core's loop's.
+                call([this,
+                      body,
+                      reupload_of = std::move(reupload_of),
+                      server = std::move(server),
+                      done = std::move(done),
+                      result = std::move(result)]() mutable {
+                    if (auto* status = std::get_if<int16_t>(&result)) {
+                        log::warning(cat, "Upload of our profile picture failed: {}", *status);
+                        return done(unexpected{
+                                Error{err::upload_failed,
+                                      "upload failed with status {}"_format(*status)}});
+                    }
+                    const auto& [meta, key] = std::get<0>(result);
+                    // upload_file encrypts with the stream scheme, which the url has to say.
+                    auto url = network::file_server::generate_download_url(
+                            meta.id, server, /*stream_encrypted=*/true);
+                    std::vector<std::byte> pic_key{key.begin(), key.end()};
+                    log::info(cat, "Uploaded our profile picture ({} bytes)", meta.size);
+
+                    auto info = probe_bytes(*body);
+                    // Cached before it is recorded, so that recording it -- which fetches a new
+                    // picture of ours as it does anybody's -- finds it already here.
+                    auto record = [this,
+                                   url,
+                                   pic_key = std::move(pic_key),
+                                   animated = info && info->animated(),
+                                   reupload_of = std::move(reupload_of),
+                                   done = std::move(done)]() mutable {
+                        try {
+                            auto& profile = core.configs.user_profile();
+                            if (reupload_of) {
+                                if (profile.get_profile_pic().url != *reupload_of) {
+                                    log::info(
+                                            cat,
+                                            "Not recording our profile picture's re-upload: it "
+                                            "was replaced meanwhile");
+                                    return done(Expected<void>{});
+                                }
+                                profile.set_reupload_profile_pic(url, pic_key);
+                            } else {
+                                profile.set_profile_pic(url, pic_key);
+                                profile.set_animated_avatar(animated);
+                            }
+                            // A local change is not a merge, so nothing reports it back to put it
+                            // in our own row.
+                            _reconcile_user_profile();
+                            done(Expected<void>{});
+                        } catch (const std::exception& e) {
+                            log::error(cat, "Recording our profile picture failed: {}", e.what());
+                            done(unexpected{error_from(e)});
+                        }
+                    };
+                    if (_cache_dir.empty())
+                        return record();
+                    _post_disk([this,
+                                body,
+                                file = _cache_path(cache::PROFILE_DIR, url),
+                                cache_key = _cache_encryption_key(),
+                                record = std::move(record)]() mutable {
+                        try {
+                            cache::Writer w{
+                                    file, cache_key, attachment::encrypted_padding(body->size())};
+                            w.write(*body);
+                            w.commit();
+                        } catch (const std::exception& e) {
+                            // Costs a download the first time it is drawn, and nothing else.
+                            log::warning(cat, "Could not cache our profile picture: {}", e.what());
+                        }
+                        call(std::move(record));
+                    });
+                });
+            };
+
+    // Bound to a name: the accessor's span is deliberately unavailable on a temporary.
+    auto seed_access = core.globals.account_seed();
+    net->upload_file(std::move(req), seed_access.seed());
+}
+
+void Client::_keep_profile_picture() {
+    // Not from a notification extension, whose Core polls once and is gone: the application keeps
+    // it when it is next in use.
+    if (_keeping_picture || core.one_shot())
+        return;
+
+    try {
+        auto& profile = core.configs.user_profile();
+        auto pic = profile.get_profile_pic();
+        if (pic.empty())
+            return;
+
+        // Kept within the last two hours, by any device that changed the profile or by this one
+        // extending it.  A profile never timestamped is due at once.
+        auto updated = profile.get_profile_updated();
+        auto kept = updated;
+        if (core.globals.get_text(PICTURE_KEPT_URL_KEY) == pic.url)
+            if (auto at = core.globals.get_integer(PICTURE_KEPT_AT_KEY))
+                kept = std::max(kept, std::chrono::sys_seconds{std::chrono::seconds{*at}});
+        if (updated.time_since_epoch().count() != 0 &&
+            clock_now_s() - kept < PICTURE_EXTEND_INTERVAL)
+            return;
+
+        _keeping_picture = true;
+        // Our copy first, from the cache or else downloaded, since uploading again needs it: a
+        // picture we have no copy of and cannot fetch is one there is nothing to be done about.
+        _fetch_cached(
+                {{pic.url, pic.key, {}, std::nullopt},
+                 DownloadKind::display_pic,
+                 cache::PROFILE_DIR},
+                true,
+                {.cb = [this, url = pic.url](Expected<std::vector<std::byte>> r) mutable {
+                    // Handed out through the dispatcher, as a caller's answer is; back to the loop.
+                    call([this, url = std::move(url), r = std::move(r)]() mutable {
+                        if (!r) {
+                            log::warning(
+                                    cat,
+                                    "Cannot keep our profile picture: no copy of it ({})",
+                                    r.error().message);
+                            _keeping_picture = false;
+                            return;
+                        }
+                        _keep_profile_picture(std::move(url), *std::move(r));
+                    });
+                }});
+    } catch (const std::exception& e) {
+        log::warning(cat, "Keeping our profile picture failed: {}", e.what());
+        _keeping_picture = false;
+    }
+}
+
+void Client::_keep_profile_picture(std::string url, std::vector<std::byte> picture) {
+    try {
+        auto& profile = core.configs.user_profile();
+        // Replaced or removed while our copy was being found: whatever replaced it is new.
+        if (profile.get_profile_pic().url != url) {
+            _keeping_picture = false;
+            return;
+        }
+
+        bool conforms = conforming_picture(probe_bytes(picture));
+        if (!conforms || profile.get_profile_updated().time_since_epoch().count() == 0)
+            return _reupload_profile_picture(std::move(url), std::move(picture), conforms);
+
+        auto net = core.network();
+        auto target = net ? extend_target(url, net->file_server_config) : std::nullopt;
+        if (!net || !target) {
+            log::warning(cat, "Cannot extend our profile picture's expiry: no server to ask");
+            _keeping_picture = false;
+            return;
+        }
+
+        net->send_request(
+                network::file_server::extend_ttl(
+                        target->first,
+                        std::chrono::duration_cast<std::chrono::seconds>(PICTURE_TTL),
+                        target->second,
+                        PICTURE_EXTEND_TIMEOUT),
+                [this, url = std::move(url), picture = std::move(picture)](
+                        bool success,
+                        bool /*timeout*/,
+                        int16_t status,
+                        std::vector<std::pair<std::string, std::string>> /*headers*/,
+                        std::optional<std::string> /*body*/) mutable {
+                    call([this,
+                          success,
+                          status,
+                          url = std::move(url),
+                          picture = std::move(picture)]() mutable {
+                        try {
+                            // Replaced while the server was asked: nothing left to keep.
+                            if (core.configs.user_profile().get_profile_pic().url != url) {
+                                _keeping_picture = false;
+                                return;
+                            }
+                            if (success) {
+                                core.globals.set(PICTURE_KEPT_URL_KEY, url);
+                                core.globals.set(
+                                        PICTURE_KEPT_AT_KEY,
+                                        static_cast<int64_t>(
+                                                clock_now_s().time_since_epoch().count()));
+                                log::debug(cat, "Extended our profile picture's expiry");
+                                _keeping_picture = false;
+                                return;
+                            }
+                            // Gone from the server: uploading it again is the only way back, and
+                            // puts a new url in the profile.  Any other failure is left to the next
+                            // try unless the file is close to expiring.
+                            auto age = clock_now_s() -
+                                       core.configs.user_profile().get_profile_updated();
+                            if (status != 404 && age < PICTURE_REUPLOAD_AGE) {
+                                log::info(
+                                        cat,
+                                        "Extending our profile picture's expiry failed ({}); "
+                                        "trying again later",
+                                        status);
+                                _keeping_picture = false;
+                                return;
+                            }
+                            log::info(
+                                    cat,
+                                    "Extending our profile picture's expiry failed ({}); "
+                                    "uploading it again",
+                                    status);
+                            _reupload_profile_picture(
+                                    std::move(url), std::move(picture), /*conforms=*/true);
+                        } catch (const std::exception& e) {
+                            log::warning(cat, "Keeping our profile picture failed: {}", e.what());
+                            _keeping_picture = false;
+                        }
+                    });
+                });
+    } catch (const std::exception& e) {
+        log::warning(cat, "Keeping our profile picture failed: {}", e.what());
+        _keeping_picture = false;
+    }
+}
+
+void Client::_reupload_profile_picture(
+        std::string url, std::vector<std::byte> picture, bool conforms) {
+    auto upload = [this, url](std::vector<std::byte> bytes) {
+        _upload_profile_picture(
+                std::make_shared<const std::vector<std::byte>>(std::move(bytes)),
+                url,
+                [this](Expected<void> r) {
+                    if (!r)
+                        log::warning(
+                                cat,
+                                "Uploading our profile picture again failed: {}",
+                                r.error().message);
+                    _keeping_picture = false;
+                });
+    };
+    if (conforms)
+        return upload(std::move(picture));
+
+    // Made again from our copy, as it would have been made from the file: kept moving if it moves,
+    // since whoever set it was allowed to.
+    bool posted = _post_derive([this, picture = std::move(picture), upload]() mutable {
+        std::optional<image::ProfilePicture> made;
+        try {
+            image::Source source{std::span<const std::byte>{picture}};
+            made = image::profile_picture(source, std::nullopt, /*keep_animation=*/true);
+        } catch (const std::exception& e) {
+            log::warning(cat, "Cannot make our profile picture again: {}", e.what());
+        }
+        call([this, made = std::move(made), upload]() mutable {
+            if (!made) {
+                _keeping_picture = false;
+                return;
+            }
+            upload(std::move(made->bytes));
+        });
+    });
+    if (!posted)
+        _keeping_picture = false;
 }
 
 void Client::notify_media_saved(result_function<bool> cb) {

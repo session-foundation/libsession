@@ -15,6 +15,7 @@
 #include <session/client/message.hpp>
 #include <session/clock.hpp>
 #include <session/core.hpp>
+#include <session/image/profile_picture.hpp>
 #include <session/image/rendition.hpp>
 #include <session/image/sendable.hpp>
 #include <session/util.hpp>
@@ -932,6 +933,60 @@ class Client {
     std::string display_name(await_t);
     void set_display_name(std::string_view name, result_function<> cb);
     void set_display_name(std::string_view name, await_t);
+
+    /// Our own profile picture.
+    ///
+    /// Setting one takes two calls, so that an application can show what it will be before
+    /// anything leaves the device: `prepare_profile_picture` makes it from a file, and
+    /// `set_profile_picture` uploads what that made and puts it in the UserProfile config.  A crop
+    /// screen draws `profile_picture_preview` and measures its square on that.
+    ///
+    /// Once set, it is kept on the file server for as long as the application is used, which
+    /// nothing has to ask for: after a poll that reaches our swarm, its expiry is extended if two
+    /// hours have passed.  It is uploaded again, from our copy, when the file server no longer has
+    /// it, or when extending fails and the profile is twelve days old -- files expire after
+    /// fourteen.  One larger than this device makes, set by a client with other rules, is made
+    /// again from our copy and uploaded.
+
+    /// The picture in `file` as a crop screen shows it: see `image::profile_picture_preview`.
+    ///
+    /// Fails with `err::profile_picture_unreadable` or `err::profile_picture_too_large`.  Read on
+    /// the thread pictures are made on, as `prepare_profile_picture` is.
+    void profile_picture_preview(
+            std::filesystem::path file,
+            uint32_t edge,
+            result_function<image::ProfilePicturePreview> cb);
+
+    /// A profile picture made from the `crop` square of the picture in `file` (the centre one
+    /// without it), as `image::profile_picture` makes one, ready for `set_profile_picture`.
+    /// Nothing is uploaded or changed.
+    ///
+    /// An animation is refused with `err::profile_picture_animated` unless `allow_animated`, which
+    /// says the account may have one.  An animated PNG is not refused: it is made as a still.
+    ///
+    /// Fails with `err::profile_picture_bad_square`, `err::profile_picture_too_large` (past the
+    /// decode limits, or over `image::max_profile_picture_size` at every quality), or
+    /// `err::profile_picture_unreadable`.
+    void prepare_profile_picture(
+            std::filesystem::path file,
+            std::optional<image::Square> crop,
+            bool allow_animated,
+            result_function<image::ProfilePicture> cb);
+
+    /// Uploads `picture`, as `prepare_profile_picture` made it, and makes it our profile picture,
+    /// flagged as animated when it has more than one frame.  Our copy goes into the cache under its
+    /// url, so drawing it never downloads it.
+    ///
+    /// Nothing changes unless the upload succeeds: it fails with `err::upload_failed` or
+    /// `err::network_unavailable`, and with `err::profile_picture_not_prepared` for bytes that are
+    /// not a profile picture -- not a WebP, not square, or larger than
+    /// `image::profile_picture_edge` or `image::max_profile_picture_size`.
+    void set_profile_picture(std::vector<std::byte> picture, result_function<> cb);
+
+    /// Clears our profile picture, and its animated flag.  The file stays on the file server until
+    /// it expires: nothing deletes one there.
+    void remove_profile_picture(result_function<> cb);
+    void remove_profile_picture(await_t);
 
     /// Whether to tell somebody when we save a file they sent us.
     ///
@@ -1867,6 +1922,38 @@ class Client {
     // Fetches a display picture into the cache for nobody in particular, reporting to
     // `display_picture_progress` as it goes.
     void _fetch_picture(const ConversationId& id, std::string url, std::vector<std::byte> key);
+
+    // Runs `make` on the derive thread and reports the Expected it returns to `cb`: the making of
+    // a profile picture, or of its preview, which decodes a whole picture.
+    template <typename T, typename Make>
+    void _make_picture(Make make, result_function<T> cb);
+
+    // Clears our profile picture and its animated flag, and puts that in our own row.
+    void _clear_profile_picture();
+
+    // Uploads our profile picture and records it: in the cache under its url, then in the
+    // UserProfile config, then in our own account row.  Recorded as the picture itself, or with
+    // `reupload_of` as the re-upload of the picture at that url -- and then only if it is still
+    // ours, since one set while the upload ran is newer.  `done` is called on Core's loop, once,
+    // with the upload's failure or nothing.
+    void _upload_profile_picture(
+            std::shared_ptr<const std::vector<std::byte>> body,
+            std::optional<std::string> reupload_of,
+            std::function<void(Expected<void>)> done);
+
+    // Keeps our profile picture on the file server, as `set_profile_picture` describes.  Run after
+    // each poll; does nothing but read the config and `globals` unless two hours have passed.
+    void _keep_profile_picture();
+
+    // The rest of the work: `picture` is our copy of what `url` serves.
+    void _keep_profile_picture(std::string url, std::vector<std::byte> picture);
+
+    // Uploads our copy of the picture at `url` again, made again first when it does not conform.
+    void _reupload_profile_picture(std::string url, std::vector<std::byte> picture, bool conforms);
+
+    // Whether the keep-alive is running, so that polls arriving meanwhile do not start another.
+    // Core's loop's.
+    bool _keeping_picture = false;
 
     // The work behind save_attachment: served from the cache when the file is there, and otherwise
     // written as a transfer of it arrives -- one it starts, or joins -- with the file itself only

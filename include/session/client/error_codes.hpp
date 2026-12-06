@@ -68,6 +68,22 @@ inline constexpr std::string_view upload_failed = "file.upload_failed";
 /// A downloaded file could not be written where the caller asked for it.
 inline constexpr std::string_view save_failed = "file.save_failed";
 
+/// `Client::prepare_profile_picture` was given an animation and not allowed one.
+inline constexpr std::string_view profile_picture_animated = "profile_picture.animated";
+
+/// `Client::prepare_profile_picture` was given a square that is empty or not inside the picture.
+inline constexpr std::string_view profile_picture_bad_square = "profile_picture.bad_square";
+
+/// The picture is past the decode limits, or does not fit `image::max_profile_picture_size`.
+inline constexpr std::string_view profile_picture_too_large = "profile_picture.too_large";
+
+/// The file is not there, is not a picture, or fails to decode.
+inline constexpr std::string_view profile_picture_unreadable = "profile_picture.unreadable";
+
+/// `Client::set_profile_picture` was given bytes that are not a profile picture as
+/// `Client::prepare_profile_picture` makes one.
+inline constexpr std::string_view profile_picture_not_prepared = "profile_picture.not_prepared";
+
 /// There is no network attached, so nothing that needs one can be done.
 inline constexpr std::string_view network_unavailable = "network.unavailable";
 

@@ -517,6 +517,16 @@ class TestHelper {
         });
     }
 
+    /// A url's cached file decrypted, as the Client reads it; nullopt when there is none.
+    template <typename Client>
+    static std::optional<std::vector<std::byte>> read_cached(
+            Client& c, std::string_view kind, std::string_view url) {
+        return c.core.loop().call_get([&] {
+            return session::client::cache::read(
+                    c._cache_path(kind, url), c._cache_encryption_key());
+        });
+    }
+
     /// Takes a message's `take_file` attachments as `send_message` does, without sending: the
     /// window between a file being taken and its message being stored, held open.
     template <typename Client, typename Message>
@@ -527,6 +537,12 @@ class TestHelper {
     template <typename Client>
     static void sweep_outgoing(Client& c) {
         c._sweep_outgoing();
+    }
+
+    /// Runs the keep-alive for our profile picture, as a poll reaching our swarm does.
+    template <typename Client>
+    static void keep_profile_picture(Client& c) {
+        c.core.call_get([&c] { c._keep_profile_picture(); });
     }
 
     /// Whether a Client has no thumbnail queued or being made.  Made on a thread of their own and
