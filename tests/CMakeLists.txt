@@ -114,9 +114,6 @@ target_link_libraries(test_libs INTERFACE
     # The image tests inspect libvips and libheif directly to confirm what libsession::image did.
     sessiondep::vips
     sessiondep::libheif)
-if(SESSION_ENABLE_JPEGLI)
-    target_compile_definitions(test_libs INTERFACE SESSION_ENABLE_JPEGLI)
-endif()
 if(APPLE)
     # The platform tests encode their own HEIC fixtures with ImageIO.  libsession::image links these
     # privately, which reaches us only when it is a static library.
