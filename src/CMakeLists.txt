@@ -243,6 +243,7 @@ target_link_libraries(core PUBLIC network)
 add_libsession_util_library(image
     image/jpeg_encode.cpp
     image/probe.cpp
+    image/profile_picture.cpp
     image/source.cpp
     image/thumbhash.cpp
     image/rendition.cpp

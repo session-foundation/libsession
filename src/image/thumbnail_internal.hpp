@@ -17,7 +17,7 @@ enum class Backdrop { checkerboard, white };
 
 std::optional<std::vector<std::byte>> thumbnail(Source& source, uint32_t edge, Backdrop backdrop);
 
-// Shared by `thumbnail`, `rendition` and `sendable`.
+// Shared by `thumbnail`, `rendition`, `sendable` and `profile_picture`.
 
 // Whether a probed image is one we decode at all: decodable, within the pixel limits, and within
 // `max_whole_decode_bytes` if its format decodes whole, when `scaled` makes it `box` x `box`.
@@ -49,6 +49,9 @@ Reencoded reencode(Source& source, const Info& info, uint32_t box, int quality);
 
 // `img` as 8-bit sRGB, converted from any embedded profile.
 image_ptr to_srgb8(VipsImage* img);
+
+// `img` as a lossy WebP with no metadata, every frame and its delays when it is an animation.
+std::vector<std::byte> encode_webp(VipsImage* img, int quality);
 
 // Transparency drawn over `backdrop`, encoded as a JPEG with no metadata.
 std::vector<std::byte> finish(image_ptr img, Backdrop backdrop, int quality);

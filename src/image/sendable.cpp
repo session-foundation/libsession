@@ -25,30 +25,30 @@ namespace {
     // libwebp's speed and size trade-off, 0 to 6: 4 is its default.
     constexpr int WEBP_EFFORT = 4;
 
-    std::vector<std::byte> encode_webp(VipsImage* img, int quality) {
-        auto srgb = detail::to_srgb8(img);
-        void* buf = nullptr;
-        size_t len = 0;
-        // libvips writes whatever metadata the image carries unless told to keep none; the
-        // animation's frame delays and loop count are not metadata and are always written.
-        if (vips_webpsave_buffer(
-                    srgb.get(),
-                    &buf,
-                    &len,
-                    "Q",
-                    quality,
-                    "effort",
-                    WEBP_EFFORT,
-                    "keep",
-                    VIPS_FOREIGN_KEEP_NONE,
-                    nullptr))
-            detail::throw_vips_error("sendable: WebP encoding failed");
-        std::unique_ptr<void, decltype(&g_free)> owned{buf, &g_free};
-        auto* p = static_cast<const std::byte*>(buf);
-        return {p, p + len};
-    }
-
 }  // namespace
+
+std::vector<std::byte> detail::encode_webp(VipsImage* img, int quality) {
+    auto srgb = detail::to_srgb8(img);
+    void* buf = nullptr;
+    size_t len = 0;
+    // libvips writes whatever metadata the image carries unless told to keep none; the animation's
+    // frame delays and loop count are not metadata and are always written.
+    if (vips_webpsave_buffer(
+                srgb.get(),
+                &buf,
+                &len,
+                "Q",
+                quality,
+                "effort",
+                WEBP_EFFORT,
+                "keep",
+                VIPS_FOREIGN_KEEP_NONE,
+                nullptr))
+        detail::throw_vips_error("WebP encoding failed");
+    std::unique_ptr<void, decltype(&g_free)> owned{buf, &g_free};
+    auto* p = static_cast<const std::byte*>(buf);
+    return {p, p + len};
+}
 
 Reencoded detail::reencode(Source& source, const Info& info, uint32_t box, int quality) {
     const bool animated = info.animated();
@@ -61,7 +61,8 @@ Reencoded detail::reencode(Source& source, const Info& info, uint32_t box, int q
     out.frames = animated ? static_cast<uint32_t>(vips_image_get_n_pages(img.get())) : 1;
     out.height = animated ? static_cast<uint32_t>(vips_image_get_page_height(img.get()))
                           : static_cast<uint32_t>(img->Ysize);
-    out.bytes = out.webp ? encode_webp(img.get(), quality) : encode_jpeg(img.get(), quality);
+    out.bytes =
+            out.webp ? detail::encode_webp(img.get(), quality) : encode_jpeg(img.get(), quality);
     return out;
 }
 

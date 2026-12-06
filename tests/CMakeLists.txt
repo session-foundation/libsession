@@ -55,6 +55,7 @@ set(LIB_SESSION_UTESTS_SOURCES
     test_image_jpeg.cpp
     test_image_platform.cpp
     test_image_probe.cpp
+    test_image_profile_picture.cpp
     test_image_thumbhash.cpp
     test_image_rendition.cpp
     test_image_sendable.cpp
