@@ -5298,6 +5298,12 @@ void Client::_reconcile_user_profile() {
     auto& profile = core.configs.user_profile();
     auto me = ConversationId::dm(core.globals.session_id());
 
+    // A merge can leave the re-upload of a replaced picture newer than the picture that replaced
+    // it, which clients that do not read what a re-upload copies would show.  Restamped, so that
+    // every client shows the same one.
+    if (profile.settle_profile_pic())
+        log::info(cat, "Restamped our profile picture over a re-upload of the one it replaced");
+
     auto name = profile.get_name();
     auto pic = profile.get_profile_pic();
     auto priority = profile.get_nts_priority();

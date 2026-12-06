@@ -410,3 +410,39 @@ TEST_CASE(
         CHECK(info->width == image::profile_picture_edge);
     }
 }
+
+TEST_CASE(
+        "Client: a re-upload of a replaced picture is settled when it is merged",
+        "[client][pictures][own_picture]") {
+    TempCacheDir dir;
+    TempClient c;
+    attach_mock_network(c->core);
+    c->set_cache_dir(dir.path);
+    ScopedClockOffset clock{0s};
+
+    REQUIRE(set_picture(*c, prepare(*c, write_file(dir.path, "pick.png", photo())).bytes));
+    auto first = our_picture(*c);
+
+    // Another device re-uploads the picture it knows, finishing after a new one was set here.
+    clock.advance(20s);
+    auto reuploaded = profile_from_another_device(*c, [&](config::UserProfile& theirs) {
+        theirs.set_reupload_profile_pic("http://example.com/first-again", first.key);
+    });
+    auto their_stamp = epoch_seconds(clock_now_s());
+    clock.advance(-10s);
+    REQUIRE(set_picture(
+            *c,
+            prepare(*c, write_file(dir.path, "other.png", photo()), image::Square{0, 0, 500})
+                    .bytes));
+    auto second = our_picture(*c);
+
+    clock.advance(20s);
+    merge_profile(*c, reuploaded);
+    CHECK(our_picture(*c).url == second.url);
+    // Restamped past the re-upload, so that clients reading only the timestamps agree.
+    auto stamp = TestHelper::on_loop(
+            c->core, [&] { return c->core.configs.user_profile().get_profile_updated(); });
+    CHECK(epoch_seconds(stamp) > their_stamp);
+    CHECK_FALSE(TestHelper::on_loop(
+            c->core, [&] { return c->core.configs.user_profile().settle_profile_pic(); }));
+}

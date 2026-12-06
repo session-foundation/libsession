@@ -1,5 +1,6 @@
 #include "session/config/user_profile.hpp"
 
+#include <oxenc/bt_serialize.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <bit>
@@ -10,6 +11,36 @@
 #include "session/types.hpp"
 
 using namespace session::config;
+
+namespace {
+
+// What `B` says, or nothing when it is absent or not two integers.
+struct ReuploadSource {
+    int64_t t;
+    int64_t T;
+};
+
+std::optional<ReuploadSource> reupload_source(std::string_view b) {
+    if (b.empty())
+        return std::nullopt;
+    try {
+        oxenc::bt_list_consumer in{b};
+        ReuploadSource src;
+        src.t = in.consume_integer<int64_t>();
+        src.T = in.consume_integer<int64_t>();
+        if (!in.is_finished())
+            return std::nullopt;
+        return src;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::string encode_reupload_source(int64_t t, int64_t T) {
+    return oxenc::bt_serialize(std::vector<int64_t>{t, T});
+}
+
+}  // namespace
 
 UserProfile::UserProfile(
         const ed25519::PrivKeySpan& ed25519_secretkey,
@@ -22,8 +53,32 @@ bool UserProfile::primary_profile_is_newer() const {
     return ts_or_epoch(data["t"]) >= ts_or_epoch(data["T"]);
 }
 
+bool UserProfile::reupload_current() const {
+    if (primary_profile_is_newer())
+        return false;
+    auto src = reupload_source(data["B"].string_view_or(""));
+    return !(src && src->T == data["T"].integer_or(0) && src->t != data["t"].integer_or(0));
+}
+
 void UserProfile::stamp_profile_updated() {
-    data[primary_profile_is_newer() ? "t" : "T"] = clock_now_s();
+    auto now = epoch_seconds(clock_now_s());
+    if (!reupload_current()) {
+        // Also settles a re-upload of a replaced picture: `t` is now the newer for everyone.
+        data["t"] = now;
+        return;
+    }
+    auto src = reupload_source(data["B"].string_view_or(""));
+    bool describes = src && src->T == data["T"].integer_or(0);
+    data["T"] = now;
+    if (describes)
+        data["B"] = encode_reupload_source(src->t, now);
+}
+
+bool UserProfile::settle_profile_pic() {
+    if (primary_profile_is_newer() || reupload_current())
+        return false;
+    data["t"] = epoch_seconds(clock_now_s());
+    return true;
 }
 
 std::optional<std::string_view> UserProfile::get_name() const {
@@ -51,7 +106,7 @@ void UserProfile::set_name_truncated(std::string new_name) {
 profile_pic UserProfile::get_profile_pic() const {
     profile_pic pic{};
 
-    const bool use_primary_keys = primary_profile_is_newer();
+    const bool use_primary_keys = !reupload_current();
     const auto url_key = (use_primary_keys ? "p" : "P");
     const auto key_key = (use_primary_keys ? "q" : "Q");
 
@@ -95,8 +150,14 @@ void UserProfile::set_reupload_profile_pic(std::string_view url, std::span<const
     if (!changed)
         return;
 
-    set_pair_if(!url.empty() && key.size() == 32, data["P"], url, data["Q"], key);
-    data["T"] = clock_now_s();
+    bool set = !url.empty() && key.size() == 32;
+    set_pair_if(set, data["P"], url, data["Q"], key);
+    auto now = epoch_seconds(clock_now_s());
+    data["T"] = now;
+    if (set)
+        data["B"] = encode_reupload_source(data["t"].integer_or(0), now);
+    else
+        data["B"].erase();
 }
 
 void UserProfile::set_reupload_profile_pic(profile_pic pic) {
