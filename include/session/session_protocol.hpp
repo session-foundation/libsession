@@ -368,24 +368,16 @@ struct DecodedEnvelope {
 };
 
 struct DecodedCommunityMessage {
-    // The envelope parsed from the plaintext. Set if the plaintext was originally an envelope blob.
-    // This is optional because the protocol is undergoing a migration period to start sending
-    // community messages as an `Envelope` instead of `Content` so we will receive one or the other
-    // kind of blob on the wire during that period.
-    std::optional<Envelope> envelope;
-
     // The protobuf encoded `Content` with padding stripped
     std::vector<uint8_t> content_plaintext;
 
-    // The signature if it was present in the payload. If the envelope is set and the envelope has
-    // the pro signature flag set, then this signature was extracted from the envelope. When the
-    // signature is sourced from the envelope, the envelope's `pro_sig` field is also set to the
-    // same signature as this instance for consistency. Otherwise the signature, if set was
-    // extracted from the community-exclusive pro signature field in the content message.
+    // The signature from the community-exclusive pro signature field in the content message, if
+    // it has one.
     std::optional<array_uc64> pro_sig;
 
-    // Set if the envelope included a pro payload. The caller must check the status to determine if
-    // the embedded pro data/proof was valid, invalid or whether or not the proof has expired.
+    // Set if the message included a signature and a pro payload. The caller must check the status
+    // to determine if the embedded pro data/proof was valid, invalid or whether or not the proof
+    // has expired.
     std::optional<DecodedPro> pro;
 };
 
@@ -662,12 +654,12 @@ DecodedEnvelope decode_envelope(
 
 /// API: session_protocol/decode_for_community
 ///
-/// Given an unencrypted content or envelope payload extract the plaintext to the content and any
-/// associated pro metadata if there was any in the message.
+/// Given an unencrypted, padded community message, a protobuf `Content`, extract the plaintext of
+/// the content and any associated pro metadata if there was any in the message.  The message is
+/// parsed as a `Content` only, even when the same bytes would also parse as an `Envelope`.
 ///
 /// Inputs:
-/// - `content_or_envelope_payload` -- the padded unencrypted content or envelope payload containing
-///   the community message
+/// - `padded_content` -- the padded unencrypted `Content` of the community message.
 /// - `unix_ts` -- pass in the current system time which is used to determine, whether or
 ///   not the Session Pro proof has expired or not if it is in the payload. Ignored if there's no
 ///   proof in the message.
@@ -676,21 +668,17 @@ DecodedEnvelope decode_envelope(
 ///   issuer
 ///
 /// Outputs:
-/// - `envelope` -- Envelope structure that was parsed from the `content_or_envelope_payload` if the
-///   payload was an envelope. Nil otherwise.
-/// - `content_plaintext` -- The protobuf encoded stream that can be parsed into a protobuf
-///   `Content` structure that was extracted from the `content_or_envelope_payload`
-/// - `pro_sig` -- Optional pro signature if there was one located in the
-///   `content_or_envelope_payload`. This is the same signature as the one located in the `envelope`
-///   object if the original payload was an envelope.
-/// - `pro` -- Optional object that is set if there was pro metadata associatd with the envelope, if
-///   any. The `status` field in the decrypted pro object should be used to determine whether or not
-///   the caller can respect the contents of the `proof` and `features`.
+/// - `content_plaintext` -- The unpadded protobuf encoded `Content`, as it was posted (so including
+///   any signature field).
+/// - `pro_sig` -- Optional pro signature, if the `Content` has one.
+/// - `pro` -- Optional object that is set if the message has a signature and pro metadata. The
+///   `status` field in the decoded pro object should be used to determine whether or not the
+///   caller can respect the contents of the `proof` and `features`.
 ///
-///   If the `status` is set to valid the the caller can proceed with entitling the envelope with
-///   access to pro features if it's using any.
+///   If the `status` is set to valid the caller can proceed with entitling the message with access
+///   to pro features if it's using any.
 DecodedCommunityMessage decode_for_community(
-        std::span<const uint8_t> content_or_envelope_payload,
+        std::span<const uint8_t> padded_content,
         sys_seconds unix_ts,
         const array_uc32& pro_backend_pubkey);
 }  // namespace session

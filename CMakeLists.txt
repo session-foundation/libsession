@@ -193,6 +193,14 @@ if(STATIC_BUNDLE)
         "${CMAKE_CURRENT_BINARY_DIR}/libsession-util.a" ${bundle_system_libs})
     add_dependencies(static-bundle-test session-util)
 
+    # On Apple, a call to a function newer than the deployment target links without complaint and
+    # crashes only on the older OS.  session-deps' CI checks the archives it builds, but the bundle
+    # is what ships and also holds our own code and the submodules', so the bundle's test includes
+    # checking it, with whatever SDK this build uses.  Off Apple the target does nothing.
+    sessiondep_check_weak_imports(check-weak-imports
+        ARCHIVES "${CMAKE_CURRENT_BINARY_DIR}/libsession-util.a" DEPENDS session-util)
+    add_dependencies(static-bundle-test check-weak-imports)
+
     set(lib_folder lib)
     if(IOS)
         set(lib_folder "${lib_folder}-${ARCH}")

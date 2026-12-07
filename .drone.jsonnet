@@ -254,19 +254,23 @@ local pro_backend_live_pipeline(name, image) = debian_build(
   }],
 );
 
-local clang(version) = debian_build(
-  'Debian sid/clang-' + version,
-  docker_base + 'debian-sid-clang',
+local clang(version, distro, image) = debian_build(
+  distro + '/clang-' + version,
+  image,
   deps=['clang-' + version] + default_deps_nocxx,
   cmake_extra='-DCMAKE_C_COMPILER=clang-' + version +
               ' -DCMAKE_CXX_COMPILER=clang++-' + version
 );
 
-local full_llvm(version) = debian_build(
-  'Debian sid/llvm-' + version,
-  docker_base + 'debian-sid-clang',
+local full_llvm(version, distro, image) = debian_build(
+  distro + '/llvm-' + version,
+  image,
   deps=['clang-' + version, ' lld-' + version, ' libc++-' + version + '-dev', 'libc++abi-' + version + '-dev']
        + default_deps_nocxx,
+  // The tests run in a container of their own, which needs libc++'s runtime to load the test
+  // binaries.  The runtime package's name differs between LLVM versions (libc++1-19, but plain
+  // libc++1 from 21), so it comes in as a dependency of the -dev package.
+  test_deps=default_test_deps + ['libc++-' + version + '-dev'],
   shared_libs=false,
   cmake_extra='-DCMAKE_C_COMPILER=clang-' + version +
               ' -DCMAKE_CXX_COMPILER=clang++-' + version +
@@ -414,8 +418,8 @@ local static_build(name,
 
   debian_build('Debian sid/Debug', docker_base + 'debian-sid', build_type='Debug'),
   debian_build('Debian testing', docker_base + 'debian-testing'),
-  clang(19),
-  full_llvm(19),
+  clang(19, 'Debian 13', docker_base + 'debian-trixie'),
+  full_llvm(19, 'Debian 13', docker_base + 'debian-trixie'),
   debian_build('Debian stable (i386)', docker_base + 'debian-stable/i386'),
   debian_build('Debian 12', docker_base + 'debian-bookworm'),
   debian_build('Ubuntu latest', docker_base + 'ubuntu-rolling'),
