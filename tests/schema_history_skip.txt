@@ -53,3 +53,35 @@ a80ea641  attachment-availability, mid-branch
 b075fa2e  attachment-availability, mid-branch
 c2ee7a45  attachment-availability, mid-branch
 9dfba1c6  attachment-availability, mid-branch
+
+# The attachments branch (Bilb/libsession-util#18): every commit of it before its client migrations
+# were collapsed into one.  The branch carried six while it was built, and a database made partway
+# through has some of them recorded and cannot take the replacement.
+1fb6d1c8  attachments, mid-branch
+ec849c2d  attachments, mid-branch
+cbfe3685  attachments, mid-branch
+5518e4c9  attachments, mid-branch
+49ba23b5  attachments, mid-branch
+c012d13f  attachments, mid-branch
+3b49dd1a  attachments, mid-branch
+cdb9c308  attachments, mid-branch
+8de394d9  attachments, mid-branch
+8ff35e01  attachments, mid-branch
+9266be07  attachments, mid-branch
+7ffd63cd  attachments, mid-branch
+7ff98e0d  attachments, mid-branch
+a80b2fcb  attachments, mid-branch
+0161f39a  attachments, mid-branch
+1e3f051b  attachments, mid-branch
+dcbd2ca5  notified migration numbered 008, mid-branch
+c85d4231  notified migration numbered 008, mid-branch
+c99cc160  notified migration numbered 008, mid-branch
+cc0bec9f  notified migration numbered 008, mid-branch
+c33d6eb6  notified migration numbered 008, mid-branch
+569732ff  notified migration numbered 008, mid-branch
+8815ffce  notified migration numbered 008, mid-branch
+88e68943  notified migration numbered 008, mid-branch
+0de1209f  notified migration numbered 008, mid-branch
+f9a66992  notified migration numbered 008, mid-branch
+9d6a1d5a  notified migration numbered 008, mid-branch
+2329239d  notified migration numbered 008, mid-branch

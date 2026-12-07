@@ -7,7 +7,9 @@
 #include <session/core/swarm_message.hpp>
 #include <session/util.hpp>
 #include <span>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace session::core {
@@ -40,6 +42,15 @@ enum class MessageDecryptFailure {
     bad_format,      ///< Message is structurally malformed (e.g. invalid bencode, truncated fields)
     unknown_version,  ///< Message starts with 0x00 but carries an unrecognised version byte;
                       ///< likely a future protocol version this build does not understand
+};
+
+/// What `Core::receive_messages` could not read, for a caller that has to act on it there and then
+/// rather than through `message_decrypt_failed` -- a notification extension, deciding what a push
+/// that arrived but would not decrypt should show.
+struct ReceiveResult {
+    /// One-to-one messages that did not decrypt, by swarm hash, with the reason.  Each is also
+    /// reported to `message_decrypt_failed`.
+    std::vector<std::pair<std::string, MessageDecryptFailure>> undecryptable;
 };
 
 /// A successfully decrypted one-to-one message from Namespace::Default.
@@ -216,6 +227,17 @@ struct callbacks {
     /// - changed -- the namespaces whose configs the merge altered.  Valid only for the duration of
     ///   the call.
     std::function<void(std::span<const config::Namespace> changed)> configs_changed;
+
+    /// Callback fired once `set_network` (or `make_network`) has attached a network, on the
+    /// caller's thread, so that work which needs one can start.
+    std::function<void()> network_attached;
+
+    /// Callback fired on Core's loop when a poll has fetched everything the swarm member had for
+    /// us: the account is reaching its swarm, so work that wants the application in use and online
+    /// can go ahead.  Polling stops while a subscription carries messages instead and starts again
+    /// whenever receiving resumes, so this fires each time the application comes back and then at
+    /// most once a poll interval.
+    std::function<void()> polled;
 };
 
 }  // namespace session::core

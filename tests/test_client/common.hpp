@@ -49,22 +49,20 @@ struct SenderKeys {
 /// RAII Client over a unique temporary database, mirroring TempCore.  Unlike TempCore this can
 /// close and reopen the same file, which is how the restart behaviour is exercised.
 struct TempClient {
-    std::filesystem::path path;
+    std::filesystem::path path{
+            std::filesystem::temp_directory_path() /
+            fmt::format("{}.db", random::unique_id("test_client", 7))};
     std::unique_ptr<Client> client;
 
-    template <core::CoreOption... Opts>
+    template <ClientOption... Opts>
     explicit TempClient(Opts&&... opts) :
-            path{std::filesystem::temp_directory_path() /
-                 fmt::format("{}.db", random::unique_id("test_client", 7))},
             client{std::make_unique<Client>(path, std::forward<Opts>(opts)...)} {}
 
-    template <core::CoreOption... Opts>
+    template <ClientOption... Opts>
     explicit TempClient(callbacks cbs, Opts&&... opts) :
-            path{std::filesystem::temp_directory_path() /
-                 fmt::format("{}.db", random::unique_id("test_client", 7))},
             client{std::make_unique<Client>(path, std::move(cbs), std::forward<Opts>(opts)...)} {}
 
-    template <core::CoreOption... Opts>
+    template <ClientOption... Opts>
     void reopen(Opts&&... opts) {
         client.reset();
         client = std::make_unique<Client>(path, std::forward<Opts>(opts)...);
@@ -130,13 +128,12 @@ inline void approve(Client& c, const b33& sid) {
     });
 }
 
-/// Builds, encrypts and delivers a v1 DM into `to` as if it had arrived from the swarm.
-inline void deliver(
+/// Builds and encrypts a v1 DM to `to`, as it would be stored in `to`'s swarm.
+inline auto encode_incoming_dm(
         Client& to,
         const SenderKeys& from,
         std::string_view body,
         sys_ms ts,
-        std::string hash,
         std::string_view display_name = "",
         std::optional<b33> sync_target = std::nullopt,
         const std::function<void(SessionProtos::DataMessage&)>& decorate = nullptr,
@@ -155,8 +152,23 @@ inline void deliver(
         decorate(*data);
 
     auto plaintext = content.SerializeAsString();
-    auto encoded = encode_dm_v1(
+    return encode_dm_v1(
             std::as_bytes(std::span{plaintext}), from.ed_sk, ts, own_sid(to), std::nullopt);
+}
+
+/// Builds, encrypts and delivers a v1 DM into `to` as if it had arrived from the swarm.
+inline void deliver(
+        Client& to,
+        const SenderKeys& from,
+        std::string_view body,
+        sys_ms ts,
+        std::string hash,
+        std::string_view display_name = "",
+        std::optional<b33> sync_target = std::nullopt,
+        const std::function<void(SessionProtos::DataMessage&)>& decorate = nullptr,
+        std::optional<int64_t> msgid = std::nullopt) {
+    auto encoded =
+            encode_incoming_dm(to, from, body, ts, display_name, sync_target, decorate, msgid);
 
     core::SwarmMessage sm{encoded, std::move(hash), ts, from_epoch_ms(1'000'000'000'000)};
 
@@ -238,11 +250,13 @@ struct Recorder {
 /// connection can see the row as it was, or not at all.  A test that waits on state written that
 /// way is testing the scheduler.  Wait on the observable outcome instead.
 inline void sync(Client& c) {
-    // Work goes back and forth between the two: a download's bytes are handled on the disk loop,
-    // which reports its end onto Core's, which may send it back to read the file.  A few rounds
-    // covers the longest such exchange.
-    for (int i = 0; i < 3; i++) {
+    // Work goes back and forth between the loops: a download's bytes are handled on the disk loop,
+    // which reports its end onto Core's, which may send it back to read the file; a send copies its
+    // files on the disk loop, derives a picture on its own loop, then uploads through the disk
+    // loop.  A few rounds covers the longest such exchange.
+    for (int i = 0; i < 8; i++) {
         c.core.disk_loop()->call_get([] { return 0; });
+        TestHelper::drain_derive_loop(c);
         c.core.loop().call_get([] { return 0; });
     }
 }

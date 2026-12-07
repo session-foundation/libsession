@@ -56,6 +56,13 @@ using namespace std::literals;
 ///     when `T > t`).
 /// T - The unix timestamp (seconds) that the user last re-uploaded their profile information
 ///    (automatically updates when calling `set_reupload_profile_pic`).
+/// B - what the re-upload in `P`/`Q` was made from: a bt-encoded list of two integers, the `t` of
+///     the picture it copies and the `T` it was written with.  One value, so that a merge cannot
+///     pair half of one write with half of another.  When its `T` is the current `T` and its `t` is
+///     not the current `t`, the re-upload copies a picture since replaced -- one whose upload
+///     finished after a newer picture was set on another device -- and `p`/`q` are used despite
+///     `T > t`.  When its `T` is not the current `T`, it describes an earlier re-upload (clients
+///     that predate it re-upload without writing it) and is ignored.
 /// d - "delete before" unix timestamp (seconds) for the "Note to Self" pseudo-conversation:
 ///     messages in it older than this are to be deleted, and arriving ones older than it dropped.
 ///     Omitted when 0.  Named to match the equivalent field in the contacts and group info configs;
@@ -190,6 +197,19 @@ class UserProfile : public ConfigBase {
     ///    - `pic` -- Profile pic object
     void set_reupload_profile_pic(std::string_view url, std::span<const std::byte> key);
     void set_reupload_profile_pic(profile_pic pic);
+
+    /// API: user_profile/UserProfile::settle_profile_pic
+    ///
+    /// Makes the profile pic that `get_profile_pic` returns the one every client returns.  When the
+    /// re-upload is newer than the picture set but copies one since replaced (see `B` above),
+    /// clients that do not read `B` would still show the re-upload; restamping `t` makes the
+    /// picture set the newer of the two for them too.  Does nothing otherwise.  For after a merge.
+    ///
+    /// Inputs: None
+    ///
+    /// Outputs:
+    /// - `bool` -- whether anything changed.
+    bool settle_profile_pic();
 
     /// API: user_profile/UserProfile::get_nts_priority
     ///
@@ -568,12 +588,15 @@ class UserProfile : public ConfigBase {
     std::optional<std::chrono::sys_seconds> pro_renewal_target(std::chrono::sys_seconds now) const;
 
   private:
-    // True if the `t` profile timestamp is at least as new as the re-upload one, `T`: the newer of
-    // the two decides which profile picture (`p`/`q` or `P`/`Q`) is current, and is the one a
-    // profile change stamps.
+    // True if the `t` profile timestamp is at least as new as the re-upload one, `T`.
     bool primary_profile_is_newer() const;
 
-    // Stamps the newer of `t`/`T` with the current time, to record that the profile changed.
+    // Whether `P`/`Q` are the profile pic rather than `p`/`q`: newer, and not a copy of a picture
+    // since replaced.
+    bool reupload_current() const;
+
+    // Stamps the profile as updated now, for a change that other devices should order by time:
+    // through `T` while the re-upload is the profile pic, and `t` otherwise, keeping `B` in step.
     void stamp_profile_updated();
 
     // Enables/disables a single profile feature flag in the synced "f" set. The set stores feature

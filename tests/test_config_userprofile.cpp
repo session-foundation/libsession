@@ -41,7 +41,43 @@ struct UserProfileTester {
     static int64_t get_raw_profile_updated_value(const session::config::UserProfile& profile) {
         return profile.data["t"].integer_or(0);
     }
+
+    // The url a client that does not read `B` shows: the re-upload whenever `T > t`.
+    static std::string legacy_pic_url(const session::config::UserProfile& profile) {
+        bool reupload = profile.data["T"].integer_or(0) > profile.data["t"].integer_or(0);
+        return std::string{profile.data[reupload ? "P" : "p"].string_view_or("")};
+    }
+
+    static std::string raw_reupload_source(const session::config::UserProfile& profile) {
+        return std::string{profile.data["B"].string_view_or("")};
+    }
+
+    static void set_raw_reupload_source(session::config::UserProfile& profile, std::string b) {
+        profile.data["B"] = std::move(b);
+    }
 };
+
+session::config::profile_pic test_pic(std::string url, unsigned char k) {
+    return {std::move(url), std::vector<std::byte>(32, std::byte{k})};
+}
+
+// Pushes what each of two devices holds and merges it into the other, as each polling the
+// account's swarm would.
+void exchange(session::config::UserProfile& a, session::config::UserProfile& b) {
+    static int n = 0;
+    n++;
+    auto [seqno_a, push_a, obs_a] = a.push();
+    auto [seqno_b, push_b, obs_b] = b.push();
+    REQUIRE(push_a.size() == 1);
+    REQUIRE(push_b.size() == 1);
+    auto hash_a = "hash{}a"_format(n), hash_b = "hash{}b"_format(n);
+    a.confirm_pushed(seqno_a, {hash_a});
+    b.confirm_pushed(seqno_b, {hash_b});
+    std::vector<std::pair<std::string, std::span<const std::byte>>> to_a{{hash_b, push_b[0]}},
+            to_b{{hash_a, push_a[0]}};
+    a.merge(to_a);
+    b.merge(to_b);
+}
 }  // namespace
 
 TEST_CASE("UserProfile", "[config][user_profile]") {
@@ -859,5 +895,114 @@ TEST_CASE("UserProfile picks the newer of t/T across units", "[config][user_prof
         loaded.set_name("Zoidberg");
         CHECK(loaded.data["T"].integer_or(0) == epoch_seconds(older) * 1'000'000);
         CHECK(loaded.get_profile_updated() > newer);
+    }
+}
+
+TEST_CASE("UserProfile: a re-upload of a replaced picture does not win", "[config][user_profile]") {
+    const auto seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hex_b;
+    session::config::UserProfile a{seed, std::nullopt}, b{seed, std::nullopt};
+    ScopedClockOffset clock{0s};
+
+    auto first = test_pic("http://example.com/first", 1);
+    auto first_again = test_pic("http://example.com/first-again", 1);
+    auto second = test_pic("http://example.com/second", 2);
+    a.set_profile_pic(first);
+    exchange(a, b);
+    REQUIRE(b.get_profile_pic().url == first.url);
+
+    SECTION("a new picture set while another device re-uploads the old one") {
+        clock.advance(10s);
+        a.set_profile_pic(second);
+        // The other device has not seen it, and its re-upload finishes later.
+        clock.advance(10s);
+        b.set_reupload_profile_pic(first_again);
+        exchange(a, b);
+
+        CHECK(a.get_profile_pic().url == second.url);
+        CHECK(b.get_profile_pic().url == second.url);
+        // Until settled, a client that does not read `B` would show the old picture.
+        CHECK(UserProfileTester::legacy_pic_url(a) == first_again.url);
+
+        SECTION("settled after the merge") {
+            clock.advance(1s);
+            CHECK(a.settle_profile_pic());
+            CHECK_FALSE(a.settle_profile_pic());
+            CHECK(UserProfileTester::legacy_pic_url(a) == second.url);
+            // Each settles after every merge, as a client does.  Two pushes at one seqno merge in
+            // an order their hashes decide, so a restamp can lose to the other device's older `t`
+            // and has to be made again; once both have settled, either `t` will do.
+            for (int round = 0; round < 2; round++) {
+                exchange(a, b);
+                a.settle_profile_pic();
+                b.settle_profile_pic();
+            }
+            exchange(a, b);
+            for (auto* p : {&a, &b}) {
+                CHECK(p->get_profile_pic().url == second.url);
+                CHECK(UserProfileTester::legacy_pic_url(*p) == second.url);
+                CHECK_FALSE(p->settle_profile_pic());
+            }
+        }
+
+        SECTION("settled by any other profile change") {
+            clock.advance(1s);
+            a.set_name("Fry");
+            CHECK(a.get_profile_pic().url == second.url);
+            CHECK(UserProfileTester::legacy_pic_url(a) == second.url);
+            CHECK_FALSE(a.settle_profile_pic());
+        }
+    }
+
+    SECTION("a removal while another device re-uploads") {
+        clock.advance(10s);
+        a.set_profile_pic(session::config::profile_pic{});
+        clock.advance(10s);
+        b.set_reupload_profile_pic(first_again);
+        exchange(a, b);
+
+        CHECK(a.get_profile_pic().empty());
+        CHECK(b.get_profile_pic().empty());
+        clock.advance(1s);
+        a.settle_profile_pic();
+        CHECK(UserProfileTester::legacy_pic_url(a).empty());
+    }
+
+    SECTION("a re-upload of the current picture wins as before") {
+        clock.advance(10s);
+        b.set_reupload_profile_pic(first_again);
+        exchange(a, b);
+        CHECK(a.get_profile_pic().url == first_again.url);
+        CHECK(UserProfileTester::legacy_pic_url(a) == first_again.url);
+        CHECK_FALSE(a.settle_profile_pic());
+
+        SECTION("and a profile change keeps it, with `B` moving along") {
+            // A picture set on the other device, then, before that is seen here, a name change
+            // here: the change moves `T` past the new picture's `t`, and `B` with it, so the
+            // re-upload is still known to copy the picture the new one replaced.
+            clock.advance(10s);
+            b.set_profile_pic(second);
+            clock.advance(10s);
+            a.set_name("Leela");
+            CHECK(a.get_profile_pic().url == first_again.url);
+            CHECK_FALSE(a.settle_profile_pic());
+
+            exchange(a, b);
+            CHECK(a.get_profile_pic().url == second.url);
+            CHECK(b.get_profile_pic().url == second.url);
+        }
+
+        SECTION("and a client that does not write `B` re-uploading leaves it describing ours") {
+            clock.advance(10s);
+            a.set_profile_pic(second);
+            auto earlier = UserProfileTester::raw_reupload_source(a);
+            REQUIRE_FALSE(earlier.empty());
+            clock.advance(10s);
+            auto second_again = test_pic("http://example.com/second-again", 2);
+            a.set_reupload_profile_pic(second_again);
+            UserProfileTester::set_raw_reupload_source(a, earlier);
+
+            CHECK(a.get_profile_pic().url == second_again.url);
+            CHECK_FALSE(a.settle_profile_pic());
+        }
     }
 }

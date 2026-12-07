@@ -135,6 +135,7 @@ add_subdirectory(mnemonics)
 # design: core neither knows nor links this.
 add_libsession_util_library(client
     client/client.cpp
+    client/content_type_sql.cpp
     client/conversation.cpp
     client/download_cache.cpp
     client/conversation_id.cpp
@@ -146,6 +147,7 @@ target_link_libraries(
     PUBLIC
     core
     PRIVATE
+    image
     libsession::protos
 )
 
@@ -241,8 +243,12 @@ target_link_libraries(core PUBLIC network)
 add_libsession_util_library(image
     image/jpeg_encode.cpp
     image/probe.cpp
+    image/profile_picture.cpp
     image/source.cpp
     image/thumbhash.cpp
+    image/rendition.cpp
+    image/sendable.cpp
+    image/thumbnail.cpp
     image/vips.cpp
 )
 target_link_libraries(image
@@ -252,6 +258,9 @@ target_link_libraries(image
     PRIVATE
     sessiondep::vips
     sessiondep::libheif
+    # jpegli's include directory comes first and holds its own <jpeglib.h>, so no source in this
+    # library may use libjpeg(-turbo) directly; only libvips, compiled elsewhere, does.
+    sessiondep::jpegli
 )
 if(APPLE)
     # HEIC decodes through ImageIO, since we ship no HEVC decoder.
@@ -261,11 +270,23 @@ if(APPLE)
 else()
     target_sources(image PRIVATE image/platform_none.cpp)
 endif()
-if(SESSION_ENABLE_JPEGLI)
-    # jpegli's include directory comes first and holds its own <jpeglib.h>, so no source in this
-    # library may use libjpeg(-turbo) directly; only libvips, compiled elsewhere, does.
-    target_link_libraries(image PRIVATE sessiondep::jpegli)
-    target_compile_definitions(image PRIVATE SESSION_ENABLE_JPEGLI)
+
+# Push notification handling, on top of client.  Optional because only mobile clients receive
+# pushes.
+if(ENABLE_PUSH)
+    add_libsession_util_library(push
+        push/notifications.cpp
+        push/decision.cpp
+        push/payload.cpp
+        push/subscription.cpp
+    )
+    target_link_libraries(
+        push
+        PUBLIC
+        client
+        PRIVATE
+        nlohmann_json::nlohmann_json
+    )
 endif()
 
 if(WARNINGS_AS_ERRORS AND NOT USE_LTO AND CMAKE_C_COMPILER_ID STREQUAL "GNU" AND CMAKE_C_COMPILER_VERSION MATCHES "^11\\.")

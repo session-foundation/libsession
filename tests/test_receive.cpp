@@ -5,6 +5,7 @@
 #include <nlohmann/json.hpp>
 #include <session/core.hpp>
 #include <session/network/session_network.hpp>
+#include <thread>
 
 #include "test_helper.hpp"
 
@@ -226,6 +227,53 @@ TEST_CASE(
     }
 }
 
+TEST_CASE("Receive: a one-shot Core never starts receiving", "[core][retrieve]") {
+    TempCore core{core::one_shot{}};
+    CHECK(core->one_shot());
+    // Attached as an application attaches one, which an ordinary Core starts receiving on.
+    auto net = std::make_unique<MockNetwork>(network::config::Config{});
+    auto* mock_net = net.get();
+    mock_net->core = &*core;
+    core->set_network(std::move(net));
+
+    // Short enough that an ordinary Core would have retrieved several times over.
+    core->set_retrieve_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+
+    CHECK(std::ranges::none_of(mock_net->sent_requests, [](const MockNetwork::SentRequest& r) {
+        return r.request.endpoint == "batch";
+    }));
+}
+
+TEST_CASE(
+        "Receive: nothing is retrieved while receiving is paused, and resuming retrieves at once",
+        "[core][retrieve]") {
+    TempCore core;
+    auto* mock_net = attach_mock_network(*core);
+    auto retrieves = [&] {
+        return std::ranges::count_if(
+                mock_net->sent_requests,
+                [](const MockNetwork::SentRequest& r) { return r.request.endpoint == "batch"; });
+    };
+
+    core->set_receiving(false);
+    TestHelper::drain(*core);
+    mock_net->sent_requests.clear();
+
+    // Short enough that a Core still receiving would have retrieved several times over.
+    core->set_retrieve_interval(10ms);
+    std::this_thread::sleep_for(150ms);
+    TestHelper::drain(*core);
+    CHECK(retrieves() == 0);
+
+    // Not a whole interval later: the app is back and wants what arrived meanwhile.
+    core->set_retrieve_interval(1h);
+    core->set_receiving(true);
+    TestHelper::drain(*core);
+    CHECK(retrieves() == 1);
+}
+
 TEST_CASE("Receive: the sync cursor advances only after the batch is handled", "[core][retrieve]") {
     // Attached below, once there is a Core to own it; the callback that reads it does not run
     // until then either.
@@ -297,10 +345,11 @@ static void set_more(
 TEST_CASE(
         "Receive: a truncated namespace is continued before it is reported final",
         "[core][retrieve]") {
-    int calls = 0;
+    int calls = 0, polled = 0;
     core::callbacks cbs;
     cbs.device_link_request =
             [&](int, const core::device::Info&, std::span<const std::string_view>) { calls++; };
+    cbs.polled = [&] { polled++; };
 
     TempCore core{cbs};
     auto* mock_net = attach_mock_network(*core);
@@ -328,8 +377,10 @@ TEST_CASE(
     reply(true, false, 200, {}, resp.dump());
     TestHelper::drain(*core);
 
-    // The request is stored, but the batch was not final, so nothing has been reported yet.
+    // The request is stored, but the batch was not final, so nothing has been reported yet --
+    // and the poll is not over, so it has not said so either.
     CHECK(calls == 0);
+    CHECK(polled == 0);
 
     REQUIRE(mock_net->sent_requests.size() == 2);
     auto second = *mock_net->sent_requests[1].request.body;
@@ -343,6 +394,7 @@ TEST_CASE(
     TestHelper::drain(*core);
 
     CHECK(calls == 1);
+    CHECK(polled == 1);
 }
 
 TEST_CASE("Receive: `more` with nothing returned does not continue", "[core][retrieve]") {
