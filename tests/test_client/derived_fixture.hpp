@@ -91,7 +91,10 @@ inline std::pair<int, int> jpeg_size(const std::vector<std::byte>& jpeg) {
     return size;
 }
 
-inline bool eventually(const std::function<bool()>& done, std::chrono::milliseconds timeout = 20s) {
+// The default is generous because the cross-architecture CI runs this under emulation, where
+// decoding and encoding a large picture takes tens of times longer than native.
+inline bool eventually(
+        const std::function<bool()>& done, std::chrono::milliseconds timeout = 2min) {
     auto until = std::chrono::steady_clock::now() + timeout;
     while (!done()) {
         if (std::chrono::steady_clock::now() > until)
