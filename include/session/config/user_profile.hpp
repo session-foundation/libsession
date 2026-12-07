@@ -205,6 +205,8 @@ class UserProfile : public ConfigBase {
     /// clients that do not read `B` would still show the re-upload; restamping `t` makes the
     /// picture set the newer of the two for them too.  Does nothing otherwise.  For after a merge.
     ///
+    /// Inputs: None
+    ///
     /// Outputs:
     /// - `bool` -- whether anything changed.
     bool settle_profile_pic();
