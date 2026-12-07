@@ -114,12 +114,23 @@ target_link_libraries(test_libs INTERFACE
     # test_session_encrypt uses session::mlkem768 directly.
     session-router::core)
 
-target_link_libraries(test_libs INTERFACE
-    libsession::network
-    libsession::image
-    # The image tests inspect libvips and libheif directly to confirm what libsession::image did.
-    sessiondep::vips
-    sessiondep::libheif)
+target_link_libraries(test_libs INTERFACE libsession::network libsession::image)
+# The image tests inspect libvips and libheif directly to confirm what libsession::image did.  They
+# are static archives, and GLib under libvips registers its types from a constructor: a shared
+# libsession::image already carries them (and exports them), so linking them again here would load
+# a second GLib whose constructor runs into the first one's symbols and aborts.  The tests then use
+# the copy inside libsession::image and take only the headers.
+get_target_property(image_lib_type libsession::image TYPE)
+if(image_lib_type STREQUAL "SHARED_LIBRARY")
+    foreach(dep sessiondep::vips sessiondep::libheif)
+        target_include_directories(test_libs INTERFACE
+            $<TARGET_PROPERTY:${dep},INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(test_libs INTERFACE
+            $<TARGET_PROPERTY:${dep},INTERFACE_COMPILE_DEFINITIONS>)
+    endforeach()
+else()
+    target_link_libraries(test_libs INTERFACE sessiondep::vips sessiondep::libheif)
+endif()
 if(APPLE)
     # The platform tests encode their own HEIC fixtures with ImageIO.  libsession::image links these
     # privately, which reaches us only when it is a static library.
