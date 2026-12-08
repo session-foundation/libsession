@@ -4,7 +4,9 @@
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 #include <session/core.hpp>
+#include <session/crypto/ed25519.hpp>
 #include <session/network/session_network.hpp>
+#include <session/session_encrypt.hpp>
 
 #include "test_helper.hpp"
 
@@ -400,4 +402,264 @@ TEST_CASE("Receive: nothing is retrieved while a subscription is held", "[core][
     // ...and from then on that member pushes, so starting to receive sends nothing.
     TestHelper::start_receiving(*core);
     CHECK(mock_net->sent_requests.size() == 4);
+}
+
+// A batch response shaped to the request, carrying the given (data, hash) messages in the result
+// for each namespace that has some and nothing in the rest.
+using Answer = std::map<int16_t, std::vector<std::pair<std::vector<std::byte>, std::string>>>;
+static nlohmann::json make_batch_response(
+        std::span<const std::byte> request_body, const Answer& answer) {
+    auto batch = parse_json(request_body);
+    auto results = nlohmann::json::array();
+    for (const auto& r : batch["requests"]) {
+        nlohmann::json body;
+        body["messages"] = nlohmann::json::array();
+        if (auto it = answer.find(r["params"]["namespace"].get<int16_t>()); it != answer.end())
+            for (const auto& [data, hash] : it->second)
+                body["messages"].push_back({{"data", oxenc::to_base64(data)}, {"hash", hash}});
+        results.push_back({{"code", 200}, {"body", std::move(body)}});
+    }
+    return nlohmann::json{{"results", std::move(results)}};
+}
+
+// A v2 one-to-one message to `core`'s account, for its active account key.
+static std::vector<std::byte> dm_to(core::Core& core, const b64& sender_sk, std::string_view body) {
+    auto [x25519, mlkem768] = TestHelper::active_account_pubkeys(core);
+    b33 recipient;
+    std::ranges::copy(core.globals.session_id(), recipient.begin());
+    return encrypt_for_recipient_v2(
+            sender_sk, recipient, x25519, mlkem768, to_span(body), std::nullopt);
+}
+
+namespace {
+// A Core counting the one-to-one messages it receives, with `count` of them waiting on its swarm.
+struct DmReceiver {
+    int received = 0;
+    TempCore core;
+    MockNetwork* net;
+    Answer answer;
+
+    explicit DmReceiver(int count) : core{callbacks()} {
+        core->devices.active_account_keys();
+        b32 pk;
+        b64 sk;
+        ed25519::keypair(pk, sk);
+        for (int i = 0; i < count; i++)
+            answer[0].emplace_back(dm_to(*core, sk, "message"), "d" + std::to_string(i));
+        net = attach_mock_network(*core);
+        net->current_node.remote_pubkey[0] = std::byte{0x01};
+    }
+
+    core::callbacks callbacks() {
+        core::callbacks cbs;
+        cbs.message_received = [this](core::ReceivedMessage&&) { received++; };
+        return cbs;
+    }
+
+    std::optional<std::string> dm_cursor() {
+        return TestHelper::namespace_last_hash(*core, 0, net->current_node.remote_pubkey);
+    }
+};
+}  // namespace
+
+TEST_CASE(
+        "Receive: an answer's one-to-one messages are handled a slice at a time",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    // As short as it goes: every slice handles the least it can, two messages.
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto first = *r.net->sent_requests[0].request.body;
+    auto resp = make_batch_response(first, r.answer);
+    set_more(resp, first, 0);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true, false, 200, {}, resp.dump());
+
+    // Looked at between two slices, in one job: the loop goes on with the rest the moment it ends.
+    // The first slice ran as the answer arrived and the second before this, and each recorded the
+    // cursor for what it handled, so a slice dropped at shutdown resumes from there.  While they
+    // are being handled no other retrieve starts, so none fetches them again.
+    auto [received, cursor, slicing, sent] = TestHelper::on_loop(*r.core, [&] {
+        TestHelper::start_receiving(*r.core);
+        return std::tuple{
+                r.received,
+                r.dm_cursor(),
+                TestHelper::receiving_slices(*r.core),
+                r.net->sent_requests.size()};
+    });
+    CHECK(received == 4);
+    CHECK(cursor == "d3");
+    CHECK(slicing);
+    CHECK(sent == 1);
+
+    TestHelper::drain(*r.core);
+    CHECK(r.received == 10);
+    CHECK(r.dm_cursor() == "d9");
+
+    // The next round, for the namespace reporting more, goes out only after the last slice, from
+    // the cursor that slice left.
+    REQUIRE(r.net->sent_requests.size() == 2);
+    auto second = *r.net->sent_requests[1].request.body;
+    CHECK(namespaces_in(second) == std::vector<int16_t>{0});
+    CHECK(params_for(second, 0)["last_hash"] == "d9");
+}
+
+TEST_CASE(
+        "Receive: work queued while an answer is handled runs between its slices",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true,
+          false,
+          200,
+          {},
+          make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump());
+
+    // Queued behind the second slice only, not behind the whole answer.
+    CHECK(TestHelper::on_loop(*r.core, [&] { return r.received; }) == 4);
+
+    TestHelper::drain(*r.core);
+    CHECK(r.received == 10);
+    CHECK_FALSE(TestHelper::receiving_slices(*r.core));
+
+    // Done, so receiving goes on as before.
+    TestHelper::start_receiving(*r.core);
+    CHECK(r.net->sent_requests.size() == 2);
+}
+
+TEST_CASE(
+        "Receive: two answers handled at once both hold the next retrieve back",
+        "[core][retrieve]") {
+    DmReceiver r{10};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+    auto retrieves = [&r] {
+        return std::ranges::count_if(
+                r.net->sent_requests, [](const auto& s) { return s.request.endpoint == "batch"; });
+    };
+
+    // Two retrieves out at once, as when a subscription is confirmed while one is in flight and the
+    // confirmation sends its last.
+    TestHelper::start_receiving(*r.core);
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 2);
+    Answer shorter;
+    shorter[0].assign(r.answer[0].begin(), r.answer[0].begin() + 4);
+    auto longer_reply = r.net->sent_requests[0].callback;
+    auto shorter_reply = r.net->sent_requests[1].callback;
+    auto longer_resp = make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump();
+    auto shorter_resp = make_batch_response(*r.net->sent_requests[1].request.body, shorter).dump();
+
+    // Both arrive in one job, so their slices take turns.  Looked at after the second round of
+    // them, the shorter is done and the longer is not, and a retrieve asked for then still waits.
+    int received = 0;
+    bool slicing = false;
+    std::ptrdiff_t before = 0, after = 0;
+    TestHelper::on_loop(*r.core, [&] {
+        longer_reply(true, false, 200, {}, longer_resp);
+        shorter_reply(true, false, 200, {}, shorter_resp);
+        r.core->call_soon([&] {
+            received = r.received;
+            slicing = TestHelper::receiving_slices(*r.core);
+            before = retrieves();
+            TestHelper::start_receiving(*r.core);
+            after = retrieves();
+        });
+    });
+    TestHelper::drain(*r.core);
+    CHECK(received == 8);
+    CHECK(slicing);
+    CHECK(after == before);
+
+    // Once both are done, receiving goes on.
+    CHECK(r.received == 14);
+    CHECK_FALSE(TestHelper::receiving_slices(*r.core));
+    before = retrieves();
+    TestHelper::start_receiving(*r.core);
+    CHECK(retrieves() == before + 1);
+}
+
+TEST_CASE("Receive: an answer's slices stop when Core goes away", "[core][retrieve]") {
+    DmReceiver r{1000};
+    TestHelper::set_receive_slice_budget(*r.core, std::chrono::microseconds{1});
+
+    TestHelper::start_receiving(*r.core);
+    REQUIRE(r.net->sent_requests.size() == 1);
+    auto reply = r.net->sent_requests[0].callback;
+    reply(true,
+          false,
+          200,
+          {},
+          make_batch_response(*r.net->sent_requests[0].request.body, r.answer).dump());
+
+    // Destroyed with most of the answer still queued: the rest is dropped with the queue, not
+    // handled against a Core that is going away.
+    r.core.core.reset();
+    CHECK(r.received > 0);
+    CHECK(r.received < 1000);
+}
+
+TEST_CASE(
+        "Receive: a message for an account key that arrives in the same answer decrypts",
+        "[core][retrieve]") {
+    // Two copies of one device: the original goes on to rotate the account key, and the copy
+    // learns of the new key only from the device group message that announces it.
+    auto tmp = std::filesystem::temp_directory_path();
+    auto original = tmp / fmt::format("{}.db", random::unique_id("test_rotated", 7));
+    auto copy = tmp / fmt::format("{}.db", random::unique_id("test_rotated", 7));
+    {
+        core::Core c{original};
+        REQUIRE(c.devices.device_info(await).second);
+        c.devices.active_account_keys();
+    }
+    std::filesystem::copy_file(original, copy);
+
+    std::vector<std::byte> group, dm;
+    {
+        core::Core c{original};
+        c.devices.rotate_account_keys();
+        group = TestHelper::on_loop(c, [&] {
+                    return c.devices.build_device_group_message();
+                }).message;
+        b32 pk;
+        b64 sk;
+        ed25519::keypair(pk, sk);
+        dm = dm_to(c, sk, "for the new key");
+    }
+
+    int received = 0;
+    std::vector<core::MessageDecryptFailure> failures;
+    core::callbacks cbs;
+    cbs.message_received = [&](core::ReceivedMessage&&) { received++; };
+    cbs.message_decrypt_failed = [&](const core::SwarmMessage&, core::MessageDecryptFailure f) {
+        failures.push_back(f);
+    };
+    {
+        core::Core c{copy, cbs};
+        auto* net = attach_mock_network(c);
+        TestHelper::start_receiving(c);
+        REQUIRE(net->sent_requests.size() == 1);
+        auto reply = net->sent_requests[0].callback;
+        reply(true,
+              false,
+              200,
+              {},
+              make_batch_response(
+                      *net->sent_requests[0].request.body,
+                      {{21, {{group, "g1"}}}, {0, {{dm, "d1"}}}})
+                      .dump());
+        TestHelper::drain(c);
+    }
+
+    CHECK(failures.empty());
+    CHECK(received == 1);
+
+    std::error_code ec;
+    std::filesystem::remove(original, ec);
+    std::filesystem::remove(copy, ec);
 }

@@ -9,6 +9,7 @@
 #include <sodium/core.h>
 
 #include <cassert>
+#include <functional>
 #include <nlohmann/json.hpp>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
@@ -26,6 +27,7 @@
 #include <session/session_protocol.hpp>
 #include <session/util.hpp>
 #include <session/xed25519.hpp>
+#include <span>
 #include <unordered_set>
 
 #include "core/swarm_request.hpp"
@@ -235,15 +237,17 @@ void Core::set_retrieve_interval(std::chrono::milliseconds interval) {
 // another one's depend on has to come first.  The configs lead because a message arriving in the
 // same retrieve may be from a contact those configs are what tells us about; among themselves,
 // ConvoInfoVolatile comes last because it refers to conversations that Contacts and UserGroups
-// are what establish.
+// are what establish.  The one-to-one messages come last of all, after the device group that
+// brings the account keys they may be encrypted for: an old key is kept for longer than a message
+// lives, so every message either side of a rotation decrypts once the keys are in.
 static constexpr std::array RECEIVE_NAMESPACES = {
         config::Namespace::UserProfile,
         config::Namespace::Contacts,
         config::Namespace::UserGroups,
         config::Namespace::ConvoInfoVolatile,
-        config::Namespace::Default,
         config::Namespace::Devices,
-        config::Namespace::AccountPubkeys};
+        config::Namespace::AccountPubkeys,
+        config::Namespace::Default};
 
 // Ceiling on continuation rounds within one retrieve.  A well-behaved node exhausts a namespace in
 // far fewer; this exists so that a node whose `more` never goes false cannot keep a retrieve going
@@ -589,6 +593,15 @@ void Core::_start_receiving() {
         return;
     }
 
+    if (_receiving_slices > 0) {
+        if (std::chrono::steady_clock::now() - _receiving_slices_since < RECEIVING_SLICES_STALE) {
+            log::debug(cat, "Not retrieving: the last answer's messages are still being handled");
+            return;
+        }
+        log::error(cat, "Retrieving again: the last answer's messages stopped being handled");
+        _receiving_slices = 0;
+    }
+
     log::debug(cat, "Retrieving from swarm for {}", globals.session_id_hex());
     _send_retrieve({RECEIVE_NAMESPACES.begin(), RECEIVE_NAMESPACES.end()}, 0, std::nullopt);
 }
@@ -891,6 +904,10 @@ void Core::_record_swarm_cursor(
     auto ns_val = static_cast<int16_t>(ns);
     auto conn = db.conn();
 
+    // One transaction for the lot: each statement would otherwise commit on its own, and a retrieve
+    // answer can carry a thousand hashes.
+    auto tx = conn.begin_immediate();
+
     // Every hash goes in, not just the ones that produced something we kept: the cursor is a
     // position in what this node returned, so leaving out what we ignored would park it behind
     // those and fetch them again on every retrieve.  Insertion order is the order the node returned
@@ -935,7 +952,69 @@ DELETE FROM swarm_hashes
             ns_val,
             node_id,
             SWARM_HASH_HISTORY);
+
+    tx.commit();
 }
+
+namespace {
+
+    /// Items handed over a slice at a time, by `handle_in_slices`.  Which items, how each is
+    /// handled and what a slice leaves behind belong to whoever started the run; the slicing is the
+    /// same for all of them.
+    template <typename T>
+    struct SliceRun {
+        /// Must stay valid until `done` has run: the callbacks own whatever it points into.
+        std::span<const T> items;
+        /// Handles some of `items`; `last` when they are the run's last.
+        std::function<void(std::span<const T> some, bool last)> handle;
+        /// After each slice, with everything that slice handled: records how far the run got, so
+        /// that one dropped between slices resumes after the last rather than handling it again.
+        std::function<void(std::span<const T> slice)> after_slice;
+        /// Once the run ends.  `finished` is false when a slice threw, leaving the rest unhandled.
+        std::function<void(bool finished)> done;
+        /// The first item not handled yet.
+        size_t next = 0;
+    };
+
+    /// Handles `run` a slice at a time: as many items as fit in `budget`, at least two, then the
+    /// rest goes to the back of `jq`, so that work queued meanwhile runs between slices.  A budget
+    /// of zero handles them all in one go.
+    template <typename T>
+    void handle_in_slices(
+            quic::JobQueue& jq,
+            std::chrono::microseconds budget,
+            std::shared_ptr<SliceRun<T>> run) {
+        const auto& items = run->items;
+        auto started = std::chrono::steady_clock::now();
+        auto begin = run->next;
+        try {
+            // Handed over two at a time, so that the clock is read between them: handling a message
+            // costs a decryption and a write, a few milliseconds each on a phone in the background.
+            constexpr size_t AT_ONCE = 2;
+            do {
+                auto n = budget.count() <= 0 ? items.size() - run->next
+                                             : std::min(AT_ONCE, items.size() - run->next);
+                auto last = run->next + n == items.size();
+                run->handle(items.subspan(run->next, n), last);
+                run->next += n;
+            } while (run->next < items.size() &&
+                     std::chrono::steady_clock::now() - started < budget);
+
+            run->after_slice(items.subspan(begin, run->next - begin));
+        } catch (const std::exception& e) {
+            log::warning(cat, "Failed to handle a slice of received messages: {}", e.what());
+            run->done(false);
+            return;
+        }
+
+        if (run->next < items.size()) {
+            jq.call_soon([&jq, budget, run] { handle_in_slices(jq, budget, run); });
+            return;
+        }
+        run->done(true);
+    }
+
+}  // namespace
 
 void Core::_handle_retrieve_response(
         network::service_node node,
@@ -948,6 +1027,10 @@ void Core::_handle_retrieve_response(
     // Namespaces the node says it has more of, to continue in another round.  Collected rather than
     // continued in place because the cursor each one resumes from is written below.
     std::vector<config::Namespace> unfinished;
+
+    // The one-to-one messages, handled after everything else in the answer and in slices: an answer
+    // can hold more of them than should run as one job.
+    std::optional<retrieved_namespace> dms;
 
     try {
         auto json = nlohmann::json::parse(body);
@@ -970,6 +1053,11 @@ void Core::_handle_retrieve_response(
             if (!got)
                 continue;
 
+            if (ns == config::Namespace::Default) {
+                dms = std::move(got);
+                continue;
+            }
+
             const auto& swarm_messages = got->messages;
             receive_messages(swarm_messages, ns, !got->more);
             if (got->more)
@@ -982,6 +1070,40 @@ void Core::_handle_retrieve_response(
         return;
     }
 
+    if (!dms) {
+        _after_retrieve(std::move(node), std::move(unfinished), round);
+        return;
+    }
+
+    // Shared by the callbacks: the messages span into its decoded bytes.
+    auto got = std::make_shared<retrieved_namespace>(std::move(*dms));
+    auto run = std::make_shared<SliceRun<SwarmMessage>>();
+    run->items = got->messages;
+    run->handle = [this, got](std::span<const SwarmMessage> some, bool last) {
+        receive_messages(some, config::Namespace::Default, last && !got->more);
+    };
+    run->after_slice = [this, node_pubkey = sn_pubkey](std::span<const SwarmMessage> slice) {
+        _record_swarm_cursor(node_pubkey, config::Namespace::Default, slice);
+    };
+    run->done = [this, got, node = std::move(node), unfinished = std::move(unfinished), round](
+                        bool finished) mutable {
+        // Not below zero: a run that outlasted RECEIVING_SLICES_STALE was already written off.
+        if (_receiving_slices > 0)
+            --_receiving_slices;
+        if (!finished)
+            return;
+        if (got->more)
+            unfinished.push_back(config::Namespace::Default);
+        _after_retrieve(std::move(node), std::move(unfinished), round);
+    };
+
+    ++_receiving_slices;
+    _receiving_slices_since = std::chrono::steady_clock::now();
+    handle_in_slices(_jq, _receive_slice_budget, std::move(run));
+}
+
+void Core::_after_retrieve(
+        network::service_node node, std::vector<config::Namespace> unfinished, int round) {
     // Nothing reports more, so this node's namespaces are drained and its cursors are current --
     // which is exactly the state a subscription has to start from, or the gap between the last
     // retrieve and the subscription taking effect would be lost.
@@ -994,7 +1116,7 @@ void Core::_handle_retrieve_response(
         log::warning(
                 cat,
                 "Stopping retrieve from {} after {} rounds; {} namespace(s) still report more",
-                sn_pubkey.hex(),
+                node.remote_pubkey.hex(),
                 RETRIEVE_MAX_ROUNDS,
                 unfinished.size());
         return;
