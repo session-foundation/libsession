@@ -13,8 +13,10 @@ class Connection;
 }
 namespace oxen::quic {
 class Loop;
-class JobQueue;
 }  // namespace oxen::quic
+namespace session {
+class CountedJobQueue;
+}
 namespace session::core {
 
 namespace quic = oxen::quic;
@@ -70,7 +72,7 @@ namespace detail {
         // outstanding when it goes away, instead of letting those jobs run against components
         // that are already being destroyed.  Stopping the queue does not stop the loop, which
         // Core does not own exclusively once a Network is attached.
-        quic::JobQueue& jq();
+        CountedJobQueue& jq();
 
         // Puts `job` on that queue, running it inline if this already is the loop thread.
         //

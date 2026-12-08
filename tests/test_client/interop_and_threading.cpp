@@ -87,6 +87,38 @@ TEST_CASE("Client: Core is usable directly through the Client", "[client][callba
 
 // ── Threading ───────────────────────────────────────────────────────────────────────────────────
 
+TEST_CASE("Client: its own queue and its disk queue are counted with Core's", "[client]") {
+    TempClient c;
+    auto wait_until_dry = [&] {
+        auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (c->work_pending() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(1ms);
+        return !c->work_pending();
+    };
+    REQUIRE(wait_until_dry());
+
+    // A job held on each queue in turn shows in Core's count too.  Counted apart, work handed from
+    // one queue to another could fall between the reads of their counts.
+    for (bool disk : {false, true}) {
+        CAPTURE(disk);
+        std::promise<void> started, release;
+        auto released = release.get_future().share();
+        std::function<void()> job = [&started, released] {
+            started.set_value();
+            released.wait();
+        };
+        if (disk)
+            TestHelper::client_post_disk(*c, job);
+        else
+            TestHelper::client_call_soon(*c, job);
+        started.get_future().wait();
+        CHECK(c->work_pending());
+        CHECK(c->core.work_pending());
+        release.set_value();
+        CHECK(wait_until_dry());
+    }
+}
+
 TEST_CASE("Client: reads are safe while messages arrive on another thread", "[client][threads]") {
     // An application reads conversations and history from its UI thread while Core's loop thread
     // writes arriving messages.  Those are two connections from the shared pool against a WAL
