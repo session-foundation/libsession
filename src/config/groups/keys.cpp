@@ -12,9 +12,13 @@
 #include <sodium/randombytes.h>
 #include <sodium/utils.h>
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <stdexcept>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "../internal.hpp"
@@ -87,12 +91,26 @@ std::vector<unsigned char> Keys::make_dump() const {
     }
 
     {
-        // Raw bytes of the messages named in "A", so they can be re-stored verbatim if they expire
-        // from the swarm.  `key_msgs_` is a std::map, so this comes out in the sorted order bt_dict
-        // requires.  Old dumps simply won't have this key, and old code skips it.
-        auto msgs = d.append_dict("C");
-        for (const auto& [hash, data] : key_msgs_)
-            msgs.append(hash, to_string_view(data));
+        // Each body is written once, under the first hash that names it.  `key_msgs_` is sorted,
+        // so that is the lowest hash, and both dicts are written in the sorted order that bt_dict
+        // requires.
+        std::map<const std::vector<unsigned char>*, std::string_view> stored_under;
+        for (const auto& [hash, body] : key_msgs_)
+            stored_under.try_emplace(body.get(), hash);
+
+        {
+            auto msgs = d.append_dict("C");
+            for (const auto& [hash, body] : key_msgs_)
+                if (stored_under[body.get()] == hash)
+                    msgs.append(hash, to_string_view(*body));
+        }
+
+        if (stored_under.size() < key_msgs_.size()) {
+            auto aliases = d.append_dict("D");
+            for (const auto& [hash, body] : key_msgs_)
+                if (auto canonical = stored_under[body.get()]; canonical != hash)
+                    aliases.append(hash, canonical);
+        }
     }
 
     {
@@ -114,6 +132,9 @@ std::vector<unsigned char> Keys::make_dump() const {
         pending.append("k", to_string_view(pending_key_));
     }
 
+    if (retain_from_gen_ != std::numeric_limits<int64_t>::min())
+        d.append("R", retain_from_gen_);
+
     return to_vector(d.view());
 }
 
@@ -132,13 +153,22 @@ void Keys::load_dump(std::span<const unsigned char> dump) {
         throw config_value_error{"Invalid Keys dump: `active` not found"};
     }
 
-    // Optional: absent in dumps written before we retained message bytes, in which case we simply
-    // have hashes we cannot re-store.  Not an error.
+    // A dump written before message bytes were retained has no "C", and loading it leaves us with
+    // hashes we cannot re-store, which is expected rather than an error.
     if (d.skip_until("C")) {
         auto msgs = d.consume_dict_consumer();
         while (!msgs.is_finished()) {
             auto [hash, data] = msgs.next_string();
-            key_msgs_.emplace(hash, to_vector(data));
+            key_msgs_.emplace(
+                    hash, std::make_shared<const std::vector<unsigned char>>(to_vector(data)));
+        }
+    }
+    if (d.skip_until("D")) {
+        auto aliases = d.consume_dict_consumer();
+        while (!aliases.is_finished()) {
+            auto [hash, canonical] = aliases.next_string();
+            if (auto it = key_msgs_.find(canonical); it != key_msgs_.end())
+                key_msgs_.emplace(hash, it->second);
         }
     }
 
@@ -196,23 +226,124 @@ void Keys::load_dump(std::span<const unsigned char> dump) {
         std::memcpy(pending_key_.data(), pk.data(), pending_key_.size());
     }
 
-    // `key_msgs_` must never outlive the hashes in `active_msgs_`; enforce that on the way in too,
-    // so a hand-written or corrupted dump can't seed an entry that nothing will ever prune.  What
-    // we just pruned is still on disk, so the cleaned state has to be written back.
-    if (prune_key_msgs())
+    if (d.skip_until("R"))
+        retain_from_gen_ = d.consume_integer<int64_t>();
+
+    // This applies the retention rules to the loaded state.  Among other things, it drops bytes
+    // for a hash that is not active, which a hand-written or corrupted dump could contain and
+    // nothing else would remove.  Anything dropped here is still in the dump on disk, so a dump is
+    // flagged to write the cleaned state back.
+    if (enforce_retention())
         needs_dump_ = true;
 }
 
-bool Keys::prune_key_msgs() {
-    if (key_msgs_.empty())
+bool Keys::retain_message(std::string_view hash, std::span<const unsigned char> data) {
+    if (key_msgs_.contains(hash))
         return false;
-    // Views, not copies: `active_msgs_` owns these strings and outlives the lookup.
-    std::unordered_set<std::string_view> keep;
-    for (const auto& [gen, hashes] : active_msgs_)
-        keep.insert(hashes.begin(), hashes.end());
-    auto dropped =
-            std::erase_if(key_msgs_, [&](const auto& item) { return !keep.contains(item.first); });
-    return dropped > 0;
+    std::shared_ptr<const std::vector<unsigned char>> body;
+    for (const auto& [other_hash, other_body] : key_msgs_)
+        if (std::ranges::equal(*other_body, data)) {
+            body = other_body;
+            break;
+        }
+    if (!body)
+        body = std::make_shared<const std::vector<unsigned char>>(data.begin(), data.end());
+    key_msgs_.emplace(hash, std::move(body));
+    return true;
+}
+
+namespace {
+    // Returns the highest generation that names each active hash.  The views point into
+    // `active_msgs`, which must not be modified while the result is in use.
+    std::unordered_map<std::string_view, int64_t> highest_generation_by_hash(
+            const std::map<int64_t, std::unordered_set<std::string>>& active_msgs) {
+        std::unordered_map<std::string_view, int64_t> result;
+        // `active_msgs` is in ascending generation order, so the last write for a hash is its
+        // highest generation.
+        for (const auto& [gen, hashes] : active_msgs)
+            for (const auto& hash : hashes)
+                result[hash] = gen;
+        return result;
+    }
+}  // namespace
+
+int64_t Keys::retention_cutoff(bool* over_budget) const {
+    if (over_budget)
+        *over_budget = false;
+    if (keys_.empty())
+        return std::numeric_limits<int64_t>::max();
+
+    const auto newest_gen = keys_.back().generation;
+    const auto newest_ts = keys_.back().timestamp;
+
+    // A body named by hashes in several generations is counted once, under the highest of them.
+    std::unordered_map<const std::vector<unsigned char>*, int64_t> body_gen;
+    for (const auto& [hash, gen] : highest_generation_by_hash(active_msgs_))
+        if (auto it = key_msgs_.find(hash); it != key_msgs_.end()) {
+            auto [entry, inserted] = body_gen.try_emplace(it->second.get(), gen);
+            if (!inserted)
+                entry->second = std::max(entry->second, gen);
+        }
+    std::map<int64_t, size_t> bytes_by_gen;
+    for (const auto& [body, gen] : body_gen)
+        bytes_by_gen[gen] += body->size();
+
+    // This walks the older generations from the newest down and stops at the first one that is
+    // outside the window or that would take the total over budget.  Every generation below that
+    // one is dropped too.  Lower generations were normally replaced earlier and so are outside the
+    // window as well, and the budget drops the oldest generations first.
+    int64_t cutoff = newest_gen;
+    size_t kept = 0;
+    for (auto it = active_msgs_.rbegin(); it != active_msgs_.rend(); ++it) {
+        const auto gen = it->first;
+        if (gen >= newest_gen)
+            continue;
+        // `gen` was replaced when the first key of a later generation arrived.  There is always
+        // one, because `gen` is below the newest key's generation.
+        auto replacement =
+                std::upper_bound(keys_.begin(), keys_.end(), gen, [](int64_t g, const key_info& k) {
+                    return g < k.generation;
+                });
+        if (replacement->timestamp + RETAIN_WINDOW < newest_ts)
+            break;
+        if (auto b = bytes_by_gen.find(gen); b != bytes_by_gen.end())
+            kept += b->second;
+        if (kept > RETAIN_BUDGET) {
+            if (over_budget)
+                *over_budget = true;
+            break;
+        }
+        cutoff = gen;
+    }
+    return std::max(cutoff, retain_from_gen_);
+}
+
+bool Keys::enforce_retention() {
+    bool over_budget = false;
+    const auto cutoff = retention_cutoff(&over_budget);
+    bool raised = false;
+    if (over_budget && cutoff > retain_from_gen_) {
+        retain_from_gen_ = cutoff;
+        raised = true;
+    }
+    if (key_msgs_.empty())
+        return raised;
+    const auto hash_gen = highest_generation_by_hash(active_msgs_);
+
+    std::unordered_map<const std::vector<unsigned char>*, int64_t> body_gen;
+    for (const auto& [hash, body] : key_msgs_)
+        if (auto it = hash_gen.find(hash); it != hash_gen.end()) {
+            auto [entry, inserted] = body_gen.try_emplace(body.get(), it->second);
+            if (!inserted)
+                entry->second = std::max(entry->second, it->second);
+        }
+
+    auto dropped = std::erase_if(key_msgs_, [&](const auto& item) {
+        if (!hash_gen.contains(item.first))
+            return true;
+        return body_gen.at(item.second.get()) < cutoff;
+    });
+    return raised || dropped > 0;
 }
 
 size_t Keys::size() const {
@@ -881,15 +1012,15 @@ void Keys::insert_key(
             });
     for (auto it = gen_begin; it != gen_end; ++it)
         if (it->key == new_key.key) {
-            // We already have this key, but this may be a *different* message carrying it (the
-            // same key can arrive again under another hash), in which case we want to renew and be
-            // able to re-store this copy too.  Flag a dump only when something actually changed,
-            // so re-loading a message we already know stays free.
+            // We already hold this key, but the message may still be new to us.  A supplemental
+            // carries keys we already hold, and the same body can arrive under a second hash.  The
+            // message's hash needs renewing and its bytes may need re-storing, so both are
+            // recorded.  A dump is flagged only when a new hash or new bytes were recorded, so that
+            // re-loading a message whose hash and bytes are both held costs nothing.
             bool new_hash = active_msgs_[new_key.generation].emplace(msg_hash).second;
-            auto key = std::string{msg_hash};
-            bool new_bytes = !key_msgs_.contains(key);
+            bool new_bytes = retain_message(msg_hash, msg_data);
             if (new_bytes)
-                key_msgs_.emplace(std::move(key), to_vector(msg_data));
+                enforce_retention();
             if (new_hash || new_bytes)
                 needs_dump_ = true;
             return;
@@ -904,10 +1035,10 @@ void Keys::insert_key(
         return;
 
     active_msgs_[new_key.generation].emplace(msg_hash);
-    // A supplemental carries every key in `keys_`, so one message reaches this once per generation
-    // it brought that we didn't already hold -- same hash, same bytes each time.
-    if (auto key = std::string{msg_hash}; !key_msgs_.contains(key))
-        key_msgs_.emplace(std::move(key), to_vector(msg_data));
+    // A supplemental carries every key in `keys_`, so one message reaches this once for each
+    // generation it brings that we did not already hold.  `retain_message()` keeps the first copy
+    // and ignores the others.
+    retain_message(msg_hash, msg_data);
     keys_.insert(it, std::move(new_key));
     remove_expired();
     needs_dump_ = true;
@@ -964,6 +1095,11 @@ bool Keys::load_key_message(
         Info& info,
         Members& members) {
 
+    // The dict consumer throws std::runtime_error for input that is not a dict, and a caller
+    // cannot tell that apart from other failures.  Checking the input here first makes it fail
+    // with config_parse_error instead.
+    if (data.size() < 2 || data[0] != 'd')
+        throw config_parse_error{"Key message is not a bencoded dict"};
     oxenc::bt_dict_consumer d{data};
 
     if (!_sign_pk || !verifier_)
@@ -1144,6 +1280,27 @@ bool Keys::load_key_message(
 
     verify_config_sig(d, verifier_);
 
+    // The signature covers the message only up to the "~" key, so neither the signature's length
+    // prefix nor anything after the dict is signed.  The parser also accepts a length prefix with
+    // leading zeros, such as "064:".  Without these checks, anyone able to store to the keys
+    // namespace could store any number of differently encoded copies of a valid message, each
+    // under its own hash, and every copy would be retained in full.  A message is therefore
+    // accepted only if the dict ends the buffer and the signature is encoded as "1:~64:"
+    // followed by the 64 signature bytes and the closing "e".
+    if (d.skip_until("~"))
+        d.consume_string_view();
+    try {
+        d.finish();
+    } catch (const oxenc::bt_deserialize_invalid&) {
+        throw config_value_error{"Key message has unexpected data after the signed dict"};
+    }
+    constexpr std::string_view signature_prefix = "1:~64:";
+    constexpr size_t signature_tail = signature_prefix.size() + 64 + 1;
+    if (data.size() < signature_tail ||
+        to_string_view(data.subspan(data.size() - signature_tail, signature_prefix.size())) !=
+                signature_prefix)
+        throw config_value_error{"Key message signature is not canonically encoded"};
+
     // If this is our pending config or this has a later generation than our pending config then
     // drop our pending status.
     if (admin() && !new_keys.empty() && !pending_key_config_.empty() &&
@@ -1161,16 +1318,16 @@ bool Keys::load_key_message(
         info.replace_keys(new_key_list, /*dirty=*/false);
         return true;
     } else if (max_gen) {
-        // A valid keys message that held no key for us — a supplemental aimed at other members,
-        // typically.  Still worth retaining: it is part of the generation, and a member who gets
-        // only some of a generation's messages doesn't get the key.
+        // This is a valid keys message with no key for us, typically a supplemental addressed to
+        // other members.  It is retained anyway, so that this device can re-store it for the
+        // members it is addressed to.
         active_msgs_[*max_gen].emplace(hash);
-        // Same hash means same ciphertext (the storage server derives one from the other) so a
+        // The storage server guarantees that identical hashes mean identical message bodies, so a
         // re-delivery brings bytes we already hold, and the first copy is kept.
-        if (auto key = std::string{hash}; !key_msgs_.contains(key))
-            key_msgs_.emplace(std::move(key), to_vector(data));
+        retain_message(hash, data);
         remove_expired();
-        // Unconditional: `remove_expired()` above can prune without flagging a dump of its own.
+        // A dump is flagged here even when nothing new was retained, because `remove_expired()`
+        // above can prune entries without setting `needs_dump_` itself.
         needs_dump_ = true;
     }
 
@@ -1186,16 +1343,51 @@ std::unordered_set<std::string> Keys::active_hashes() const {
 
 std::map<std::string, std::span<const unsigned char>> Keys::active_key_messages() const {
     std::map<std::string, std::span<const unsigned char>> msgs;
-    for (const auto& [hash, data] : key_msgs_)
-        msgs.emplace(hash, std::span<const unsigned char>{data.data(), data.size()});
+    for (const auto& [hash, body] : key_msgs_)
+        msgs.emplace(hash, std::span<const unsigned char>{body->data(), body->size()});
     return msgs;
 }
 
 std::optional<std::span<const unsigned char>> Keys::active_key_message(
         std::string_view msg_hash) const {
-    if (auto it = key_msgs_.find(std::string{msg_hash}); it != key_msgs_.end())
-        return std::span<const unsigned char>{it->second.data(), it->second.size()};
+    if (auto it = key_msgs_.find(msg_hash); it != key_msgs_.end())
+        return std::span<const unsigned char>{it->second->data(), it->second->size()};
     return std::nullopt;
+}
+
+bool Keys::replace_message_hash(std::string_view stored_hash, std::string_view returned_hash) {
+    if (stored_hash == returned_hash || returned_hash.empty())
+        return false;
+
+    const std::string stored{stored_hash};
+    bool found = false;
+    for (auto& [gen, hashes] : active_msgs_)
+        if (hashes.erase(stored)) {
+            hashes.emplace(returned_hash);
+            found = true;
+        }
+    if (!found)
+        return false;
+
+    // The bytes are moved to the new hash in one step, so there is no moment when the message is
+    // held under neither hash.  `try_emplace` keeps an existing entry for `returned_hash`, which
+    // is there when a poll delivered that hash first.
+    if (auto it = key_msgs_.find(stored_hash); it != key_msgs_.end()) {
+        auto body = std::move(it->second);
+        key_msgs_.erase(it);
+        key_msgs_.try_emplace(std::string{returned_hash}, std::move(body));
+    }
+    needs_dump_ = true;
+    return true;
+}
+
+std::unordered_set<std::string> Keys::unretained_hashes() const {
+    std::unordered_set<std::string> result;
+    const auto cutoff = retention_cutoff();
+    for (const auto& [hash, gen] : highest_generation_by_hash(active_msgs_))
+        if (gen < cutoff && !key_msgs_.contains(hash))
+            result.emplace(hash);
+    return result;
 }
 
 void Keys::remove_expired() {
@@ -1236,33 +1428,20 @@ void Keys::remove_expired() {
     }
 
     // Drop any active message hashes for generations we are no longer keeping around
-    bool dropped_hashes = false;
-    if (!keys_.empty()) {
-        auto keep_from = active_msgs_.lower_bound(keys_.front().generation);
-        dropped_hashes = keep_from != active_msgs_.begin();
-        active_msgs_.erase(active_msgs_.begin(), keep_from);
-    } else {
+    if (!keys_.empty())
+        active_msgs_.erase(
+                active_msgs_.begin(), active_msgs_.lower_bound(keys_.front().generation));
+    else
         // Keys is empty, which means we aren't keep *any* keys around (or they are all invalid or
         // something) and so it isn't really up to us to keep them alive, since that's a history of
         // the group we apparently don't have access to.
-        dropped_hashes = !active_msgs_.empty();
         active_msgs_.clear();
-    }
 
-    // Retained message bytes follow the hashes exactly, for both of the above branches, so they
-    // expire on the same schedule as the keys; without this an expired generation's bytes would sit
-    // on disk forever.
-    //
-    // Note what that does and does not bound: it bounds the WINDOW, not the size within it.  Every
-    // rekey and every supplemental inside KEY_EXPIRY is held verbatim, and a full rekey message is
-    // 177 + 48*N bytes for N members rounded up to a multiple of MESSAGE_KEY_MULTIPLE (see the
-    // arithmetic in keys.hpp), so a large group that rekeys often can carry a sizeable dump.
-    // Bounded and predictable, not necessarily small.
-    //
-    // Every path that adds bytes adds the hash too, so nothing can be orphaned unless a hash was
-    // just dropped -- which is the uncommon case, and this runs on every message load.
-    if (dropped_hashes)
-        prune_key_msgs();
+    // Retained bytes are dropped with their hashes, and older generations are further limited by
+    // `RETAIN_WINDOW` and `RETAIN_BUDGET`.  A newer key can move an older generation out of the
+    // window without any hash being dropped, so this runs on every call, not only when hashes
+    // were dropped above.
+    enforce_retention();
 }
 
 bool Keys::needs_rekey() const {
@@ -1571,6 +1750,16 @@ LIBSESSION_C_API bool groups_keys_active_message(
         return true;
     }
     return false;
+}
+
+LIBSESSION_C_API bool groups_keys_replace_message_hash(
+        config_group_keys* conf, const char* stored_hash, const char* returned_hash) {
+    assert(stored_hash && returned_hash);
+    return unbox(conf).replace_message_hash(stored_hash, returned_hash);
+}
+
+LIBSESSION_C_API config_string_list* groups_keys_unretained_hashes(const config_group_keys* conf) {
+    return make_string_list(unbox(conf).unretained_hashes());
 }
 
 LIBSESSION_C_API bool groups_keys_needs_rekey(const config_group_keys* conf) {
