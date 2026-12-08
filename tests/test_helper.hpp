@@ -503,6 +503,15 @@ class TestHelper {
         configs._last_change = now - since_last_change;
         configs._burst_started = now - since_first_change;
     }
+    // The retry after a failed push, the same way: whether one is waiting, how long it waits, and
+    // what it does when it fires.
+    static bool push_retry_scheduled(core::Configs& configs) {
+        return configs._push_retry_scheduled;
+    }
+    static std::chrono::milliseconds push_retry_delay(core::Configs& configs) {
+        return configs._push_retry_delay();
+    }
+    static void retry_push(core::Configs& configs) { configs._retry_push(); }
 
     // Returns whether the given migration name is recorded as applied.
     static bool migration_applied(core::Core& core, std::string_view name) {
