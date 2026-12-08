@@ -1,12 +1,15 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <session/config/namespaces.hpp>
 #include <session/types.hpp>
 #include <span>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "component.hpp"
@@ -54,6 +57,7 @@ namespace session::core {
 /// from where it happens to be standing.
 class Configs : public detail::CoreComponent {
     friend class session::TestHelper;
+    friend class Core;
 
     std::unique_ptr<config::UserProfile> _user_profile;
     std::unique_ptr<config::Contacts> _contacts;
@@ -62,6 +66,22 @@ class Configs : public detail::CoreComponent {
     std::unique_ptr<config::Local> _local;
 
     bool _loaded = false;
+
+    // Set from Core's `shared_database` option, which means another process may change the stored
+    // dumps.  Without it, nothing checks for such changes.
+    bool _shared = false;
+
+    // Each config's dump as this process last loaded, took up or wrote it, keyed by type.  An app
+    // and its notification extension can share one database, and each keeps its own copy of the
+    // configs in memory.  If the stored dump no longer matches the one here, the other process
+    // wrote it.
+    std::unordered_map<std::string, std::vector<std::byte>> _known_dumps;
+
+    // While a write transaction that this process opened is still open, this holds two things: the
+    // dumps it has recorded as known, which go into `_known_dumps` when it commits, and the configs
+    // whose dumps it wrote, which are marked as needing a dump again if it rolls back.
+    std::optional<std::unordered_map<std::string, std::vector<std::byte>>> _known_pending;
+    std::vector<config::ConfigBase*> _written;
 
     // Depth of nested Batch guards.
     int _batch_depth = 0;
@@ -92,9 +112,22 @@ class Configs : public detail::CoreComponent {
     struct Pending {
         config::ConfigBase* conf;
         config::seqno_t seqno;
+        // The value of `_take_ups` for `conf` when the push was sent.
+        uint64_t take_ups;
         size_t first;
         size_t count;
     };
+
+    // How many times each config has changed by taking up another process's dump.  If a config
+    // takes up the other process's whole state while a push of ours is out, it then holds the
+    // other's message at the same seqno as ours.  State and seqno alone then cannot tell whether an
+    // answer is for the message the config now holds; this count can.
+    std::unordered_map<const config::ConfigBase*, uint64_t> _take_ups;
+
+    // Confirms `p`'s push with the hashes the swarm returned for it, unless its config has taken up
+    // another process's dump since.  In that case the message we pushed is no longer the one the
+    // config holds, so the config stays marked as needing a push, to push the message it does hold.
+    void _confirm(const Pending& p, std::unordered_set<std::string> hashes);
 
     // Queues a flush for the next turn of the loop, once however many times it is called before
     // then.  Every accessor that hands out a config calls this; see the note above them.
@@ -120,8 +153,54 @@ class Configs : public detail::CoreComponent {
     // account; throws globals::no_account if there is not one yet.
     void _load();
 
-    // Writes `conf`'s dump if it has changed since the last one was written.
+    // Writes `conf`'s dump if it has changed since the last write.  If another process wrote that
+    // dump in the meantime, `_take_up` takes theirs up first, so writing ours does not erase
+    // theirs.  With a shared database, this must run inside a write transaction.
     void _store(config::ConfigBase& conf);
+
+    // The stored dump of `type`, if another process has changed it since this one last read or
+    // wrote it.
+    std::optional<std::vector<std::byte>> _changed_dump(std::string_view type);
+
+    // Merges a dump another process wrote into this process's copy of the same config.
+    //
+    // `type` names the config, `ours` is this process's copy of it, and `stored` is the dump the
+    // other process wrote.  The result is their state with our unsaved changes kept on top: the
+    // changes made since this process last read or wrote that dump (see `ConfigBase::take_up`).
+    //
+    // Call it inside a write transaction, so the other process cannot write again before our write
+    // lands.  It is safe without one in two cases: when we have no unsaved changes, and when our
+    // next write checks for a newer dump and takes that up too.
+    void _take_up(
+            std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored);
+
+    // The dump of `type` as this process last read, took up or wrote it, or null if there is none.
+    const std::vector<std::byte>* _known(const std::string& type) const;
+
+    // Records `dump` as the known dump for `type`.  That happens at once, or, inside a write
+    // transaction this process opened (`_in_write_transaction`), when that transaction commits.
+    void _set_known(const std::string& type, std::vector<std::byte> dump);
+
+    // Runs `_take_up` for every config whose stored dump another process has changed.
+    void _refresh();
+
+    // Runs `f` in an IMMEDIATE write transaction, or in the caller's if one is open.
+    template <typename F>
+    void _in_write_transaction(F&& f);
+
+    // Runs `f` and then `commit`.  What `f` records as known is held back until `commit` returns,
+    // and if either throws, the configs `f` wrote are marked as needing a dump again.
+    template <typename F, typename Commit>
+    void _until_commit(F&& f, Commit&& commit);
+
+    // What every accessor does before handing out a config: loads the configs, takes up another
+    // process's changes (at the first config handed out in each turn of the loop), and schedules
+    // the settle.
+    void _hand_out();
+
+    // Calls `f` with the member holding the config whose dump is stored as `type`, if any.
+    template <typename F>
+    void _slot(std::string_view type, F&& f);
 
     // The configs that have somewhere to be pushed to, which is every one except Local.
     //
@@ -177,8 +256,10 @@ class Configs : public detail::CoreComponent {
     /// arrive with no such boundary to see.
     ///
     /// Nests: `merge()` holds one itself, so a caller already holding one across several merges
-    /// still gets a single flush at the end.  Neither copyable nor movable, so it cannot outlive
-    /// the scope it was declared in.
+    /// still gets a single flush at the end.  With a shared database (`core::shared_database`), a
+    /// merge is the exception: it writes its config at once, inside the transaction where it took
+    /// up the stored dump.  Only local changes are held back.  Neither copyable nor movable, so it
+    /// cannot outlive the scope it was declared in.
     class Batch {
         Configs& _configs;
 
@@ -193,7 +274,36 @@ class Configs : public detail::CoreComponent {
 
     /// Writes the dump of every config that has changed since it was last written.  Immediate: a
     /// held Batch does not defer this, since asking for it explicitly is the point.
+    ///
+    /// Another process using the same database may have written a dump since this one loaded or
+    /// wrote it.  So each stored dump is compared with the last one this process saw, and if it
+    /// changed, our changes are put on top of it before ours is written.  All of this happens in
+    /// one IMMEDIATE transaction, so no other write can land between the comparison and ours.
     void store_dumps();
+
+    /// Commits a change to rows that config entries are built from, together with those entries.
+    /// The caller has made the row change in a write transaction it opened; `sync` rebuilds the
+    /// entries from the rows, and `commit` commits that transaction.
+    ///
+    /// With a shared database, `sync` runs after taking up what the other process stored, and the
+    /// dumps are written before `commit`.  This matters because the other process reconciles its
+    /// rows against the stored dumps, and treats a row it can see with no entry in them as one
+    /// removed on another device: it would delete a contact this process had just stored, along
+    /// with its messages.  What the write records as known counts only once `commit` returns.  If
+    /// anything throws, the configs it wrote are marked as needing a dump again, and the exception
+    /// is rethrown.
+    ///
+    /// Without a shared database, this runs `sync` and then `commit`, and the settle writes the
+    /// dumps as usual.
+    void commit_with_rows(const std::function<void()>& sync, const std::function<void()>& commit);
+
+    /// With a shared database, takes up every stored dump another process has written since this
+    /// one last read or wrote it.  Without one, does nothing.
+    ///
+    /// Call it when reconciling rows against the configs, inside the write transaction and before
+    /// reading them.  The other process writes its rows and its dumps in one transaction, so a dump
+    /// read after taking the lock covers every row the reconcile can see.
+    void take_up_stored();
 
     /// Whether any config holds changes that have not reached the swarm.
     bool needs_push();

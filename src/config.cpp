@@ -85,6 +85,14 @@ namespace {
         return oxenc::bt_list{{std::move(additions)}, {std::move(removals)}};
     }
 
+    // An empty dict or set that appears or disappears has no diff and is not a change: pruning
+    // removes empty containers, so once pruned, neither side of the diff would hold it.
+    template <typename Diff>
+    void add_subdiff(oxenc::bt_dict& df, const std::string& key, std::optional<Diff> subdiff) {
+        if (subdiff)
+            df[key] = std::move(*subdiff);
+    }
+
     std::optional<oxenc::bt_dict> diff_impl(const dict& old, const dict& new_) {
         auto result = std::make_optional<oxenc::bt_dict>();
         auto& df = *result;
@@ -99,9 +107,9 @@ namespace {
                 // oldit got removed
                 const auto& key = oldit->first;
                 if (auto* d = std::get_if<dict>(&oldit->second))
-                    df[key] = *diff_impl(*d, {});
+                    add_subdiff(df, key, diff_impl(*d, {}));
                 else if (auto* s = std::get_if<set>(&oldit->second))
-                    df[key] = *diff_impl(*s, {});
+                    add_subdiff(df, key, diff_impl(*s, {}));
                 else
                     df[key] = "-"sv;
 
@@ -139,9 +147,9 @@ namespace {
             // the fundamental type changed.
             const auto& key = newit->first;
             if (auto* d = std::get_if<dict>(&newit->second))
-                df[key] = *diff_impl({}, *d);
+                add_subdiff(df, key, diff_impl({}, *d));
             else if (auto* s = std::get_if<set>(&newit->second))
-                df[key] = *diff_impl({}, *s);
+                add_subdiff(df, key, diff_impl({}, *s));
             else
                 df[key] = ""sv;
             ++newit;
@@ -453,6 +461,20 @@ void verify_config_sig(
 
 bool MutableConfigMessage::prune() {
     return prune_(data_).second;
+}
+
+bool apply_changes(dict& data, const dict& base, const dict& changed) {
+    // Diff pruned copies, the way a config takes its own diff: an empty dict or set is not a value,
+    // so replacing a value with one removes the value.
+    auto b = base, c = changed;
+    prune_(b);
+    prune_(c);
+    auto d = diff_impl(b, c);
+    if (!d)
+        return false;
+    apply_diff(data, *d, c);
+    prune_(data);
+    return true;
 }
 
 // Called immediately after being copy-constructed from the source object to do the required

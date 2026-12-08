@@ -1264,6 +1264,36 @@ class ConfigBase : public ConfigSig {
     /// - `msg_hashes` -- unordered set of message hashes that were pushed.
     virtual void confirm_pushed(seqno_t seqno, std::unordered_set<std::string> msg_hashes);
 
+    /// API: base/ConfigBase::take_up
+    ///
+    /// Takes up a state that another process sharing the database wrote, while keeping this
+    /// config's own changes since `base` (the state this process last read or wrote).
+    ///
+    /// If this config has no changes since `base` and theirs is not dirty, theirs is taken whole:
+    /// message, state and hashes.  Otherwise their data, with this config's changes since `base` on
+    /// top, becomes a new change to this config, which moves its seqno only if it was not already
+    /// dirty.
+    ///
+    /// Where both changed the same value, this config's change wins.  A key this config removed is
+    /// removed, along with everything theirs had under it.  This object is kept either way, so a
+    /// push in flight, and the hashes it still has to delete, are not lost.
+    ///
+    /// Inputs:
+    /// - `theirs` -- the other process's state, as loaded from its dump; may be moved from
+    /// - `base` -- the state this config's changes started from
+    ///
+    /// Outputs:
+    /// - `bool` -- whether this config changed
+    bool take_up(ConfigBase& theirs, const ConfigBase& base);
+
+    /// API: base/ConfigBase::dump_lost
+    ///
+    /// Marks the config as needing a dump again.  For a caller whose write of the last dump did not
+    /// reach storage: `dump()` clears this flag when it makes a dump.
+    ///
+    /// Inputs: None
+    void dump_lost();
+
     /// API: base/ConfigBase::dump
     ///
     /// Returns a dump of the current state for storage in the database; this value would get passed

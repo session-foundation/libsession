@@ -1,5 +1,7 @@
 #include "session/core/configs.hpp"
 
+#include <sqlite3.h>
+
 #include <algorithm>
 #include <cassert>
 #include <nlohmann/json.hpp>
@@ -67,6 +69,7 @@ void Configs::_load() {
     _user_groups = std::make_unique<config::UserGroups>(key, stored("UserGroups"));
     _local = std::make_unique<config::Local>(key, stored("Local"));
 
+    _known_dumps = dumps;
     _loaded = true;
 
     // The names above are literals because a dump has to be handed to the constructor, so there is
@@ -101,32 +104,27 @@ std::vector<config::ConfigBase*> Configs::all() {
 // `needs_push` is five state reads.
 
 config::UserProfile& Configs::user_profile() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_user_profile;
 }
 
 config::Contacts& Configs::contacts() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_contacts;
 }
 
 config::ConvoInfoVolatile& Configs::convo_info_volatile() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_convo_info_volatile;
 }
 
 config::UserGroups& Configs::user_groups() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_user_groups;
 }
 
 config::Local& Configs::local() {
-    _load();
-    _schedule_settle();
+    _hand_out();
     return *_local;
 }
 
@@ -141,23 +139,197 @@ config::ConfigBase* Configs::for_namespace(config::Namespace ns) {
     }
 }
 
+template <typename F>
+void Configs::_slot(std::string_view type, F&& f) {
+    if (type == "UserProfile")
+        f(_user_profile);
+    else if (type == "Contacts")
+        f(_contacts);
+    else if (type == "ConvoInfoVolatile")
+        f(_convo_info_volatile);
+    else if (type == "UserGroups")
+        f(_user_groups);
+    else if (type == "Local")
+        f(_local);
+}
+
+const std::vector<std::byte>* Configs::_known(const std::string& type) const {
+    if (_known_pending)
+        if (auto it = _known_pending->find(type); it != _known_pending->end())
+            return &it->second;
+    auto it = _known_dumps.find(type);
+    return it == _known_dumps.end() ? nullptr : &it->second;
+}
+
+void Configs::_set_known(const std::string& type, std::vector<std::byte> dump) {
+    (_known_pending ? *_known_pending : _known_dumps)[type] = std::move(dump);
+}
+
+std::optional<std::vector<std::byte>> Configs::_changed_dump(std::string_view type) {
+    if (!_shared)
+        return std::nullopt;
+    std::optional<std::vector<std::byte>> stored;
+    auto c = conn();
+    for (auto data : c.prepared_results<sqlite::blob>(
+                 "SELECT data FROM config_dumps WHERE pubkey = ? AND type = ?",
+                 core.globals.session_id(),
+                 type))
+        stored.emplace(data.begin(), data.end());
+    auto* known = _known(std::string{type});
+    if (!stored || (known && *known == *stored))
+        return std::nullopt;
+    return stored;
+}
+
+void Configs::_take_up(
+        std::string_view type, config::ConfigBase& ours, std::span<const std::byte> stored) {
+    auto seed = core.globals.account_seed();
+    std::string key{type};
+    std::optional<std::span<const std::byte>> base_dump;
+    if (auto* known = _known(key))
+        base_dump = *known;
+
+    bool changed = false;
+    try {
+        _slot(type, [&]<typename T>(std::unique_ptr<T>&) {
+            T theirs{seed.ed25519_secret(), stored};
+            T base{seed.ed25519_secret(), base_dump};
+            changed = ours.take_up(theirs, base);
+        });
+    } catch (const std::exception& e) {
+        log::warning(
+                cat, "Overwriting unreadable {} dump from another process: {}", type, e.what());
+        return;
+    }
+    log::info(cat, "Took up {} as another process wrote it", type);
+    _set_known(key, {stored.begin(), stored.end()});
+    if (changed) {
+        ++_take_ups[&ours];
+        if (std::ranges::find(_changed, ours.storage_namespace()) == _changed.end())
+            _changed.push_back(ours.storage_namespace());
+    }
+}
+
+void Configs::_confirm(const Pending& p, std::unordered_set<std::string> hashes) {
+    if (_take_ups[p.conf] != p.take_ups) {
+        log::info(
+                cat,
+                "Config push: {} took up another process's state while out, so it goes again",
+                p.conf->encryption_domain());
+        return;
+    }
+    p.conf->confirm_pushed(p.seqno, std::move(hashes));
+}
+
+void Configs::_refresh() {
+    if (!_shared)
+        return;
+    for (auto* conf : all()) {
+        std::string type{conf->encryption_domain()};
+        if (auto stored = _changed_dump(type))
+            _take_up(type, *conf, *stored);
+    }
+}
+
 void Configs::_store(config::ConfigBase& conf) {
     if (!conf.needs_dump())
         return;
 
+    std::string type{conf.encryption_domain()};
+    if (auto stored = _changed_dump(type))
+        _take_up(type, conf, *stored);
+
+    auto dump = conf.dump();
+    if (_known_pending)
+        _written.push_back(&conf);
     conn().prepared_exec(
             R"(
 INSERT INTO config_dumps (pubkey, type, data) VALUES (?, ?, ?)
 ON CONFLICT (pubkey, type) DO UPDATE SET data = excluded.data
 )",
             core.globals.session_id(),
-            conf.encryption_domain(),
-            conf.dump());
+            type,
+            dump);
+    _set_known(type, std::move(dump));
+}
+
+template <typename F>
+void Configs::_in_write_transaction(F&& f) {
+    // If the caller already has a transaction open, join it: begin_immediate() cannot open a second
+    // one on the same thread.  What this records as written then counts at once, since only the
+    // caller knows whether its transaction commits.  A caller writing rows commits through
+    // commit_with_rows() instead, which does know.
+    auto c = conn();
+    if (!sqlite3_get_autocommit(c.sql.getHandle()))
+        return f();
+
+    auto tx = c.begin_immediate();
+    _until_commit(f, [&] { tx.commit(); });
+}
+
+template <typename F, typename Commit>
+void Configs::_until_commit(F&& f, Commit&& commit) {
+    // What `f` records as known is held back until `commit` returns: a dump that never reached the
+    // database must not count as known, or as dumped.
+    _known_pending.emplace();
+    try {
+        f();
+        commit();
+    } catch (...) {
+        for (auto* conf : _written)
+            conf->dump_lost();
+        _written.clear();
+        _known_pending.reset();
+        throw;
+    }
+    for (auto& [type, dump] : *_known_pending)
+        _known_dumps[type] = std::move(dump);
+    _written.clear();
+    _known_pending.reset();
+}
+
+void Configs::commit_with_rows(
+        const std::function<void()>& sync, const std::function<void()>& commit) {
+    if (!_shared) {
+        sync();
+        commit();
+        return;
+    }
+    _until_commit(
+            [&] {
+                // Done under the write lock the caller holds, so the entries are rebuilt on what
+                // the other process last stored, even when nothing here needs writing.  Otherwise a
+                // rebuild that comes out unchanged would write nothing, and leave a stored dump
+                // that lacks the row.
+                _refresh();
+                sync();
+                for (auto* conf : all())
+                    _store(*conf);
+            },
+            commit);
 }
 
 void Configs::store_dumps() {
-    for (auto* conf : all())
-        _store(*conf);
+    auto confs = all();
+    if (!_shared) {
+        for (auto* conf : confs)
+            _store(*conf);
+        return;
+    }
+    if (std::ranges::none_of(confs, [](auto* conf) { return conf->needs_dump(); }))
+        return;
+
+    // One write transaction covers every comparison and write in _store: a comparison is worthless
+    // if another process can write between it and our write.
+    _in_write_transaction([&] {
+        for (auto* conf : confs)
+            _store(*conf);
+    });
+}
+
+void Configs::take_up_stored() {
+    _load();
+    _refresh();
 }
 
 Configs::Batch::Batch(Configs& configs) : _configs{configs} {
@@ -233,10 +405,30 @@ void Configs::merge(config::Namespace ns, std::span<const SwarmMessage> messages
 
     // The returned hash set says which messages parsed, not whether any of them mattered -- a stale
     // config counts as parsed.  The seqno is what actually moves when a merge changes something.
-    auto before = conf->seqno();
-    auto accepted = conf->merge(incoming);
-    if (conf->seqno() != before && std::ranges::find(_changed, ns) == _changed.end())
-        _changed.push_back(ns);
+    //
+    // With a shared database, taking up what the other process wrote, merging, and writing the
+    // result all happen in one write transaction.  That way the merge applies to the latest state,
+    // and nothing else is written in between.  It matters because a notification extension merges
+    // what a push brought in while the app may be running.
+    std::unordered_set<std::string> accepted;
+    auto merge_in = [&] {
+        auto before = conf->seqno();
+        accepted = conf->merge(incoming);
+        if (conf->seqno() != before && std::ranges::find(_changed, ns) == _changed.end())
+            _changed.push_back(ns);
+    };
+    if (!_shared)
+        merge_in();
+    else
+        _in_write_transaction([&] {
+            std::string type{conf->encryption_domain()};
+            if (auto stored = _changed_dump(type))
+                _take_up(type, *conf, *stored);
+            merge_in();
+            // Written now rather than when a held batch ends: the transaction cannot outlast this
+            // call, because the caller's other writes on this thread would have to nest inside it.
+            _store(*conf);
+        });
 
     log::debug(
             cat,
@@ -282,6 +474,23 @@ bool Configs::needs_push() {
 // rather than a chosen figure: a config is what a device that has been away comes back to, so there
 // is nothing to be gained by expiring it sooner.
 static constexpr auto CONFIG_TTL = 30 * 24h;
+
+void Configs::_hand_out() {
+    _load();
+    // At the first config handed out in a turn of the loop (the one that schedules the settle),
+    // take up whatever another process sharing the database has written since, so reads and changes
+    // start from that.  If the other process writes again after this, `_store` takes that up when
+    // we write.
+    if (_shared && !_settle_scheduled && core._constructed) {
+        try {
+            _refresh();
+        } catch (const std::exception& e) {
+            log::warning(
+                    cat, "Could not check for config changes another process made: {}", e.what());
+        }
+    }
+    _schedule_settle();
+}
 
 void Configs::_schedule_settle() {
     // Not while Core is still being built.  The loop thread is already running by then, but the
@@ -376,6 +585,10 @@ void Configs::_send_push() {
         return;
     }
 
+    // Take up whatever another process sharing the database has written since, so this pushes the
+    // latest state, not one the other process has already replaced or pushed itself.
+    _refresh();
+
     auto now_ms = epoch_ms(clock_now_ms());
     auto pubkey_hex = core.globals.session_id_hex();
     auto ed25519_hex = core.globals.pubkey_ed25519().hex();
@@ -398,7 +611,7 @@ void Configs::_send_push() {
         auto ns_val = static_cast<int16_t>(conf->storage_namespace());
         auto [seqno, messages, superseded] = conf->push();
 
-        pending.push_back({conf, seqno, requests.size(), messages.size()});
+        pending.push_back({conf, seqno, _take_ups[conf], requests.size(), messages.size()});
 
         for (const auto& msg : messages) {
             nlohmann::json params = {
@@ -508,7 +721,7 @@ void Configs::_send_push() {
                                     p.conf->encryption_domain());
                             continue;
                         }
-                        p.conf->confirm_pushed(p.seqno, std::move(hashes));
+                        _confirm(p, std::move(hashes));
                     }
                 } catch (const std::exception& e) {
                     log::warning(cat, "Could not read config push response: {}", e.what());
@@ -583,7 +796,7 @@ void Configs::_handle_push_response(
                         p.conf->encryption_domain());
                 continue;
             }
-            p.conf->confirm_pushed(p.seqno, std::move(hashes));
+            _confirm(p, std::move(hashes));
         }
     } catch (const std::exception& e) {
         log::warning(cat, "Could not read config push response: {}", e.what());

@@ -1517,8 +1517,17 @@ class Client {
     // way that config can express "there is no note-to-self conversation" -- which is why a new
     // account writes one, and why putting a message in it has to write the value back.
     //
-    // Does nothing if it is already visible, so a pin the user chose is left alone.
-    void _reveal_note_to_self(const ConversationId& id);
+    // Does nothing if it is already visible, so a pin the user chose is left alone.  Returns
+    // whether it changed the priority.
+    //
+    // This changes only the config.  It is called inside the transaction of the rows that put a
+    // message in the conversation (see commit_with_entries in client.cpp).  When it returns true,
+    // the caller reconciles the profile once those rows have committed.  Until then there was no
+    // conversation for anything else in the config to attach to (a disappearing-messages timer set
+    // on another device, for example), and reconciling puts all of it in place at once.  That
+    // cannot happen the usual way, because a local change is not a merge, so nothing reports it
+    // back to us.
+    bool _reveal_note_to_self(const ConversationId& id);
 
     // Everything the Contacts config says about the people we know.
     //

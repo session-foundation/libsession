@@ -230,6 +230,22 @@ struct network_already_attached : std::logic_error {
 /// start until a network is attached.
 struct defer_account {};
 
+/// Another process may open the same database and change its configs while this Core is open, as an
+/// iOS app and its notification extension do.  Each process holds the configs in memory, so without
+/// this option, whichever process wrote a config's dump last would erase the other's changes.
+///
+/// With it:
+///
+/// - every write first takes up a dump the other process changed, and puts this process's changes
+///   since then on top;
+/// - a merge of incoming messages reads, merges and writes in one transaction;
+/// - the first config handed out in each turn of the loop, and each push, start from the stored
+///   state.
+///
+/// Off by default, for when no other process writes the database: all of that work would then only
+/// read the stored dumps to find nothing changed.
+struct shared_database {};
+
 /// Additional database migrations to apply during Core construction, on behalf of a layer built on
 /// top of Core (such as a Client holding conversations and message history in the same database).
 ///
@@ -274,6 +290,7 @@ concept CoreOption = sqlite::DatabaseOption<std::remove_cvref_t<T>> ||
                      std::same_as<std::remove_cvref_t<T>, predefined_seed> ||
                      std::same_as<std::remove_cvref_t<T>, callbacks> ||
                      std::same_as<std::remove_cvref_t<T>, defer_account> ||
+                     std::same_as<std::remove_cvref_t<T>, shared_database> ||
                      std::same_as<std::remove_cvref_t<T>, schema_extension>;
 
 class Core {
@@ -601,6 +618,8 @@ class Core {
             globals._predefined_seed = std::move(*s);
         globals._defer_account =
                 detail::maybe_instance<defer_account>(std::forward<Opts>(opts)...).has_value();
+        configs._shared =
+                detail::maybe_instance<shared_database>(std::forward<Opts>(opts)...).has_value();
         init();
     }
 
