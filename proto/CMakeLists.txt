@@ -33,4 +33,5 @@ add_custom_target(regen-protobuf
     COMMAND protoc --cpp_out=. SessionProtos.proto WebSocketResources.proto
     COMMAND sh -c "protoc --descriptor_set_out=/dev/stdout SessionProtos.proto WebSocketResources.proto | ./gen_debug_print.py ."
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    VERBATIM
 )
