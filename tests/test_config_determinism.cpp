@@ -1,18 +1,20 @@
-// Round-trip determinism of config storage.
+// These tests check that config storage round-trips deterministically.
 //
-// Config recovery (re-storing an unchanged config to refresh its TTL, rather than pushing a new
-// revision) depends on two properties that were previously only established by reading the code:
+// Config recovery re-stores an unchanged config to refresh its TTL, rather than pushing a new
+// revision. It depends on two properties that were previously established only by reading the
+// code:
 //
-//  1. Loading a config from its stored dump and re-pushing it reproduces the message that was
-//     originally received from the swarm *byte for byte*.  The storage server hashes the
-//     ciphertext, so byte-equality is what makes a re-store an idempotent TTL refresh instead of a
-//     second message.
-//  2. `push()` on a clean config does not bump the seqno, so a re-store is not a new revision and
-//     provokes no merge.
+//  1. Loading a config from its stored dump and pushing it again reproduces, byte for byte, the
+//     message that was originally received from the swarm. Identical bytes normally come back
+//     under the existing message's hash, so the re-store refreshes that message's TTL instead of
+//     adding a second message.
+//  2. Calling `push()` on a clean config does not bump the seqno, so a re-store is not a new
+//     revision and does not cause other devices to merge.
 //
-// The tests below exercise the full round trip (push -> receive -> dump -> reload -> push), not
-// just "encrypt the same bytes twice": recovery happens after a restart, so the reload path is the
-// part that has to be reproducible — including a signature the reloading device cannot re-derive.
+// The tests below exercise the full round trip (push, receive, dump, reload, push) rather than
+// only encrypting the same bytes twice. Recovery happens after a restart, so the reload path is the
+// part that has to be reproducible, and that includes a signature the reloading device cannot
+// create itself.
 
 #include <oxenc/endian.h>
 #include <sodium/crypto_sign_ed25519.h>
@@ -36,13 +38,15 @@ using namespace session::config;
 
 namespace {
 
-// The user's ed25519 seed; also the config encryption key for user configs.
+// This is the user's ed25519 seed, which is also the config encryption key for user configs.
 const auto user_seed = "0123456789abcdef0123456789abcdef00000000000000000000000000000000"_hexbytes;
 
-// Group identity keypair (the admin holds the secret key; members hold only the pubkey).
+// This seed generates the group's identity keypair. The admin holds the secret key, and members
+// hold only the public key.
 const auto group_seed = "0123456789abcdef0123456789abcdeffedcba9876543210fedcba9876543210"_hexbytes;
 
-// The group's symmetric config encryption key (normally handed out by groups::Keys).
+// This is the group's symmetric config encryption key, which `groups::Keys` would normally
+// provide.
 const auto group_enc_key =
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_hexbytes;
 
@@ -57,7 +61,7 @@ GroupKeys group_keys() {
     return k;
 }
 
-// A single incoming message as `merge()` wants it.
+// Returns a single incoming message in the form that `merge()` takes.
 std::vector<std::pair<std::string, std::vector<unsigned char>>> incoming(
         std::string hash, std::vector<unsigned char> data) {
     std::vector<std::pair<std::string, std::vector<unsigned char>>> configs;
@@ -65,7 +69,7 @@ std::vector<std::pair<std::string, std::vector<unsigned char>>> incoming(
     return configs;
 }
 
-// Strip the null prefix padding that `pad_message` adds, so the result is the bencoded config.
+// Removes the null padding that `pad_message` adds to the front, leaving the bencoded config.
 std::vector<unsigned char> unpad(std::vector<unsigned char> plain) {
     auto it = std::find_if(plain.begin(), plain.end(), [](unsigned char c) { return c != 0; });
     plain.erase(plain.begin(), it);
@@ -76,8 +80,7 @@ std::vector<unsigned char> unpad(std::vector<unsigned char> plain) {
 
 TEST_CASE("config re-store is byte-identical: user config", "[config][determinism][user]") {
 
-    // === The device that creates the config pushes it to the swarm ===
-
+    // The device that creates the config pushes it to the swarm.
     UserProfile a{to_span(user_seed), std::nullopt};
     a.set_name("Determinism");
     a.set_profile_pic(
@@ -87,12 +90,13 @@ TEST_CASE("config re-store is byte-identical: user config", "[config][determinis
     auto [seqno, pushes, obs] = a.push();
     REQUIRE(pushes.size() == 1);
     CHECK(seqno == 1);
-    // `received` stands in for the message as it lands on (and is fetched back from) the swarm.
+    // `received` stands in for the message as it is stored on the swarm and fetched back from it.
     const auto received = pushes[0];
     a.confirm_pushed(seqno, {"fakehash1"});
 
-    // User configs really are protobuf-wrapped: the stored bytes are not the config ciphertext,
-    // they unwrap *to* it.  This is the layer most likely to smuggle in a timestamp.
+    // User configs are wrapped in a protobuf message, so the stored bytes are not the config
+    // ciphertext itself but unwrap to it. The wrapper is the layer most likely to add a timestamp
+    // that would make the bytes differ between pushes.
     CHECK_THROWS(decrypt(received, user_seed, "UserProfile"));
     std::vector<unsigned char> unwrapped;
     REQUIRE_NOTHROW(unwrapped = protos::unwrap_config(user_seed, received, Namespace::UserProfile));
@@ -144,8 +148,8 @@ TEST_CASE("config re-store is byte-identical: group config", "[config][determini
     const auto received = pushes[0];
     admin.confirm_pushed(seqno, {"fakehash1"});
 
-    // Group configs go up raw — no protobuf wrapper — so the stored bytes decrypt straight to a
-    // bencoded config dict with the group's config key.
+    // Group configs are stored without a protobuf wrapper, so the stored bytes decrypt directly to
+    // a bencoded config dict using the group's config key.
     std::vector<unsigned char> plain;
     REQUIRE_NOTHROW(plain = unpad(decrypt(received, group_enc_key, "groups::Info")));
     REQUIRE_FALSE(plain.empty());
@@ -185,14 +189,14 @@ TEST_CASE("config re-store is byte-identical: group config", "[config][determini
 TEST_CASE(
         "config re-store is byte-identical: multipart config", "[config][determinism][multipart]") {
 
-    // A config too big for one message is split into parts (and, note, skips protobuf wrapping
-    // entirely — see the `else` branch in ConfigBase::push()).  Recovery has to re-store every
-    // part, so each one has to come back byte-identical after a dump/reload, including the
-    // reassembly state the dump carries in its "*" key.
+    // A config too big for one message is split into parts, and the parts are not wrapped in a
+    // protobuf message. Recovery has to re-store every part, so each part must come back
+    // byte-identical after a dump and reload. That depends on the reassembly state that the dump
+    // carries in its "*" key.
     Contacts contacts{to_span(user_seed), std::nullopt};
 
     for (size_t i = 0; i < 3000; i++) {
-        // Random (i.e. poorly compressible) session ids, so the config gets big enough to split.
+        // Random session IDs compress poorly, which makes the config big enough to be split.
         std::mt19937_64 rng{i};
         std::array<unsigned char, 33> random_sessionid;
         random_sessionid[0] = 0x05;
@@ -253,9 +257,9 @@ TEST_CASE(
         "config re-store is byte-identical: dump with a retained signature",
         "[config][determinism][groups][signature]") {
 
-    // The load-bearing case for group recovery: a non-admin member has no signing key, so it can
-    // only reproduce the admin's bytes if the signature survives dump -> reload (make_dump()
-    // serialises with signing disabled, but writes the stored signature; the reload trusts it).
+    // This is the case group recovery depends on most. A member who is not an admin has no signing
+    // key, so it can reproduce the admin's bytes only if the admin's signature survives a dump and
+    // reload.
     auto gk = group_keys();
 
     groups::Info admin{gk.pk, to_span(gk.sk), std::nullopt};
@@ -267,8 +271,9 @@ TEST_CASE(
     const auto received = pushes[0];
     admin.confirm_pushed(seqno, {"fakehash1"});
 
-    // The message is signed: the bencoded config ends with a "~" key holding the 64-byte
-    // signature, i.e. `1:~64:<64 bytes>` followed by the dict's closing `e`.
+    // The message is signed, so the bencoded config ends with a "~" key holding the 64-byte
+    // signature. The last 71 bytes are therefore `1:~64:`, the signature, and the dict's closing
+    // `e`.
     auto plain = unpad(decrypt(received, group_enc_key, "groups::Info"));
     REQUIRE(plain.size() > 71);
     CHECK(printable(std::span{plain}.subspan(plain.size() - 71, 6)) == "1:~64:");
@@ -292,9 +297,9 @@ TEST_CASE(
     CHECK(to_hex(p[0]) == to_hex(received));
     CHECK(o.empty());
 
-    // ...and the re-store is still a validly signed config, not merely the right length: another
-    // member verifies the signature against the group pubkey when it merges, and would throw
-    // (dropping the message) if it no longer matched.
+    // The re-stored message must also carry a valid signature, not merely one of the right length.
+    // Another member verifies the signature against the group pubkey when it merges the message,
+    // and drops the message if the signature does not match.
     groups::Info member2{gk.pk, std::nullopt, std::nullopt};
     member2.add_key(group_enc_key, false);
     CHECK(member2.merge(incoming("fakehash1", p[0])) == std::unordered_set{{"fakehash1"s}});
@@ -303,8 +308,8 @@ TEST_CASE(
 
 TEST_CASE("push on a clean config does not bump the seqno", "[config][determinism][seqno]") {
 
-    // Recovery must never dirty the config: dirtying bumps the seqno and turns an idempotent
-    // re-store into a new revision plus a merge.
+    // Recovery must never mark the config dirty. A dirty config bumps its seqno when pushed, which
+    // turns a TTL refresh into a new revision that every other device has to merge.
 
     SECTION("user config") {
         UserProfile a{to_span(user_seed), std::nullopt};
@@ -378,12 +383,11 @@ TEST_CASE(
         "push on a clean config still consumes the obsolete-hash list",
         "[config][determinism][seqno][obsolete]") {
 
-    // A re-store leaves the seqno and the bytes alone, but it is NOT side-effect free:
-    // `ConfigBase::push()` ends by clearing `_old_hashes` unconditionally, outside the
-    // `if (is_dirty())` guard above it.  So a recovery push hands back the superseded hashes and
-    // forgets them.  A caller that treats a recovery push as a no-op and discards its
-    // obsolete-hash return will leak those messages on the swarm: nothing reports them again, and
-    // the next dump no longer records them.
+    // A re-store leaves the seqno and the bytes unchanged, but it still has a side effect.
+    // `ConfigBase::push()` returns the obsolete hashes and then forgets them, even when the config
+    // is clean. A caller that treats a recovery push as a no-op and ignores the obsolete hashes it
+    // returns will leave those messages on the swarm, because nothing reports them again and the
+    // next dump no longer records them.
     UserProfile a{to_span(user_seed), std::nullopt};
     a.set_name("First");
     auto [s1, p1, o1] = a.push();
@@ -392,8 +396,8 @@ TEST_CASE(
     auto [s2, p2, o2] = a.push();
     a.confirm_pushed(s2, {"fakehash2"});
 
-    // A device that fetches both messages at once: the seqno-2 message carries the seqno-1 diff,
-    // so it supersedes it and fakehash1 becomes obsolete.
+    // This device fetches both messages at once. The seqno 2 message also carries the seqno 1
+    // changes, so it supersedes the seqno 1 message and fakehash1 becomes obsolete.
     UserProfile b{to_span(user_seed), std::nullopt};
     std::vector<std::pair<std::string, std::vector<unsigned char>>> both;
     both.emplace_back("fakehash1", p1[0]);
@@ -402,38 +406,36 @@ TEST_CASE(
     REQUIRE(b.is_clean());
     REQUIRE_FALSE(b.needs_push());
 
-    // The re-store itself is byte-identical and does not move the seqno, as everywhere above...
+    // The re-store is byte-identical and keeps the same seqno, as in the tests above.
     auto [s3, p3, o3] = b.push();
     CHECK(s3 == s2);
     REQUIRE(p3.size() == 1);
     CHECK(to_hex(p3[0]) == to_hex(p2[0]));
 
-    // ...but it also hands back the obsolete hash and clears it.
+    // The re-store also returns the obsolete hash and clears it.
     CHECK(o3 == std::vector{"fakehash1"s});
 
     auto [s4, p4, o4] = b.push();
     CHECK(s4 == s2);
     REQUIRE(p4.size() == 1);
     CHECK(to_hex(p4[0]) == to_hex(p2[0]));
-    CHECK(o4.empty());  // consumed by the previous push, not re-reported
+    // The previous push already returned the obsolete hash, so this push does not report it again.
+    CHECK(o4.empty());
 }
 
 TEST_CASE(
         "a read-only member re-stores but is never handed the obsolete hashes",
         "[config][determinism][groups][obsolete]") {
 
-    // The hand-back and the clear are gated differently (at the end of `ConfigBase::push()`):
+    // `ConfigBase::push()` returns the obsolete hashes only when the config is not read-only, but
+    // it clears `_old_hashes` in both cases.
     //
-    //     if (!is_readonly())
-    //         for (auto& old : _old_hashes)
-    //             obs.push_back(std::move(old));   // <-- read-only: skipped
-    //     _old_hashes.clear();                     // <-- read-only: still happens
-    //
-    // So a read-only member — the actor that *can* re-store (see the retained-signature case) —
-    // never receives the superseded hashes at all.  That is coherent rather than broken: a
-    // member's subaccount carries Write but not Delete, so it could not prune them anyway.  But
-    // it means an EMPTY obsolete list is the *expected* result on the member path, not evidence
-    // that recovery failed, and superseded messages persist until an admin next pushes.
+    // A read-only member can re-store a config, as the retained-signature test shows, but it never
+    // receives the superseded hashes. That is consistent with its permissions, because a member's
+    // subaccount can write to the swarm but cannot delete from it, so it could not remove those
+    // messages anyway. An empty obsolete list is therefore the expected result for a member and
+    // does not mean that recovery failed. The superseded messages remain until an admin next
+    // pushes.
     auto gk = group_keys();
 
     groups::Info admin{gk.pk, to_span(gk.sk), std::nullopt};
@@ -468,13 +470,13 @@ TEST_CASE(
         REQUIRE(member.merge(both) == std::unordered_set{{"fakehash1"s, "fakehash2"s}});
         REQUIRE(member.is_readonly());
 
-        // The re-store still works — byte-identical, same seqno...
+        // The member's re-store is byte-identical and keeps the same seqno.
         auto [s, p, o] = member.push();
         CHECK(s == s2);
         REQUIRE(p.size() == 1);
         CHECK(to_hex(p[0]) == to_hex(p2[0]));
 
-        // ...but the obsolete hash is dropped rather than returned.
+        // The member's push clears the obsolete hash without returning it.
         CHECK(o.empty());
     }
 }
@@ -483,14 +485,14 @@ TEST_CASE(
         "the protobuf config wrapper contains no wall-clock or random data",
         "[config][determinism][proto]") {
 
-    // The wrapper is deterministic only because every non-deterministic element was deliberately
-    // pinned: Envelope.timestamp is hardcoded to 1, padding is a bare 0x80 with no random fill,
-    // and the inner encryption is encrypt_for_recipient_deterministic (src/config/protos.cpp).
+    // The protobuf wrapper is deterministic only because every value in it that could vary has
+    // been fixed. The envelope timestamp is a constant, the padding contains no random bytes, and
+    // the inner encryption is deterministic.
     //
-    // Adding a field carrying a wall-clock value or fresh randomness would silently break config
-    // re-store idempotency, and every test above would keep passing, because they only compare
-    // bytes produced within a single run.  This golden digest is the tripwire for that: if it
-    // fails, check what changed in wrap_config before updating the constant.
+    // A new field holding the current time or fresh random bytes would break config re-store
+    // without failing any test above, because those tests only compare bytes produced within a
+    // single run. This test compares against digests recorded earlier to catch that. If it fails,
+    // check what changed in `wrap_config()` before updating the expected values.
     const auto payload = "Hello from the other side"_bytes;
 
     const std::pair<Namespace, std::string_view> expected[] = {
