@@ -55,6 +55,7 @@ TEST_CASE("prefetch_pfs_keys fetches and caches remote account pubkeys", "[core]
 
     SECTION("Fetches and stores pubkeys when cache is absent") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
 
         REQUIRE(mock_net->sent_requests.size() == 1);
         CHECK(mock_net->sent_requests[0].request.endpoint == "retrieve");
@@ -85,6 +86,7 @@ TEST_CASE("prefetch_pfs_keys fetches and caches remote account pubkeys", "[core]
     SECTION("Skips fetch when cache is fresh") {
         // First fetch: populates the cache.
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
         mock_net->sent_requests[0].callback(
                 true, false, 200, {}, make_pubkey_response(remote_msg).dump());
@@ -93,12 +95,14 @@ TEST_CASE("prefetch_pfs_keys fetches and caches remote account pubkeys", "[core]
 
         // Second fetch within PFS_KEY_FRESH_DURATION: must not send another request.
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         CHECK(mock_net->sent_requests.empty());
     }
 
     SECTION("Re-fetches when cache is stale (older than PFS_KEY_FRESH_DURATION)") {
         // First fetch.
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
         mock_net->sent_requests[0].callback(
                 true, false, 200, {}, make_pubkey_response(remote_msg).dump());
@@ -107,6 +111,7 @@ TEST_CASE("prefetch_pfs_keys fetches and caches remote account pubkeys", "[core]
         // Advance clock past the fresh threshold.
         ScopedClockOffset advance_past_fresh{core::Core::PFS_KEY_FRESH_DURATION + 1s};
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         CHECK(mock_net->sent_requests.size() == 1);
     }
 }
@@ -129,6 +134,7 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
 
     SECTION("Records NAK when fetch succeeds but returns no keys") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         fire_nak();
 
         auto entry = TestHelper::pfs_cache_entry(*c, sid);
@@ -144,19 +150,23 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
 
     SECTION("NAK suppresses re-fetch within PFS_KEY_NAK_DURATION") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         fire_nak();
 
         // Should not issue another request while the NAK is fresh.
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         CHECK(mock_net->sent_requests.empty());
     }
 
     SECTION("NAK allows re-fetch after PFS_KEY_NAK_DURATION expires") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         fire_nak();
 
         ScopedClockOffset advance_past_nak_expiry{core::Core::PFS_KEY_NAK_DURATION + 1s};
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         CHECK(mock_net->sent_requests.size() == 1);
     }
 
@@ -164,6 +174,7 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
         // Populate the cache with a valid entry.
         auto remote_msg = remote->devices.build_account_pubkey_message();
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
         mock_net->sent_requests[0].callback(
                 true, false, 200, {}, make_pubkey_response(remote_msg).dump());
@@ -176,6 +187,7 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
         // Advance clock to make the entry stale, then fire a re-fetch that returns nothing.
         ScopedClockOffset advance_past_fresh{core::Core::PFS_KEY_FRESH_DURATION + 1s};
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         fire_nak();
 
         // Valid pubkeys must still be present; nak_at is also set.
@@ -191,6 +203,7 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
         // Populate the cache with a valid entry.
         auto remote_msg = remote->devices.build_account_pubkey_message();
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
         mock_net->sent_requests[0].callback(
                 true, false, 200, {}, make_pubkey_response(remote_msg).dump());
@@ -200,11 +213,13 @@ TEST_CASE("prefetch_pfs_keys NAK handling", "[core][pfs]") {
         {
             ScopedClockOffset advance_past_fresh{core::Core::PFS_KEY_FRESH_DURATION + 1s};
             c->prefetch_pfs_keys(sid);
+            TestHelper::drain(*c);
             fire_nak();
 
             // With a fresh NAK and stale valid entry, a new call should still re-fetch because
             // the NAK only gates the no-valid-keys path.
             c->prefetch_pfs_keys(sid);
+            TestHelper::drain(*c);
             CHECK(mock_net->sent_requests.size() == 1);
         }
     }
@@ -221,6 +236,7 @@ TEST_CASE("prefetch_pfs_keys handles malformed responses gracefully", "[core][pf
 
     SECTION("Garbage bt-dict data: NAK written, no valid pubkeys stored") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
 
         nlohmann::json msg_item;
@@ -237,6 +253,7 @@ TEST_CASE("prefetch_pfs_keys handles malformed responses gracefully", "[core][pf
 
     SECTION("Bad signature: NAK written, no valid pubkeys stored") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
 
         // A message signed with the wrong key (our own account instead of the remote's).
@@ -251,6 +268,7 @@ TEST_CASE("prefetch_pfs_keys handles malformed responses gracefully", "[core][pf
 
     SECTION("Network failure: nothing written") {
         c->prefetch_pfs_keys(sid);
+        TestHelper::drain(*c);
         REQUIRE(mock_net->sent_requests.size() == 1);
 
         mock_net->sent_requests[0].callback(false, false, 0, {}, std::nullopt);

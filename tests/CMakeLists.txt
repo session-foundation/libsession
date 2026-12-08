@@ -12,15 +12,18 @@ set(LIB_SESSION_UTESTS_SOURCES
     test_client/profile_pictures.cpp
     test_client/ids_and_schema.cpp
     test_client/interop_and_threading.cpp
+    test_client/network.cpp
     test_client/receiving.cpp
     test_client/replies.cpp
     test_client/requests.cpp
     test_client/sending.cpp
+    test_client/shutdown.cpp
     test_client/volatile.cpp
     test_core_configs.cpp
     test_core_devices.cpp
     test_core_globals.cpp
     test_core_schema.cpp
+    test_core_shutdown.cpp
     test_dm_receive.cpp
     test_dm_send.cpp
     test_attachment_encrypt.cpp

@@ -135,7 +135,11 @@ TEST_CASE("Globals: defer_account leaves the account unresolved", "[core][global
         CHECK_THROWS_AS(core.globals.seed_mnemonic(), no_account);
 
         // Refused here rather than failing later inside a background retrieve.
-        CHECK_THROWS_AS(core.set_network(std::make_unique<MockNetwork>()), no_account);
+        CHECK_THROWS_AS(
+                core.make_network([](network::config::Config c) {
+                    return std::make_unique<MockNetwork>(std::move(c));
+                }),
+                no_account);
 
         // Everything not needing an identity still works, which is what makes the state useful:
         // the application can open the database and ask, before deciding.

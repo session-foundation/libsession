@@ -2,8 +2,11 @@
 
 #include <chrono>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <oxen/log.hpp>
+#include <span>
+#include <string_view>
 #include <type_traits>
 
 #include "session/network/network_opt.hpp"
@@ -43,6 +46,48 @@ struct Config {
     std::chrono::minutes min_resume_clock_resync_interval = 10min;
     std::chrono::milliseconds min_network_offset = 5s;
     std::shared_ptr<oxen::quic::Loop> disk_loop;
+
+    // Hooks.  The Network takes them from here as it is constructed, before it starts any work of
+    // its own, and never changes them afterwards: that is what lets its own thread call them with
+    // no synchronisation, and what means the first status change cannot be missed.
+
+    /// See `opt::on_status_changed`.
+    std::function<void(ConnectionStatus status)> on_status_changed;
+
+    /// See `opt::on_network_info_changed`.
+    std::function<void(std::chrono::milliseconds network_time_offset, int hardfork, int softfork)>
+            on_network_info_changed;
+
+    /// Called when a storage server sends us something we did not ask for, on a connection we
+    /// already hold -- which is how a swarm subscription delivers messages.  `node` names the swarm
+    /// member; `endpoint` and `body` are the pushed request's, unparsed, and `body` is only valid
+    /// for the duration of the call.
+    ///
+    /// Only reachable with a routing mode that gives the storage server a connection to us, which
+    /// means `session_router` or `direct`.  Under `onion_requests` the server has nothing to push
+    /// down: the connection it can see belongs to the last relay rather than to us, so it would key
+    /// the subscription to that relay.  This is not a property of onion routing in general --
+    /// `session_router` is onion-routed too, and is the mode this exists for.
+    ///
+    /// This and the two below are for whatever owns the Network: `Core::make_network` sets all
+    /// three, replacing anything put here.
+    std::function<void(
+            const ed25519_pubkey& node, std::string_view endpoint, std::span<const std::byte> body)>
+            on_server_push;
+
+    /// Called once a connection to `node` is usable, including when it comes back after having
+    /// been lost.  Per-connection state the far end holds for us -- a subscription -- does not
+    /// survive that, so this is where it has to be established again.
+    std::function<void(const ed25519_pubkey& node)> on_connection_established;
+
+    /// Called when a connection to `node` is gone, for any reason.  A subscription held on it is
+    /// gone too, and the far end will not say so: it simply stops pushing.
+    std::function<void(const ed25519_pubkey& node)> on_connection_lost;
+
+    /// Has the application's two hooks, where set, hand each call to `deliver` as a job rather
+    /// than running it where the network raises it, so that an owner can run them on a thread of
+    /// its choosing.
+    void deliver_app_hooks_through(std::function<void(std::function<void()>)> deliver);
 
     // Netid Options
     std::vector<service_node> seed_nodes;
@@ -122,6 +167,10 @@ struct Config {
     void handle_config_opt(opt::min_resume_clock_resync_interval mrcri);
     void handle_config_opt(opt::min_network_offset mno);
     void handle_config_opt(opt::disk_loop dl);
+
+    // Hooks
+    void handle_config_opt(opt::on_status_changed osc);
+    void handle_config_opt(opt::on_network_info_changed onic);
 
     // Snode pool options
     void handle_config_opt(opt::cache_directory dir);

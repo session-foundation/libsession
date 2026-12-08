@@ -177,6 +177,27 @@ void Config::handle_config_opt(opt::disk_loop dl) {
     disk_loop = std::move(dl.loop);
 }
 
+void Config::handle_config_opt(opt::on_status_changed osc) {
+    on_status_changed = std::move(osc.callback);
+}
+
+void Config::handle_config_opt(opt::on_network_info_changed onic) {
+    on_network_info_changed = std::move(onic.callback);
+}
+
+void Config::deliver_app_hooks_through(std::function<void(std::function<void()>)> deliver) {
+    if (on_status_changed)
+        on_status_changed = [deliver, f = std::move(on_status_changed)](ConnectionStatus status) {
+            deliver([f, status] { f(status); });
+        };
+    if (on_network_info_changed)
+        on_network_info_changed =
+                [deliver, f = std::move(on_network_info_changed)](
+                        std::chrono::milliseconds offset, int hardfork, int softfork) {
+                    deliver([f, offset, hardfork, softfork] { f(offset, hardfork, softfork); });
+                };
+}
+
 // MARK: Snode Pool Options
 
 void Config::handle_config_opt(opt::cache_directory dir) {

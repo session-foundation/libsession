@@ -1,10 +1,13 @@
 #include <SessionProtos.pb.h>
 
 #include <catch2/catch_test_macros.hpp>
+#include <future>
 #include <session/clock.hpp>
 #include <session/config/namespaces.hpp>
 #include <session/core.hpp>
 #include <session/util.hpp>
+#include <set>
+#include <thread>
 
 #include "test_helper.hpp"
 
@@ -61,6 +64,7 @@ TEST_CASE("send_dm: v2 PFS round-trip", "[core][send_dm]") {
     TestHelper::seed_pfs_cache(*sender, recip_sid, x25519_pub, mlkem_pub);
 
     auto msg_id = sender->send_dm(recip_sid, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
     CHECK(msg_id == 1);
 
     auto sent = stores(*net);
@@ -110,6 +114,7 @@ TEST_CASE("send_dm: v1 fallback on NAK", "[core][send_dm]") {
     TestHelper::seed_pfs_nak(*sender, recip_sid);
 
     sender->send_dm(recip_sid, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     auto sent = stores(*net);
     REQUIRE(sent.size() == 1);
@@ -156,6 +161,7 @@ TEST_CASE("send_dm: v2 non-PFS with force_v2", "[core][send_dm]") {
 
     sender->send_dm(
             recip_sid, content_bytes(), clock_now_ms(), std::nullopt, 14 * 24h, /*force_v2=*/true);
+    TestHelper::drain(*sender);
 
     auto sent = stores(*net);
     REQUIRE(sent.size() == 1);
@@ -191,6 +197,7 @@ TEST_CASE("send_dm: no_network once the keys are known but nothing can send", "[
     TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
 
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     REQUIRE(statuses.size() == 2);
     CHECK(statuses[0] == MessageSendStatus::sending);
@@ -208,6 +215,7 @@ TEST_CASE("send_dm: no_network when no cache and no network", "[core][send_dm]")
     TempCore sender{cbs};
 
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     // No cache entry and no network → immediate no_network.
     REQUIRE(statuses.size() == 1);
@@ -224,6 +232,7 @@ TEST_CASE("send_dm: the store names the recipient, namespace and ttl", "[core][s
 
     auto custom_ttl = std::chrono::milliseconds{7 * 24h};
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms(), std::nullopt, custom_ttl);
+    TestHelper::drain(*sender);
 
     auto sent = stores(*net);
     REQUIRE(sent.size() == 1);
@@ -247,6 +256,7 @@ TEST_CASE("send_dm: network_error when store fails", "[core][send_dm]") {
     TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
 
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
     REQUIRE(answer_stores(*net, false) == 1);
 
     REQUIRE(statuses.size() == 2);
@@ -263,8 +273,11 @@ TEST_CASE("send_dm: message IDs are monotonically increasing", "[core][send_dm]"
     TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
 
     auto id1 = sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
     auto id2 = sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
     auto id3 = sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     CHECK(id1 == 1);
     CHECK(id2 == 2);
@@ -285,6 +298,7 @@ TEST_CASE("send_dm: success waits for the store to be answered", "[core][send_dm
     TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
 
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     // `sending` means dispatched, and stops there: nothing has come back from the swarm yet.
     REQUIRE(statuses.size() == 1);
@@ -319,6 +333,7 @@ TEST_CASE("send_dm: Content overload round-trip", "[core][send_dm]") {
     content.mutable_datamessage()->set_body("hello from the Content overload");
 
     sender->send_dm(recip_sid, content, ts);
+    TestHelper::drain(*sender);
 
     auto sent = stores(*net);
     REQUIRE(sent.size() == 1);
@@ -354,6 +369,7 @@ TEST_CASE("send_dm: Content overload preserves a matching sigTimestamp", "[core]
     content.mutable_datamessage()->set_body("explicit timestamp");
 
     CHECK_NOTHROW(sender->send_dm(DUMMY_SID, content, ts));
+    TestHelper::drain(*sender);
     CHECK(stores(*net).size() == 1);
 }
 
@@ -387,6 +403,7 @@ TEST_CASE(
 
     // Nothing cached for this recipient, so the send is queued behind a key fetch.
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     REQUIRE(statuses.size() == 1);
     CHECK(statuses[0] == MessageSendStatus::awaiting_keys);
@@ -419,6 +436,7 @@ TEST_CASE(
 
     for (int i = 0; i < 3; i++)
         sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
 
     CHECK(stores(*net).empty());
     REQUIRE(!net->sent_requests.empty());
@@ -445,8 +463,94 @@ TEST_CASE(
     auto* net = attach_mock_network(*sender);
 
     sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    TestHelper::drain(*sender);
     REQUIRE(!net->sent_requests.empty());
 
     CHECK_NOTHROW(fail_retrieves(*net));
     CHECK(stores(*net).size() == 1);
+}
+
+TEST_CASE(
+        "send_dm: returns at once from another thread, and the send then happens",
+        "[core][send_dm]") {
+    std::vector<MessageSendStatus> statuses;
+    callbacks cbs;
+    cbs.message_send_status = [&](int64_t, MessageSendStatus s, auto) { statuses.push_back(s); };
+    TempCore sender{cbs};
+    auto* net = attach_mock_network(*sender);
+    TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
+
+    // Hold Core's loop.  A send_dm that waited for it would never return here.
+    std::promise<void> started, release;
+    sender->call_soon([&started, released = release.get_future().share()] {
+        started.set_value();
+        released.wait();
+    });
+    started.get_future().wait();
+
+    auto sent = std::async(std::launch::async, [&] {
+        return sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+    });
+    // A bound on how long to wait before calling it stuck, not something to synchronise on.
+    REQUIRE(sent.wait_for(10s) == std::future_status::ready);
+    CHECK(sent.get() > 0);
+    CHECK(statuses.empty());
+
+    release.set_value();
+    TestHelper::drain(*sender);
+    CHECK(stores(*net).size() == 1);
+    REQUIRE_FALSE(statuses.empty());
+    CHECK(statuses.back() == MessageSendStatus::sending);
+}
+
+TEST_CASE("send_dm: callers on several threads get distinct ids", "[core][send_dm]") {
+    TempCore sender;
+    constexpr int threads = 4, each = 50;
+    std::vector<std::vector<int64_t>> ids(threads);
+    std::vector<std::thread> callers;
+    for (int t = 0; t < threads; t++)
+        callers.emplace_back([&, t] {
+            for (int i = 0; i < each; i++)
+                ids[t].push_back(sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms()));
+        });
+    for (auto& t : callers)
+        t.join();
+    TestHelper::drain(*sender);
+
+    std::set<int64_t> distinct;
+    for (auto& v : ids)
+        distinct.insert(v.begin(), v.end());
+    CHECK(distinct.size() == threads * each);
+}
+
+TEST_CASE("send_dm: sends go on while wound down", "[core][send_dm]") {
+    std::vector<MessageSendStatus> statuses;
+    callbacks cbs;
+    cbs.message_send_status = [&](int64_t, MessageSendStatus s, auto) { statuses.push_back(s); };
+    TempCore sender{cbs};
+    auto* net = attach_mock_network(*sender);
+
+    SECTION("one already in flight completes") {
+        TestHelper::seed_pfs_nak(*sender, DUMMY_SID);
+        sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+        TestHelper::drain(*sender);
+        REQUIRE(stores(*net).size() == 1);
+
+        sender->wind_down();
+        TestHelper::drain(*sender);
+        REQUIRE(accept_stores(*net) == 1);
+        CHECK(statuses.back() == MessageSendStatus::success);
+    }
+    SECTION("one started meanwhile still fetches its keys, and goes") {
+        sender->wind_down();
+        TestHelper::drain(*sender);
+
+        // (Alongside the config push the wind-down sent.)
+        sender->send_dm(DUMMY_SID, content_bytes(), clock_now_ms());
+        TestHelper::drain(*sender);
+        CHECK(statuses.back() == MessageSendStatus::awaiting_keys);
+        REQUIRE(fail_retrieves(*net) == 1);
+        REQUIRE(accept_stores(*net) == 1);
+        CHECK(statuses.back() == MessageSendStatus::success);
+    }
 }

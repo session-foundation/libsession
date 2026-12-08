@@ -9,6 +9,7 @@
 #include <sodium/core.h>
 
 #include <cassert>
+#include <future>
 #include <nlohmann/json.hpp>
 #include <oxen/log.hpp>
 #include <oxen/log/format.hpp>
@@ -75,133 +76,198 @@ quic::Loop& Core::loop() {
 }
 
 Core::~Core() {
-    // Tearing a Network down fails every request its transport is still holding, and failing them
-    // fires the hooks installed in set_network -- which marshal onto our loop and reach members
-    // that are already gone.  Members are destroyed in reverse declaration order and `_jq` is
-    // declared after `_network`, so by the time ~Network runs it has been destroyed while `_loop`,
-    // declared first, is still alive to run the job: a dropped subscription removing its timers
-    // from a queue that no longer exists, at every exit that had a subscription.
-    //
-    // So detach before anything is torn down.  ~Network pays its own router and transport the
-    // same courtesy for the same reason, and doing it here rather than by shuffling the member
-    // declarations leaves the requirement stated instead of resting on where a field sits.
-    if (_network) {
-        _network->on_server_push = nullptr;
-        _network->on_connection_established = nullptr;
-        _network->on_connection_lost = nullptr;
-    }
+    // Before any member goes: once it returns no job of ours can run, and none of what a component
+    // holds is thread-safe, so that guarantee is the point rather than a tidiness.
+    shutdown();
+}
 
-    // Before the Network goes, because a retrieve or a renew that fires while it is being torn down
-    // would reach it; stopping `_jq` below cancels them too, but only once the Network is already
-    // gone.  On the loop because the ids are only ever touched there.
-    call_get([this] {
-        for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
-            _remove_timer(*timer);
-    });
+void Core::_network_down() {
+    assert(_loop.inside());
 
-    // Blocking, and it must not run on the Network's own loop -- it does not, because a Core is
-    // destroyed by whoever owns it.  Before the queue is stopped rather than after: tearing the
-    // Network down fails whatever it still holds, and those completions marshal onto our queue,
-    // which throws if it has already been stopped.  Queued here they are simply cancelled below.
+    // Left armed, these would go on firing until the drain reaches the queue, each only to find
+    // that there is no Network to use.
+    for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
+        _remove_timer(*timer);
+
+    // Blocking, and so never on the Network's own loop, which ~Network joins.  On ours it cannot
+    // deadlock: everything the Network reports as it goes -- the requests it fails, the connections
+    // it closes, its last status -- is queued here rather than waited for, ahead of the drain.
     _network.reset();
+}
 
-    // One job that settles and then shuts the queue down from inside itself, which is what
-    // `process_job_queue` is written for -- it re-checks the running flag between jobs, so nothing
-    // else in the batch runs once this returns.  `stop()` clears the queue and deletes every armed
-    // `call_later`, so by the time the members below are destroyed there is no job, no timer and no
-    // deferred deleter left that could reach one of them.  None of what a component holds is
-    // thread-safe, so that guarantee is the point rather than a tidiness.
-    //
-    // The dump goes first because a change settles a turn of the loop after it is made, and one
-    // made just before this is still queued ahead of us -- so it runs, and then this writes what it
-    // could not.
-    //
-    // Swallowed rather than propagated: this is a destructor, and a database that cannot be written
-    // is not something the caller tearing Core down can act on.
+void Core::_store_final_dumps() {
+    // Swallowed rather than propagated: a database that cannot be written is not something whoever
+    // is shutting Core down can act on, and the shutdown has to finish regardless.
     try {
-        call_get([this] {
-            if (globals.have_account())
-                configs.store_dumps();
-            _jq.stop();
-        });
+        if (globals.have_account())
+            configs.store_dumps();
     } catch (const std::exception& e) {
-        log::warning(cat, "Could not shut Core's queue down cleanly: {}", e.what());
+        log::warning(cat, "Could not write the config dumps at shutdown: {}", e.what());
     }
 }
 
-network::Network& Core::make_network(network::config::Config config) {
-    if (!config.disk_loop)
-        config.disk_loop = _disk_loop;
-    auto net = std::make_unique<network::Network>(std::move(config));
-    auto& ref = *net;
-    set_network(std::move(net));
-    return ref;
+void Core::shutdown_with(queue_drainer drain, std::function<void(bool forced)> done) {
+    // On the loop's own queue, since `_jq` is what is being drained and an earlier shutdown may
+    // already have stopped it.  Deferred even when already on the loop, so that this returns at
+    // once and the Network is not destroyed underneath whatever called it.
+    _loop.call_later(0us, [this, drain = std::move(drain), done = std::move(done)] {
+        _state = run_state::shutting_down;
+        _network_down();
+        drain(_jq, [this, done](bool forced) {
+            // The dumps after the drain, so that they include whatever the drained work changed,
+            // and a change whose own write a forced drain dropped.
+            _loop.call([this, done, forced] {
+                _store_final_dumps();
+                if (done)
+                    done(forced);
+            });
+        });
+    });
 }
 
-void Core::set_network(std::unique_ptr<network::Network> network) {
+bool Core::shutdown_with(queue_drainer drain) {
+    if (_loop.inside() || _disk_loop->inside())
+        throw std::logic_error{
+                "A Core, or a Client built on one, cannot be shut down or destroyed on Core's loop "
+                "thread or its disk loop thread: the shutdown waits for work that runs there"};
+
+    // Shared rather than on our stack: `done` is still returning on the loop thread when this one
+    // can already have returned.
+    auto result = std::make_shared<std::promise<bool>>();
+    auto forced = result->get_future();
+    shutdown_with(std::move(drain), [result](bool f) { result->set_value(f); });
+    return forced.get();
+}
+
+bool Core::shutdown(std::optional<std::chrono::milliseconds> timeout) {
+    return shutdown_with([timeout](quic::JobQueue& jq, std::function<void(bool)> on_drained) {
+        quic::drain(timeout, std::move(on_drained), jq);
+    });
+}
+
+network::Network& Core::_make_network(network_factory make, network::config::Config config) {
     // Retrieves are signed with the account key, so attaching a network before the account has an
     // identity would fail inside a background retrieve rather than here.  Refuse at the call site,
     // where the ordering mistake actually is.
-    if (network && !globals.have_account())
+    if (!globals.have_account())
         throw no_account{};
 
-    // Replacing an attached Network is unsupported, and unsupported here means unsafe rather than
-    // merely unimplemented: see the TODO in core.hpp.  Refuse rather than corrupt.
-    if (_network)
-        throw network_already_attached{};
+    if (!config.disk_loop)
+        config.disk_loop = _disk_loop;
 
-    // Ownership moves in via release() because the two pointer types differ deliberately: the
-    // parameter is a plain unique_ptr so callers can hand over a std::make_unique, while the
-    // member's deleter (which is just `delete`) is what keeps Network an incomplete type in
-    // core.hpp -- including session_network.hpp there costs ~6x the compile time per file.
-    _network.reset(network.release());
+    // These fire on the network's loop; each hops onto ours before touching anything.  Safe to
+    // capture `this` bare: the Network is destroyed before anything they reach, and ~Network does
+    // not return until no callback of its is still in flight.
+    //
+    // A pushed body is copied because it has to be: the span is the transport's buffer and is only
+    // valid for the duration of this call, so anything deferred must own its bytes.  That cost is
+    // what a push is worth -- a retrieve response arrives the same way and is copied too.
+    config.on_server_push = [this](const network::ed25519_pubkey& node,
+                                   std::string_view endpoint,
+                                   std::span<const std::byte> body) {
+        call([this, node, endpoint = std::string{endpoint}, body = to_vector(body)] {
+            _handle_server_push(node, endpoint, body);
+        });
+    };
 
-    if (_network) {
-        // These fire on the network's loop; each hops onto ours before touching subscription
-        // state.  Safe to capture `this` bare: the Network is declared after `_loop` so it is
-        // destroyed first, and ~Network does not return until no callback of its is still in
-        // flight.
-        // The body is copied because it has to be: the span is the transport's buffer and is only
-        // valid for the duration of this call, so anything deferred must own its bytes.  That cost
-        // is what a push is worth -- a retrieve response arrives the same way and is copied too.
-        //
-        // Which node sent it is deliberately not checked: `_sub_node` is our loop's, and by the
-        // time this runs the answer could have changed anyway.  It does not need to be, either --
-        // everything here is authenticated downstream, replays dedup on the swarm hash, and
-        // configs merge by seqno, so the worst a connected node achieves by pushing us something
-        // is making us do work we would have done anyway.
-        _network->on_server_push = [this](const network::ed25519_pubkey& /*node*/,
-                                          std::string_view endpoint,
-                                          std::span<const std::byte> body) {
-            call([this, endpoint = std::string{endpoint}, body = to_vector(body)] {
-                _handle_server_push(endpoint, body);
-            });
-        };
+    config.on_connection_lost = [this](const network::ed25519_pubkey& node) {
+        call([this, node] {
+            if (_sub_node && _sub_node->remote_pubkey == node)
+                _drop_subscription("connection lost");
+        });
+    };
 
-        _network->on_connection_lost = [this](const network::ed25519_pubkey& node) {
-            call([this, node] {
-                if (_sub_node && _sub_node->remote_pubkey == node)
-                    _drop_subscription("connection lost");
-            });
-        };
+    config.on_connection_established = [this](const network::ed25519_pubkey& node) {
+        call([this, node] {
+            // A rebuilt connection carries no subscription: the far end keyed the old one to the
+            // connection that just went away.  Losing it should already have dropped us, so this
+            // is the case where it somehow did not.
+            if (_subscribed && _sub_node && _sub_node->remote_pubkey == node)
+                _drop_subscription("connection was re-established");
+        });
+    };
 
-        _network->on_connection_established = [this](const network::ed25519_pubkey& node) {
-            call([this, node] {
-                // A rebuilt connection carries no subscription: the far end keyed the old one to
-                // the connection that just went away.  Losing it should already have dropped us,
-                // so this is the case where it somehow did not.
-                if (_subscribed && _sub_node && _sub_node->remote_pubkey == node)
-                    _drop_subscription("connection was re-established");
-            });
-        };
+    // The application's own run here rather than on the Network's thread, where one that waited
+    // on anything of ours could hold up the Network that has to deliver it.
+    config.deliver_app_hooks_through([this](std::function<void()> job) { call(std::move(job)); });
+
+    // On the loop because everything attaching touches -- the retrieve timer above all -- is the
+    // loop's, and constructed there too so that nothing the Network reports from its first moment
+    // can be handled before it is attached.
+    auto* net = _jq.call_get([&] {
+        if (_state == run_state::shutting_down)
+            throw std::logic_error{"Cannot attach a Network to a Core that is shutting down"};
+        if (_network)
+            throw network_already_attached{};
+
+        _network.reset((make ? make(std::move(config))
+                             : std::make_unique<network::Network>(std::move(config)))
+                               .release());
+
+        if (_state == run_state::running)
+            _restart_receiving();
+
+        return _network.get();
+    });
+    return *net;
+}
+
+void detail::call_unless_stopped(quic::JobQueue& jq, std::function<void()> job) {
+    if (jq.inside())
+        return job();
+    try {
+        jq.call_soon(std::move(job));
+    } catch (const std::runtime_error&) {
+        // Stopped by a shutdown, which is the only thing that stops it.
     }
+}
 
-    _update_receiving();
+void Core::wind_down() {
+    detail::call_unless_stopped(_jq, [this] { _wind_down(); });
+}
+
+void Core::resume() {
+    detail::call_unless_stopped(_jq, [this] { _resume(); });
+}
+
+void Core::_wind_down() {
+    if (_state != run_state::running)
+        return;
+    _state = run_state::wound_down;
+
+    for (auto* timer : {&_retrieve_timer, &_sub_timer, &_probe_timer})
+        _remove_timer(*timer);
+
+    // Now rather than at the end of its debounce, which may be after the application has been
+    // suspended.
+    if (globals.have_account() && configs.needs_push())
+        configs.push_now();
+}
+
+void Core::_resume() {
+    if (_state != run_state::wound_down)
+        return;
+    _state = run_state::running;
+
+    if (_network)
+        _restart_receiving();
+
+    if (globals.have_account() && configs.needs_push())
+        configs._schedule_push();
+}
+
+void Core::_restart_receiving() {
+    // A subscription can outlast a wind-down, since the connection it belongs to stays up; it only
+    // needs its timers back.
+    if (_subscribed)
+        _arm_subscription_timers();
+    else
+        _update_receiving();
 
     // The timer's first retrieve is a whole interval away, and until one completes the account sees
-    // nothing new and holds no subscription; so start receiving now as well.  Queued rather than
-    // run here, on the caller's thread.  Requests sent before the network is ready wait for it.
-    if (_network && _receive_on_attach)
+    // nothing new and holds no subscription; so start receiving now as well.  Requests sent before
+    // the network is ready wait for it.
+    if (_receive_on_attach)
         _jq.call_soon([this] { _start_receiving(); });
 }
 
@@ -211,7 +277,7 @@ void Core::_remove_timer(quic::TimerID& timer) {
 }
 
 void Core::_update_receiving() {
-    if (_network && !_retrieve_timer)
+    if (_network && !_retrieve_timer && _state == run_state::running)
         _retrieve_timer = _jq.add_timer(_retrieve_interval, [this] { _start_receiving(); });
     else if (!_network)
         _remove_timer(_retrieve_timer);
@@ -382,8 +448,14 @@ static constexpr int16_t PROBE_NAMESPACE = -3741;
 // A probe is answered or it is not; there is no reason to spend the swarm budget on it.
 static constexpr auto PROBE_TIMEOUT = 10s;
 
-// What the storage server pushes a subscribed client, as the endpoint of a request of its own.
+// What the storage server pushes a subscribed client, as the endpoint of a request of its own: a
+// message, and the end of the subscription when the account stops being the node's to store.
 static constexpr auto NOTIFY_ENDPOINT = "notify"sv;
+static constexpr auto MONITOR_ENDED_ENDPOINT = "monitor_ended"sv;
+
+// The first storage server version to send `monitor_ended`, before which only probing notices that
+// a subscription has stopped applying.
+static constexpr std::array<uint16_t, 3> MONITOR_ENDED_VERSION{2, 12, 0};
 
 // How many times a swarm request is re-aimed after a 421 before it is given up on.
 //
@@ -446,42 +518,47 @@ void Core::_swarm_attempt(std::shared_ptr<SwarmOp> op) {
     net->get_swarm(
             swarm_pubkey,
             false,
-            [this, op = std::move(op), net](
+            [this, op = std::move(op)](
                     network::swarm::swarm_id_t, std::vector<network::service_node> swarm) mutable {
-                auto fail = [&op](int16_t status, std::string why) {
-                    op->on_done(
-                            {false,
-                             status,
-                             std::move(why),
-                             op->spent.empty() ? network::service_node{} : op->spent.back()});
-                };
+                // Onto our queue before anything else: a Network answers on its own thread, and
+                // what follows reads `_network` and finishes the operation, both Core's.  Run
+                // after the Network has gone, it finds none and fails the operation.
+                call([this, op = std::move(op), swarm = std::move(swarm)]() mutable {
+                    auto fail = [&op](int16_t status, std::string why) {
+                        op->on_done(
+                                {false,
+                                 status,
+                                 std::move(why),
+                                 op->spent.empty() ? network::service_node{} : op->spent.back()});
+                    };
 
-                if (swarm.empty())
-                    return fail(network::ERROR_NO_SNODE_POOL, "no swarm members available");
+                    if (swarm.empty())
+                        return fail(network::ERROR_NO_SNODE_POOL, "no swarm members available");
 
-                if (op->prefer) {
-                    auto pinned = *op->prefer;
-                    return _swarm_send(std::move(op), std::move(pinned));
-                }
+                    if (op->prefer) {
+                        auto pinned = *op->prefer;
+                        return _swarm_send(std::move(op), std::move(pinned));
+                    }
 
-                // The first member not already spent.  get_swarm shuffles and partitions by strike
-                // count, so this is the least-struck members first in a random order among equals
-                // -- the right preference anyway; what matters is only that a member already tried
-                // is never chosen again, which is what ends the walk.
-                auto next = std::ranges::find_if(swarm, [&op](const network::service_node& n) {
-                    return std::ranges::find(op->spent, n) == op->spent.end();
+                    // The first member not already spent.  get_swarm shuffles and partitions by
+                    // strike count, so this is the least-struck members first in a random order
+                    // among equals -- the right preference anyway; what matters is only that a
+                    // member already tried is never chosen again, which is what ends the walk.
+                    auto next = std::ranges::find_if(swarm, [&op](const network::service_node& n) {
+                        return std::ranges::find(op->spent, n) == op->spent.end();
+                    });
+
+                    if (next == swarm.end()) {
+                        log::warning(
+                                cat,
+                                "No swarm member left to try for '{}': all {} are spent.",
+                                op->endpoint,
+                                op->spent.size());
+                        return fail(network::ERROR_INVALID_DESTINATION, "no usable swarm member");
+                    }
+
+                    _swarm_send(std::move(op), *next);
                 });
-
-                if (next == swarm.end()) {
-                    log::warning(
-                            cat,
-                            "No swarm member left to try for '{}': all {} are spent.",
-                            op->endpoint,
-                            op->spent.size());
-                    return fail(network::ERROR_INVALID_DESTINATION, "no usable swarm member");
-                }
-
-                _swarm_send(std::move(op), *next);
             });
 }
 
@@ -577,6 +654,9 @@ void Core::_swarm_response(
 }
 
 void Core::_start_receiving() {
+    if (_state != run_state::running)
+        return;
+
     if (!_network) {
         log::debug(cat, "Not retrieving: no network attached");
         return;
@@ -606,13 +686,20 @@ void Core::fetch_user_profile(std::function<void(bool found)> done) {
     auto state = std::make_shared<Core::ProfileFanOut>();
     state->done = std::move(done);
 
-    net->get_swarm(globals.pubkey_x25519(), false, [this, net, state](auto, auto swarm) {
+    net->get_swarm(globals.pubkey_x25519(), false, [this, state](auto, auto swarm) {
         // Onto our own queue rather than the loop's: work queued here is cancelled when Core goes
         // away, so a swarm lookup or an answer landing during teardown is dropped instead of run
         // against components that are already being destroyed.
-        _jq.call([this, net, state, swarm = std::move(swarm)] {
+        _jq.call([this, state, swarm = std::move(swarm)] {
             if (state->concluded)
                 return;
+            // Looked up again rather than carried over from before the hop: shutting down destroys
+            // the Network and then runs what is still queued here.
+            auto* net = _network.get();
+            if (!net) {
+                _conclude_profile_fetch(*state);
+                return;
+            }
             if (swarm.empty()) {
                 // Not an error worth failing loudly over: ordinary receiving still runs, and this
                 // was only ever an attempt to get there sooner.  A swarm of one is still worth
@@ -724,7 +811,12 @@ void Core::_handle_profile_response(
         // Only a config opens it: an answer with nothing in it is the condition this routes around.
         if (!state->concluded && !state->grace_started) {
             state->grace_started = true;
-            _jq.call_later(PROFILE_FETCH_GRACE, [this, state] { _conclude_profile_fetch(*state); });
+            // Nothing more can arrive once shutting down, and nothing can be armed then either.
+            if (_state == run_state::shutting_down)
+                _conclude_profile_fetch(*state);
+            else
+                _jq.call_later(
+                        PROFILE_FETCH_GRACE, [this, state] { _conclude_profile_fetch(*state); });
         }
     }
 
@@ -1021,7 +1113,7 @@ void Core::_maybe_subscribe(const network::service_node& node) {
     call([this, node] {
         // Already have one, or are waiting on one: a subscription is with a single node, and
         // there is no reason to move while it works.
-        if (_sub_node)
+        if (_sub_node || _state != run_state::running)
             return;
 
         auto* net = _network.get();
@@ -1115,15 +1207,16 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
                         // Stop the periodic retrieves: from here the node pushes what arrives, and
                         // the only requests we make are the renew's and the probe's.
                         _remove_timer(_retrieve_timer);
-                        _sub_timer = _jq.add_timer(
-                                SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
-                        _probe_timer = _jq.add_timer(
-                                SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
 
                         log::info(
                                 cat,
                                 "Subscribed to {}; periodic retrieves stopped",
                                 node.remote_pubkey.hex());
+
+                        if (_state != run_state::running)
+                            return;
+
+                        _arm_subscription_timers();
 
                         // One last retrieve, against the member we just subscribed with.  Sent
                         // directly: `_start_receiving` declines once a subscription is held.
@@ -1140,6 +1233,16 @@ void Core::_send_subscribe(network::Network* net, network::service_node node) {
             });
 }
 
+void Core::_arm_subscription_timers() {
+    _sub_timer = _jq.add_timer(SUBSCRIPTION_RENEW_INTERVAL, [this] { _subscription_renew(); });
+
+    // TODO: remove the probe, and everything only it uses, once the network requires storage
+    // server 2.12.0 or later.
+    if (_sub_node->storage_server_version < MONITOR_ENDED_VERSION)
+        _probe_timer =
+                _jq.add_timer(SUBSCRIPTION_PROBE_INTERVAL, [this] { _subscription_probe(); });
+}
+
 void Core::_subscription_renew() {
     if (!_sub_node)
         return;
@@ -1151,10 +1254,10 @@ void Core::_subscription_renew() {
 // Asks the subscribed node to retrieve a namespace that is always empty, purely for the 421 we get
 // back if it has stopped holding our swarm.
 //
-// This exists because a subscription that has stopped applying is *silent*.  The storage server
-// runs no swarm check when subscribing and none when a swarm changes underneath one:
-// `get_notifiers` simply stops matching, so a client that has stopped retrieving cannot tell
-// "nothing has been sent to me" from "I am subscribed to a node that no longer holds my messages".
+// Only for a node older than storage server 2.12.0.  From that version a node that stops storing
+// the account says so with `monitor_ended`; before it, a subscription that has stopped applying is
+// *silent*, so a client that has stopped retrieving cannot tell "nothing has been sent to me" from
+// "I am subscribed to a node that no longer holds my messages".
 //
 // It is deliberately the cheapest question that still produces a 421.  The storage server decides
 // that from the pubkey alone, on the first two lines of its retrieve handler -- before the
@@ -1169,10 +1272,6 @@ void Core::_subscription_renew() {
 // - that no swarm_pubkey is set on the request, which is what stops the network layer from
 //   quietly retrying a 421 on some other swarm member and reporting success.  We are asking about
 //   this node specifically; an answer from a different one would defeat the point.
-//
-// Temporary.  The storage server is gaining a notification that tells a subscriber outright when
-// its subscription has stopped applying, and carries the replacement swarm with it.  Once that has
-// been deployed widely enough this can go, though it has to outlive the last un-upgraded node.
 void Core::_subscription_probe() {
     if (!_sub_node)
         return;
@@ -1246,7 +1345,17 @@ void Core::_drop_subscription(std::string_view why) {
     _update_receiving();
 }
 
-void Core::_handle_server_push(std::string_view endpoint, std::span<const std::byte> body) {
+void Core::_handle_server_push(
+        const network::ed25519_pubkey& node,
+        std::string_view endpoint,
+        std::span<const std::byte> body) {
+    if (endpoint == MONITOR_ENDED_ENDPOINT)
+        return _handle_monitor_ended(node, body);
+
+    // Which node sent a message is deliberately not checked: `_sub_node` could have changed since,
+    // and it does not need to be -- everything here is authenticated downstream, replays dedup on
+    // the swarm hash, and configs merge by seqno, so the worst a connected node achieves by pushing
+    // us something is making us do work we would have done anyway.
     if (endpoint != NOTIFY_ENDPOINT) {
         log::debug(cat, "Ignoring pushed '{}': not a notification", endpoint);
         return;
@@ -1292,6 +1401,26 @@ void Core::_handle_server_push(std::string_view endpoint, std::span<const std::b
     receive_messages({&msg, 1}, static_cast<config::Namespace>(ns_val), true);
 }
 
+void Core::_handle_monitor_ended(
+        const network::ed25519_pubkey& node, std::span<const std::byte> body) {
+    // The replacement swarm it carries is not used: dropping the subscription goes back to
+    // retrieving, which finds the account's swarm the ordinary way.
+    std::string_view account;
+    try {
+        oxenc::bt_dict_consumer d{to_string_view(body)};
+        account = d.require<std::string_view>("@");
+    } catch (const std::exception& e) {
+        log::warning(cat, "Could not parse pushed monitor_ended: {}", e.what());
+        return;
+    }
+
+    if (!_sub_node || _sub_node->remote_pubkey != node ||
+        !std::ranges::equal(std::as_bytes(std::span{account}), globals.session_id()))
+        return;
+
+    _drop_subscription("node no longer holds our swarm");
+}
+
 PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) {
     // Non-owning: the Network is ours alone, and callbacks below must not keep it alive -- doing so
     // could make the loop thread the last owner and run ~Network there.
@@ -1299,17 +1428,14 @@ PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) 
     if (!net)
         throw std::logic_error{"prefetch_pfs_keys called without a network object"};
 
-    // One copy of session_id for async use; subsequently moved into lambdas.
-    b33 sid;
-    std::ranges::copy(session_id, sid.begin());
-
     // Skip the fetch if the cached entry is still fresh, or a recent NAK suppresses retrying.
     // Otherwise determine whether we have a stale (but usable) key or no key at all.
     auto status = PfsKeyStatus::fetching;
     {
         auto conn = db.conn();
         if (auto row = conn.prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
-                    "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?", sid)) {
+                    "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?",
+                    session_id)) {
             auto [fetched_at, nak_at] = *row;
             if (fetched_at) {
                 auto age = clock_now_s() - from_epoch_s(*fetched_at);
@@ -1349,38 +1475,56 @@ PfsKeyStatus Core::prefetch_pfs_keys(std::span<const std::byte, 33> session_id) 
         }
     }
 
-    // The swarm is indexed by the x25519 pubkey — the session_id without its 0x05 prefix.
-    network::x25519_pubkey x25519_pub;
-    std::ranges::copy(session_id.subspan<1>(), x25519_pub.begin());
-
-    auto now_ms = epoch_ms(clock_now_ms());
-
-    // AccountPubkeys (-21) allows unauthenticated retrieve: no signature needed.
-    nlohmann::json params = {
-            {"pubkey", oxenc::to_hex(session_id)},
-            {"namespace", static_cast<int16_t>(config::Namespace::AccountPubkeys)},
-    };
-
-    _swarm_request(
-            x25519_pub,
-            "retrieve",
-            [body = params.dump()](const network::service_node&) { return to_vector(body); },
-            [this, sid = std::move(sid)](SwarmResponse res) {
-                if (!res.ok() || !res.body) {
-                    log::warning(
-                            cat,
-                            "Failed to fetch PFS keys for {}: {}",
-                            sid,
-                            res.timeout ? "timed out"
-                            : res.body  ? *res.body
-                                        : "request failed");
-                    _pfs_fetch_done(sid, PfsKeyFetch::failed);
-                    return;
-                }
-
-                return _handle_pfs_response(sid, std::move(*res.body));
-            });
+    if (_loop.inside())
+        _fetch_pfs_keys(session_id);
+    else {
+        // Copied, since the job may run after the caller's span has gone.
+        b33 sid;
+        std::ranges::copy(session_id, sid.begin());
+        call([this, sid] { _fetch_pfs_keys(sid); });
+    }
     return status;
+}
+
+void Core::_fetch_pfs_keys(std::span<const std::byte, 33> session_id) {
+    // Kept for the answer, which arrives long after this returns.
+    b33 sid;
+    std::ranges::copy(session_id, sid.begin());
+    try {
+        // The swarm is indexed by the x25519 pubkey — the session_id without its 0x05 prefix.
+        network::x25519_pubkey x25519_pub;
+        std::ranges::copy(session_id.subspan<1>(), x25519_pub.begin());
+
+        // AccountPubkeys (-21) allows unauthenticated retrieve: no signature needed.
+        nlohmann::json params = {
+                {"pubkey", oxenc::to_hex(sid)},
+                {"namespace", static_cast<int16_t>(config::Namespace::AccountPubkeys)},
+        };
+
+        _swarm_request(
+                x25519_pub,
+                "retrieve",
+                [body = params.dump()](const network::service_node&) { return to_vector(body); },
+                [this, sid](SwarmResponse res) {
+                    if (!res.ok() || !res.body) {
+                        log::warning(
+                                cat,
+                                "Failed to fetch PFS keys for {}: {}",
+                                sid,
+                                res.timeout ? "timed out"
+                                : res.body  ? *res.body
+                                            : "request failed");
+                        _pfs_fetch_done(sid, PfsKeyFetch::failed);
+                        return;
+                    }
+
+                    return _handle_pfs_response(sid, std::move(*res.body));
+                });
+    } catch (const std::exception& e) {
+        // Otherwise the sends queued behind this fetch would wait for it for ever.
+        log::warning(cat, "Could not start a PFS key fetch for {}: {}", sid, e.what());
+        _pfs_fetch_done(sid, PfsKeyFetch::failed);
+    }
 }
 
 bool Core::_store_pfs_keys(
@@ -1673,44 +1817,34 @@ void Core::_do_send_dm(
         const ed25519::OptionalPrivKeySpan& pro_privkey,
         std::chrono::milliseconds ttl,
         bool force_v2) {
-    auto fire_status = [&](MessageSendStatus status) {
-        if (callbacks.message_send_status) {
-            try {
-                callbacks.message_send_status(message_id, status, std::nullopt);
-            } catch (const std::exception& e) {
-                log::error(cat, "message_send_status callback threw: {}", e.what());
-            }
-        }
-    };
-
-    // Look up cached PFS keys for the recipient.
-    using X = sqlite::blob_guts<b32>;
-    using M = sqlite::blob_guts<std::array<std::byte, 1184>>;
-    auto row = db.conn()
-                       .prepared_maybe_get<
-                               std::optional<int64_t>,
-                               std::optional<int64_t>,
-                               std::optional<X>,
-                               std::optional<M>>(
-                               "SELECT fetched_at, nak_at, pubkey_x25519, pubkey_mlkem768"
-                               " FROM pfs_key_cache WHERE session_id = ?",
-                               recipient);
-
-    const b32* pfs_x25519 = nullptr;
-    const std::array<std::byte, 1184>* pfs_mlkem768 = nullptr;
-    if (row) {
-        auto& [fetched_at, nak_at, pk_x, pk_m] = *row;
-        if (fetched_at && pk_x && pk_m) {
-            pfs_x25519 = &static_cast<const b32&>(*pk_x);
-            pfs_mlkem768 = &static_cast<const std::array<std::byte, 1184>&>(*pk_m);
-        }
-    }
-
     // Encrypt the message.  v2 (PFS or nopfs) produces the complete wire format directly
     // (0x00 0x02 | ki | E | mlkem_ct | encrypted_inner) — no protobuf wrapping.  v1 uses
     // encode_dm_v1 which wraps in Envelope + WebSocketMessage protobufs.
     std::vector<std::byte> payload;
     try {
+        // Look up cached PFS keys for the recipient.
+        using X = sqlite::blob_guts<b32>;
+        using M = sqlite::blob_guts<std::array<std::byte, 1184>>;
+        auto row = db.conn()
+                           .prepared_maybe_get<
+                                   std::optional<int64_t>,
+                                   std::optional<int64_t>,
+                                   std::optional<X>,
+                                   std::optional<M>>(
+                                   "SELECT fetched_at, nak_at, pubkey_x25519, pubkey_mlkem768"
+                                   " FROM pfs_key_cache WHERE session_id = ?",
+                                   recipient);
+
+        const b32* pfs_x25519 = nullptr;
+        const std::array<std::byte, 1184>* pfs_mlkem768 = nullptr;
+        if (row) {
+            auto& [fetched_at, nak_at, pk_x, pk_m] = *row;
+            if (fetched_at && pk_x && pk_m) {
+                pfs_x25519 = &static_cast<const b32&>(*pk_x);
+                pfs_mlkem768 = &static_cast<const std::array<std::byte, 1184>&>(*pk_m);
+            }
+        }
+
         auto seed = globals.account_seed();
         auto ed_sec = seed.ed25519_secret();
 
@@ -1736,12 +1870,12 @@ void Core::_do_send_dm(
                 payload.size());
     } catch (const std::exception& e) {
         log::warning(cat, "send_dm: encryption failed for message {}: {}", message_id, e.what());
-        fire_status(MessageSendStatus::encrypt_failed);
+        _send_status(message_id, MessageSendStatus::encrypt_failed);
         return;
     }
 
     // Dispatch to swarm.
-    fire_status(MessageSendStatus::sending);
+    _send_status(message_id, MessageSendStatus::sending);
     try {
         _send_to_swarm(
                 recipient,
@@ -1749,20 +1883,27 @@ void Core::_do_send_dm(
                 std::move(payload),
                 ttl,
                 [this, message_id](bool success, std::optional<std::string_view> swarm_hash) {
-                    if (callbacks.message_send_status) {
-                        try {
-                            callbacks.message_send_status(
-                                    message_id,
-                                    success ? MessageSendStatus::success
-                                            : MessageSendStatus::network_error,
-                                    swarm_hash);
-                        } catch (const std::exception& e) {
-                            log::error(cat, "message_send_status callback threw: {}", e.what());
-                        }
-                    }
+                    _send_status(
+                            message_id,
+                            success ? MessageSendStatus::success : MessageSendStatus::network_error,
+                            swarm_hash);
                 });
     } catch (const std::logic_error&) {
-        fire_status(MessageSendStatus::no_network);
+        _send_status(message_id, MessageSendStatus::no_network);
+    } catch (const std::exception& e) {
+        log::warning(cat, "send_dm: could not dispatch message {}: {}", message_id, e.what());
+        _send_status(message_id, MessageSendStatus::network_error);
+    }
+}
+
+void Core::_send_status(
+        int64_t message_id, MessageSendStatus status, std::optional<std::string_view> swarm_hash) {
+    if (!callbacks.message_send_status)
+        return;
+    try {
+        callbacks.message_send_status(message_id, status, swarm_hash);
+    } catch (const std::exception& e) {
+        log::error(cat, "message_send_status callback threw: {}", e.what());
     }
 }
 
@@ -1808,61 +1949,86 @@ int64_t Core::send_dm(
         bool force_v2) {
     auto id = _next_message_id++;
 
+    if (_loop.inside()) {
+        send_dm(id, recipient_session_id, content, sent_timestamp, pro_privkey, ttl, force_v2);
+        return id;
+    }
+
+    // Copied, since the job may run after the caller's spans have gone; the key into storage that
+    // is wiped when the job is done with it.
+    b33 recipient;
+    std::ranges::copy(recipient_session_id, recipient.begin());
+    std::optional<cleared_b64> pro_key;
+    if (pro_privkey)
+        std::memcpy(pro_key.emplace().data(), pro_privkey->data(), 64);
+
+    call([this,
+          id,
+          recipient,
+          content = std::vector<std::byte>{content.begin(), content.end()},
+          sent_timestamp,
+          pro_key = std::move(pro_key),
+          ttl,
+          force_v2] {
+        send_dm(id,
+                recipient,
+                content,
+                sent_timestamp,
+                pro_key ? ed25519::OptionalPrivKeySpan{*pro_key} : ed25519::OptionalPrivKeySpan{},
+                ttl,
+                force_v2);
+    });
+    return id;
+}
+
+void Core::send_dm(
+        int64_t id,
+        std::span<const std::byte, 33> recipient,
+        std::span<const std::byte> content,
+        sys_ms sent_timestamp,
+        const ed25519::OptionalPrivKeySpan& pro_privkey,
+        std::chrono::milliseconds ttl,
+        bool force_v2) {
     log::debug(
             cat,
             "send_dm: message {} to {} ({}B content)",
             id,
-            oxenc::to_hex(recipient_session_id),
+            oxenc::to_hex(recipient),
             content.size());
 
     // Check cache state to decide whether we can send immediately or must queue.
-    auto conn = db.conn();
-    auto row = conn.prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
-            "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?",
-            recipient_session_id);
-
-    bool have_cached_key = false;
-    bool is_nak = false;
-
-    if (row) {
-        auto& [fetched_at, nak_at] = *row;
-        if (fetched_at)
-            have_cached_key = true;
-        else if (nak_at)
-            is_nak = true;
+    bool known;
+    try {
+        auto row = db.conn().prepared_maybe_get<std::optional<int64_t>, std::optional<int64_t>>(
+                "SELECT fetched_at, nak_at FROM pfs_key_cache WHERE session_id = ?", recipient);
+        known = row && (std::get<0>(*row) || std::get<1>(*row));
+    } catch (const std::exception& e) {
+        log::warning(cat, "send_dm: could not prepare message {}: {}", id, e.what());
+        return _send_status(id, MessageSendStatus::encrypt_failed);
     }
 
-    if (have_cached_key || is_nak) {
-        // Can send immediately: either we have keys (use v2 PFS) or it's a NAK (use v1 or v2
-        // nopfs).
-        _do_send_dm(id, recipient_session_id, content, sent_timestamp, pro_privkey, ttl, force_v2);
-    } else if (_network) {
-        // No cache entry at all: need to fetch keys first.  Queue the send and initiate a
-        // prefetch; _pfs_fetch_done() releases it when the fetch settles, whatever the outcome.
-        PendingSend pending;
-        pending.id = id;
-        std::ranges::copy(recipient_session_id, pending.recipient.begin());
-        pending.content.assign(content.begin(), content.end());
-        pending.sent_timestamp = sent_timestamp;
-        if (pro_privkey) {
-            auto& stored = pending.pro_privkey.emplace();
-            std::memcpy(stored.data(), pro_privkey->data(), 64);
-        }
-        pending.ttl = ttl;
-        pending.force_v2 = force_v2;
-        _pending_sends.push_back(std::move(pending));
+    // Either we have keys (use v2 PFS) or it is a NAK (use v1 or v2 nopfs): send at once.
+    if (known)
+        return _do_send_dm(id, recipient, content, sent_timestamp, pro_privkey, ttl, force_v2);
 
-        if (callbacks.message_send_status)
-            callbacks.message_send_status(id, MessageSendStatus::awaiting_keys, std::nullopt);
+    if (!_network)
+        return _send_status(id, MessageSendStatus::no_network);
 
-        prefetch_pfs_keys(recipient_session_id);
-    } else {
-        // No cache and no network: fire immediate failure.
-        if (callbacks.message_send_status)
-            callbacks.message_send_status(id, MessageSendStatus::no_network, std::nullopt);
-    }
+    // No cache entry at all: need to fetch keys first.  Queue the send and start the fetch;
+    // _pfs_fetch_done() releases it when the fetch settles, whatever the outcome.
+    PendingSend pending;
+    pending.id = id;
+    std::ranges::copy(recipient, pending.recipient.begin());
+    pending.content.assign(content.begin(), content.end());
+    pending.sent_timestamp = sent_timestamp;
+    if (pro_privkey)
+        std::memcpy(pending.pro_privkey.emplace().data(), pro_privkey->data(), 64);
+    pending.ttl = ttl;
+    pending.force_v2 = force_v2;
+    _pending_sends.push_back(std::move(pending));
 
-    return id;
+    _send_status(id, MessageSendStatus::awaiting_keys);
+    _fetch_pfs_keys(recipient);
 }
 
 int64_t Core::send_dm(

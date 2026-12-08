@@ -1,3 +1,5 @@
+#include <oxenc/bt_producer.h>
+
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <session/config/contacts.hpp>
@@ -813,4 +815,111 @@ TEST_CASE("Configs: a push already in flight is not duplicated", "[core][configs
         c->configs.push_now();
         CHECK(c.net->sent_requests.size() == 1);
     });
+}
+
+TEST_CASE(
+        "Configs: a merge handled while shutting down is still reported",
+        "[core][configs][shutdown]") {
+    std::vector<config::Namespace> reported;
+    core::callbacks cbs;
+    cbs.configs_changed = [&](std::span<const config::Namespace> changed) {
+        reported.insert(reported.end(), changed.begin(), changed.end());
+    };
+    TempCore c{cbs};
+    auto pushed = TestHelper::on_loop(*c, [&] {
+        return contacts_from_another_device(
+                c, "050000000000000000000000000000000000000000000000000000000000000001");
+    });
+    auto incoming = as_swarm_messages(pushed);
+
+    // Let the push the new account owes fall due, with no network to send it, so that nothing is
+    // already scheduled when the shutdown begins.
+    TestHelper::on_loop(*c, [&] {
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+    });
+    REQUIRE_FALSE(TestHelper::on_loop(*c, [&] { return TestHelper::push_scheduled(c->configs); }));
+
+    std::vector<config::Namespace> reported_by_merge;
+    c->shutdown_with([&](quic::JobQueue& jq, std::function<void(bool)> on_drained) {
+        quic::drain(std::nullopt, std::move(on_drained), jq);
+        // Behind the job the drain has just queued to stop the timers.  Something owed a push, as
+        // a merge alongside a change of our own leaves it, is what used to try to arm one.
+        jq.call_soon([&] {
+            c->configs.user_profile().set_name("Leia");
+            c->receive_messages(incoming, config::Namespace::Contacts, true);
+            reported_by_merge = reported;
+        });
+    });
+
+    // By the merge itself, rather than by whatever flushed the configs after it.
+    CHECK(reported_by_merge == std::vector{config::Namespace::Contacts});
+}
+
+TEST_CASE(
+        "Configs: a wind-down pushes what is owed at once, and holds later changes",
+        "[core][configs][push]") {
+    PushableCore c;
+    auto stores_owed = [&] {
+        std::vector<std::optional<std::string>> hashes;
+        for (const auto& sub : c.subrequests())
+            if (sub["method"] == "store")
+                hashes.emplace_back("h{}"_format(hashes.size()));
+        return hashes;
+    };
+
+    // The new account's defaults are owed, and sit in the debounce.
+    REQUIRE(c.net->sent_requests.empty());
+    c->wind_down();
+    TestHelper::drain(*c.core);
+    CHECK(c.only_request().endpoint == "sequence");
+    c.answer(stores_owed());
+    TestHelper::drain(*c.core);
+    REQUIRE_FALSE(TestHelper::on_loop(*c.core, [&] { return c->configs.needs_push(); }));
+
+    // A change made meanwhile is dumped and owed, but not pushed, however long the debounce runs.
+    TestHelper::on_loop(*c.core, [&] { c->configs.user_profile().set_name("Leia"); });
+    TestHelper::drain(*c.core);
+    TestHelper::on_loop(*c.core, [&] {
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+        CHECK(c->configs.needs_push());
+        CHECK_FALSE(c->configs.user_profile().needs_dump());
+    });
+    CHECK(c.net->sent_requests.empty());
+
+    // Resuming schedules it the usual way.
+    c->resume();
+    TestHelper::drain(*c.core);
+    TestHelper::on_loop(*c.core, [&] {
+        CHECK(TestHelper::push_scheduled(c->configs));
+        TestHelper::backdate_push_state(c->configs, 1min, 1min);
+        TestHelper::push_if_due(c->configs);
+    });
+    CHECK(c.only_request().endpoint == "sequence");
+}
+
+TEST_CASE("Configs: a message pushed while wound down is still handled", "[core][configs]") {
+    PushableCore c;
+    auto pushed =
+            TestHelper::on_loop(*c.core, [&] { return push_from_another_device(c.core, "Padmé"); });
+    REQUIRE(pushed.size() == 1);
+
+    c->wind_down();
+    TestHelper::drain(*c.core);
+
+    oxenc::bt_dict_producer d;
+    d.append("@", to_string_view(c->globals.session_id()));
+    d.append("h", "pushedhash");
+    d.append("n", static_cast<int16_t>(config::Namespace::UserProfile));
+    d.append("t", epoch_ms(clock_now_ms()));
+    d.append("z", epoch_ms(clock_now_ms() + 1h));
+    d.append("~", to_string_view(pushed[0]));
+    TestHelper::server_push(
+            *c.net, c.net->current_node.remote_pubkey, "notify", to_span(std::move(d).str()));
+    TestHelper::drain(*c.core);
+
+    CHECK(TestHelper::on_loop(*c.core, [&] {
+              return std::string{c->configs.user_profile().get_name().value_or("")};
+          }) == "Padmé");
 }

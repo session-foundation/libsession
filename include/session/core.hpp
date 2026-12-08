@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <concepts>
+#include <functional>
 #include <memory>
 #include <oxen/quic/loop.hpp>
 #include <session/clock.hpp>
@@ -43,7 +45,7 @@
 /// The apparent exception proves it — Core does parse its own namespaces, the device group and the
 /// account keys, because that state *is* Core's rather than a conversation's.
 ///
-/// Core can drive its own network once one is attached with set_network(), after which it receives
+/// Core can drive its own network once one is attached with make_network(), after which it receives
 /// what the account's swarm stores for it: where the routing mode allows, by subscribing with a
 /// swarm member that then pushes new messages as they arrive, and otherwise by retrieving on a
 /// timer.  Without one it can still be fed inbound messages through receive_messages(), but it
@@ -207,14 +209,34 @@ namespace detail {
     }
 }  // namespace detail
 
-/// Thrown by `set_network` when a Network is already attached.  See the TODO on that method for
-/// what a replacement would have to do first.
+/// Thrown by `make_network` when a Network is already attached: replacing one is not supported.
 struct network_already_attached : std::logic_error {
     network_already_attached() :
             std::logic_error{
                     "This Core already has a Network attached; replacing it is not yet "
                     "supported"} {}
 };
+
+/// Whether Core is starting work on its own -- polling, renewing a subscription, pushing configs it
+/// has changed -- or has stopped doing so, for a while (`Core::wind_down`) or for good
+/// (`Core::shutdown`).
+///
+/// Every place that would start something of its own accord asks this first, on Core's loop.  A
+/// shutdown has to be able to run what is already queued without that work starting more: the
+/// drain has stopped the queue's timers by then, so arming one would fail part-way through a job.
+/// A wind-down wants the same quiet for its own reason: the application may be suspended at any
+/// moment, so nothing should be started that it could not finish.
+enum class run_state {
+    running,
+    wound_down,
+    shutting_down,
+};
+
+namespace detail {
+    /// Runs `job` on `jq`, inline if this already is its loop, or does nothing if a shutdown has
+    /// stopped `jq`: the behaviour `wind_down` and `resume` promise once one has begun.
+    void call_unless_stopped(quic::JobQueue& jq, std::function<void()> job);
+}  // namespace detail
 
 /// Opens the account without inventing an identity for it.
 ///
@@ -331,6 +353,12 @@ class Core {
     quic::TimerID _retrieve_timer;
     void _remove_timer(quic::TimerID& timer);
     void _update_receiving();
+
+    // The two halves of a shutdown either side of the drain, both on the loop and both harmless to
+    // repeat: the first stops receiving and destroys the Network, the second writes the config
+    // dumps.
+    void _network_down();
+    void _store_final_dumps();
 
     // What attaching a network and the retrieve timer both call: sends a retrieve, unless there is
     // no network or a subscription is already delivering.
@@ -470,6 +498,15 @@ class Core {
     void _maybe_subscribe(const network::service_node& node);
     void _send_subscribe(network::Network* net, network::service_node node);
 
+    // The renewal, and the probe for a node too old to say when the subscription ends.
+    void _arm_subscription_timers();
+
+    // What attaching a network and resuming both do: receive from now on, and at once.
+    void _restart_receiving();
+
+    void _wind_down();
+    void _resume();
+
     // Re-sends the subscribe, so that the server's expiry never elapses on a connection that is
     // still up.
     void _subscription_renew();
@@ -482,8 +519,14 @@ class Core {
     // Gives up the subscription and returns to periodic retrieves.
     void _drop_subscription(std::string_view why);
 
-    // Feeds one pushed message in as though it had been retrieved.
-    void _handle_server_push(std::string_view endpoint, std::span<const std::byte> body);
+    // Feeds one pushed message in as though it had been retrieved, or ends the subscription when
+    // the node says it no longer stores us.
+    void _handle_server_push(
+            const network::ed25519_pubkey& node,
+            std::string_view endpoint,
+            std::span<const std::byte> body);
+    void _handle_monitor_ended(
+            const network::ed25519_pubkey& node, std::span<const std::byte> body);
 
     // Decrypts and dispatches one-to-one messages from Namespace::Default.
     void _handle_direct_messages(std::span<const SwarmMessage> messages);
@@ -501,8 +544,9 @@ class Core {
     // Stores a NAK (no keys found) for a remote session_id in the pfs_key_cache.
     void _store_pfs_nak(std::span<const std::byte, 33> session_id);
 
-    // Monotonic message ID counter for send_dm().
-    int64_t _next_message_id{1};
+    // Monotonic message ID counter for send_dm().  Atomic because the id is taken on the caller's
+    // thread, so that send_dm can return it without waiting for the loop.
+    std::atomic<int64_t> _next_message_id{1};
 
     // Queued sends waiting for a PFS key fetch to complete.
     struct PendingSend {
@@ -515,6 +559,29 @@ class Core {
         bool force_v2;
     };
     std::vector<PendingSend> _pending_sends;
+
+    // The public send_dm's work, on the loop, under the id it has already taken: sends at once if
+    // the recipient's keys (or their absence) are known, and otherwise queues the send behind a
+    // key fetch.
+    void send_dm(
+            int64_t id,
+            std::span<const std::byte, 33> recipient,
+            std::span<const std::byte> content,
+            sys_ms sent_timestamp,
+            const ed25519::OptionalPrivKeySpan& pro_privkey,
+            std::chrono::milliseconds ttl,
+            bool force_v2);
+
+    // prefetch_pfs_keys's fetch, on the loop.  Ends in _pfs_fetch_done however it goes.
+    void _fetch_pfs_keys(std::span<const std::byte, 33> session_id);
+
+    // Reports a send's status to the application, containing whatever its handler throws: a status
+    // is reported from deep inside a send, where an escaping exception would end it without a
+    // terminal status.
+    void _send_status(
+            int64_t message_id,
+            MessageSendStatus status,
+            std::optional<std::string_view> swarm_hash = std::nullopt);
 
     // Drains pending sends whose PFS key fetch has completed.
     void _flush_pending_sends(std::span<const std::byte, 33> session_id);
@@ -604,46 +671,132 @@ class Core {
         init();
     }
 
-    /// Detaches from the Network before letting anything be destroyed; see the definition.
+    /// Runs `shutdown()`, with no time limit, before any member is destroyed.  Like `shutdown`, it
+    /// must not run on Core's loop thread or its disk loop thread.
     ~Core();
 
-    /// Set an optional network interface that can be used to make network requests to swarm
-    /// members.  Ownership is taken: nothing else may hold on to the Network.
+    /// Shuts this Core down for good, blocking until it is done: brings the Network down, runs
+    /// everything queued on Core's job queue -- including whatever that work queues in turn -- and
+    /// then writes the config dumps.
     ///
-    /// May only be called once, and only from a thread that is not Core's loop; replacing an
-    /// already-attached Network (including with nullptr) throws `network_already_attached`.
+    /// The Network goes first.  Destroying it fails every request still in flight, so their
+    /// completions are queued before the queue is drained and are run as part of it, and nothing is
+    /// left that could call back once it has finished.
     ///
-    /// TODO: allow the Network to be replaced.  A client that lets the user choose a routing mode
-    /// needs it, and so does anything that has to re-establish swarm state across the swap.  Two
-    /// things block it today:
+    /// `timeout` bounds how long the queued work is given.  If some is still outstanding when it
+    /// runs out the queue is stopped anyway, and that work is dropped; a job already running
+    /// finishes first.  Returns `forced`: true if that happened, false if the queue ran dry.  With
+    /// no timeout this waits for as long as the work takes.
     ///
-    /// - This calls `_update_receiving()` on the caller's thread, which adds and removes the
-    ///   retrieve timer and writes its id, which is otherwise only touched on the loop.
-    ///   `set_retrieve_interval` marshals onto the loop for exactly that reason.
-    /// - Tearing down a Network *invokes* the callbacks it is holding: failing the requests queued
-    ///   in its router and transport is part of `~Network`.  Those callbacks are Core's, they hold
-    ///   a raw `Network*` (see `_swarm_attempt`), and a retrieve continuation among them will call
-    ///   back into a Network whose router has already been destroyed.
+    /// This is the point of no return.  Once it has returned, the only thing to do with the Core is
+    /// destroy it: anything that would queue work on it throws, as posting to a stopped queue does.
     ///
-    /// So a fix is not a `_loop.call` around this body: receiving has to be stopped and in-flight
-    /// swarm work quiesced before the old Network is dropped.
-    void set_network(std::unique_ptr<network::Network> network);
+    /// Safe to call more than once, each call doing whatever is left, which after the first that
+    /// completed is nothing.  `~Core` calls it, so an application only calls it itself to set a
+    /// time limit, or to have the work finished at a moment of its choosing rather than at
+    /// destruction.  A `client::Client` shuts its Core down as part of its own `shutdown`, which is
+    /// what an application using one calls instead.
+    ///
+    /// @throws std::logic_error if called on Core's loop thread or its disk loop thread, which run
+    /// the work this waits for.
+    bool shutdown(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
+
+    /// Hands Core's job queue to the drain in `shutdown_with`: called with that queue, it has to
+    /// start a non-blocking `oxen::quic::drain` of it together with the caller's own queues, and
+    /// have that drain report to `on_drained`.
+    using queue_drainer = std::function<void(
+            quic::JobQueue& core_queue, std::function<void(bool forced)> on_drained)>;
+
+    /// Stops Core starting anything of its own accord, for an application going into the
+    /// background: from the user's point of view it is already suspended, and it will either
+    /// `resume` or `shutdown` shortly -- within a minute, usually much less.  Since Core cannot
+    /// tell how close that shutdown is, it starts as few new requests as it can in the meantime.
+    ///
+    /// Stops the periodic retrieve and a subscription's renewal and probe, and sends at once any
+    /// config push it owes, rather than waiting out the debounce.  Until `resume`, a config change
+    /// is dumped but not pushed, no subscription is started or re-armed, a lost one is not replaced
+    /// by retrieving, and attaching a network does not start receiving.
+    ///
+    /// The Network is not touched: it stays up so that sends and requests already under way can
+    /// finish, messages pushed to a subscription are still received and handled, and a send made
+    /// meanwhile still fetches the keys it needs and goes.  Only `shutdown` brings it down.
+    ///
+    /// Returns at once and takes effect on Core's loop.  Safe to repeat, and does nothing once a
+    /// shutdown has begun.
+    void wind_down();
+
+    /// Ends a wind-down, starting routine work again the way attaching a network does: receiving
+    /// restarts with an immediate retrieve and the periodic one, or a subscription held through the
+    /// wind-down has its renewal (and probe) armed again; and a config push owed meanwhile is
+    /// scheduled in the usual way.
+    ///
+    /// Returns at once and takes effect on Core's loop.  Safe to repeat, and does nothing once a
+    /// shutdown has begun.
+    void resume();
+
+    /// The `shutdown` sequence for a layer built on top of Core whose own job queues hand work to
+    /// Core's and take it back, so that all of them have to be drained together: emptied one at a
+    /// time, whatever one handed to another after that one had stopped would be lost.
+    /// `client::Client` is such a layer.
+    ///
+    /// The Network is brought down, then `drain` is called once, on Core's loop, to drain Core's
+    /// queue with the layer's, and once it reports, the config dumps are written:
+    ///
+    ///     core.shutdown_with([this, timeout](quic::JobQueue& core_queue, auto on_drained) {
+    ///         drain(timeout, std::move(on_drained), core_queue, my_queue);
+    ///     });
+    ///
+    /// Naming Core's queue first has `on_drained` delivered on Core's loop, where the rest of the
+    /// sequence runs, rather than costing a hop back to it.
+    ///
+    /// The first form returns at once, and calls `done` with what the drain reported, on Core's
+    /// loop, as the very last step.  The second blocks until then and returns it, and throws as
+    /// `shutdown` does when called on the wrong thread.  Either is safe to repeat, as `shutdown`
+    /// is.
+    void shutdown_with(queue_drainer drain, std::function<void(bool forced)> done);
+    bool shutdown_with(queue_drainer drain);
+
+    /// Where Core stands; see `run_state`.  Only meaningful on Core's loop, where it changes.
+    run_state state() const { return _state; }
+
+    /// Builds a Network for `make_network`'s factory form from the config it is handed, which it
+    /// must pass on: the config carries the hooks the Network reports to Core through.
+    using network_factory =
+            std::function<std::unique_ptr<network::Network>(network::config::Config config)>;
 
     /// Constructs a Network from `args` and attaches it, returning a reference to it that is valid
-    /// for as long as this Core is.  The usual way to attach one:
+    /// for as long as this Core is.  This is the only way to give Core a Network, and it can be
+    /// done once: a second call throws `network_already_attached`.
     ///
-    ///     core.make_network(net::opt::netid{...}, net::opt::router::session_router());
+    ///     core.make_network(net::opt::netid::testnet(), net::opt::router::session_router());
     ///
     /// Takes what `network::Network`'s constructor takes -- its options, or a `Config` -- and adds
-    /// this Core's disk loop, so that the Network's file work and this Core's run on one thread.  A
-    /// Network built some other way and handed to `set_network` keeps a disk loop of its own.
-    network::Network& make_network(network::config::Config config);
-
+    /// this Core's disk loop, so that the Network's file work and this Core's run on one thread.
+    ///
+    /// The Network is constructed and attached on Core's loop, so that it has Core's hooks from the
+    /// moment it starts.  `opt::on_status_changed` and `opt::on_network_info_changed`, if given,
+    /// are called on Core's loop rather than the Network's: an application's hook then cannot hold
+    /// the Network up, and is not called again once Core has shut down.  (`client::Client` has a
+    /// `make_network` of its own that delivers them through its dispatcher instead.)
+    ///
+    /// @throws no_account if the account has no identity yet: everything a Network is for is
+    /// signed with it.
+    //
     // `C` rather than `Config` by name: this header only declares it, and naming it here would need
     // it complete where the template is defined rather than where it is used.
     template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
     network::Network& make_network(Args&&... args) {
-        return make_network(C{std::forward<Args>(args)...});
+        return _make_network(nullptr, C{std::forward<Args>(args)...});
+    }
+
+    /// As above, but with the Network built by `make` from the finished config rather than as a
+    /// plain `network::Network`: for something that has to construct a type of its own, such as a
+    /// test's stand-in.
+    template <typename... Args, typename C = network::config::Config>
+        requires std::constructible_from<C, Args&&...>
+    network::Network& make_network(network_factory make, Args&&... args) {
+        return _make_network(std::move(make), C{std::forward<Args>(args)...});
     }
 
     /// The loop for blocking file I/O, so that none of it runs on this Core's loop or on the
@@ -676,6 +829,13 @@ class Core {
     ///              pfs_keys_fetched callback will fire when it completes.
     /// - nak     -- a recent fetch returned no keys; re-fetching is suppressed for
     ///              PFS_KEY_NAK_DURATION (1h).
+    ///
+    /// Callable from any thread.  The cache is read on the calling thread, which is what the
+    /// return value describes; the fetch itself is started on Core's loop, so this returns without
+    /// waiting for it.  A fetch that cannot be started is reported, like one that fails, through
+    /// pfs_keys_fetched.
+    ///
+    /// @throws std::logic_error if no network is attached.
     PfsKeyStatus prefetch_pfs_keys(std::span<const std::byte, 33> session_id);
 
     /// Sets the interval between retrieves from the account's swarm while a network is attached and
@@ -689,7 +849,7 @@ class Core {
     /// Takes effect by replacing the active timer, if there is one, and so restarts the interval:
     /// the next retrieve is a full `interval` away rather than at the point the old timer would
     /// have fired.  Attaching a network retrieves immediately and then every `interval`, so setting
-    /// this before `set_network()` costs no initial delay.
+    /// this before `make_network()` costs no initial delay.
     ///
     /// Callable from any thread and at any time: the work is marshalled onto the event loop, so it
     /// may not have taken effect by the time this returns.
@@ -743,6 +903,14 @@ class Core {
     ///
     /// Returns a unique message_id that will later be reported via the message_send_status
     /// callback.
+    ///
+    /// Callable from any thread, and returns at once with the id: the work is done on Core's loop,
+    /// directly if this is called there and otherwise queued with copies of the arguments, since
+    /// the spans only live for the call.  So a status for that id may be reported before this
+    /// returns -- always the case on the loop, where `awaiting_keys` is reported from inside the
+    /// call -- and nothing has necessarily been sent by then.  Everything that goes wrong after the
+    /// id has been taken is reported as a status: a send that cannot be prepared as
+    /// `encrypt_failed`, one that cannot be dispatched as `no_network` or `network_error`.
     ///
     /// Version selection:
     /// - If fresh/stale PFS+PQ account keys are cached for the recipient, a v2 PFS message is
@@ -840,9 +1008,9 @@ class Core {
     /// `call_soon` queues it either way; `call_later` queues it after a delay; and `call_get`
     /// blocks the calling thread until `f` has run, handing back whatever it returned.
     ///
-    /// Unlike `loop()`, work put here is *cancelled* when Core goes away, so a job still
-    /// outstanding is dropped rather than run against half-destroyed components.  Queueing onto a
-    /// stopped queue throws rather than doing so silently.
+    /// Unlike `loop()`, work put here is finished -- or dropped, by a `shutdown` whose time limit
+    /// ran out -- before Core's components go, so no job can run against half-destroyed ones.
+    /// Queueing once the queue has been shut down throws rather than doing so silently.
     template <typename F>
     void call(F&& f) {
         _jq.call(std::forward<F>(f));
@@ -905,18 +1073,24 @@ class Core {
             std::span<const SwarmMessage> messages, config::Namespace ns, bool is_final);
 
   private:
+    // What both forms of `make_network` come down to: Core's hooks and the application's, rerouted,
+    // go into `config`, and the Network is built from it and attached on the loop.
+    network::Network& _make_network(network_factory make, network::config::Config config);
+
     // Set at the end of init(), i.e. once construction is complete and another thread could
     // reach a component.  Read by CoreComponent::on_loop() so that the components' `init()`,
     // which necessarily runs on the constructing thread, is not treated as misuse.
     bool _constructed = false;
 
+    // See `run_state`.  Touched only on the loop.
+    run_state _state = run_state::running;
+
     // Where component work runs.  A queue of our own rather than the loop's shared one so that
-    // whatever is still outstanding is *cancelled* when Core goes away instead of running against
-    // components that are already destroyed -- the same reason Client keeps its own.
+    // `shutdown` can drain and stop it before any component is destroyed, which the loop's own
+    // queue cannot be -- the same reason Client keeps its own.
     //
-    // Declared near the bottom so it is destroyed early, before the components its jobs reach.  It
-    // has to be destroyed while `_loop` is still alive, which it is: `_loop` is declared first and
-    // so is destroyed last.
+    // It has to be destroyed while `_loop` is still alive, which it is: `_loop` is declared first
+    // and so is destroyed last.
     quic::JobQueue _jq{_loop};
 };
 

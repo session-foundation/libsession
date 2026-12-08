@@ -2,6 +2,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <future>
 #include <nlohmann/json.hpp>
 #include <session/config/user_profile.hpp>
 #include <session/core.hpp>
@@ -235,4 +236,24 @@ TEST_CASE("Profile fetch: every member is asked with a signed retrieve", "[core]
         // any one member's position would ask the wrong question.
         CHECK_FALSE(params.contains("last_hash"));
     }
+}
+
+TEST_CASE(
+        "Profile fetch: a swarm answered as the network goes reaches no network",
+        "[core][profile]") {
+    // The lookup's answer is handled on Core's queue after the Network that gave it is destroyed,
+    // so it has to find there is no Network rather than send through the one it asked.
+    TempCore c;
+    auto* net = attach_mock_network<HoldingNetwork>(*c);
+    net->hold_swarm_lookups = true;
+    auto holding = net->holding.get_future();
+
+    std::promise<bool> fetched;
+    c->fetch_user_profile([&](bool found) { fetched.set_value(found); });
+    holding.wait();
+
+    c.core.reset();
+    auto result = fetched.get_future();
+    REQUIRE(result.wait_for(0s) == std::future_status::ready);
+    CHECK_FALSE(result.get());
 }

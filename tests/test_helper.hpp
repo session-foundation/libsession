@@ -3,8 +3,10 @@
 #include <fmt/format.h>
 #include <oxenc/base64.h>
 
+#include <concepts>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <session/attachments.hpp>
@@ -393,6 +395,9 @@ class TestHelper {
         });
     }
 
+    /// The Network's own loop, which is where a real Network delivers what it completes.
+    static oxen::quic::Loop& network_loop(network::Network& net) { return *net._loop; }
+
     /// Starts receiving as the retrieve timer does: on the loop.  Sends a retrieve unless a
     /// subscription is held, which is when Core itself would not.
     ///
@@ -405,9 +410,39 @@ class TestHelper {
         core.call_get([&core] { core._start_receiving(); });
     }
 
+    /// Pushes `body` at Core as the storage server `node` would, on the Network's loop.
+    static void server_push(
+            network::Network& net,
+            const network::ed25519_pubkey& node,
+            std::string_view endpoint,
+            std::span<const std::byte> body) {
+        net._loop->call_get([&] { net.config.on_server_push(node, endpoint, body); });
+    }
+
+    /// What Core's receiving is doing: whether a subscription is held, and which of its timers --
+    /// the periodic retrieve, the subscription's renewal and its probe -- are armed.  Read on the
+    /// loop itself, so that it can still be asked once Core's queue has stopped.
+    struct Receiving {
+        bool subscribed, poll, renew, probe;
+    };
+    static Receiving receiving(core::Core& core) {
+        return core.loop().call_get([&] {
+            return Receiving{
+                    core._subscribed,
+                    static_cast<bool>(core._retrieve_timer),
+                    static_cast<bool>(core._sub_timer),
+                    static_cast<bool>(core._probe_timer)};
+        });
+    }
+
     /// Stops attaching a network from starting to receive at once, for a test that drives every
     /// retrieve itself.
     static void no_receive_on_attach(core::Core& core) { core._receive_on_attach = false; }
+
+    /// Puts that back, for a test that wants to see a resume start receiving as an attach would.
+    static void receive_on_attach(core::Core& core) {
+        core.call_get([&] { core._receive_on_attach = true; });
+    }
 
     /// Runs `f` on Core's loop and hands back what it returned.
     ///
@@ -454,7 +489,15 @@ class TestHelper {
     static network::SnodePool& snode_pool(network::Network& net) { return *net._snode_pool; }
     static oxen::quic::Loop& disk_loop(network::Network& net) { return *net._disk_loop; }
 
+    /// The config a Network was built from, which is where everything it was given ends up.
+    static const network::config::Config& network_config(network::Network& net) {
+        return net.config;
+    }
+
     static sqlite::Connection db_conn(core::Core& core) { return core.db.conn(); }
+
+    /// Whether Core's job queue still takes work, i.e. no shutdown has stopped it.
+    static bool queue_running(core::Core& core) { return core._jq.is_running(); }
 
     /// Where a url's cached file lives, with the cache key applied.
     ///
@@ -480,6 +523,24 @@ class TestHelper {
     /// Both hop onto the loop themselves rather than leaving it to the caller: what they reach is
     /// a `_`-form on Client, which is what Client's own methods call from inside `_async`, and it
     /// touches the configs.
+    /// Queues `f` on a Client's own job queue, or on its disk queue.  Templates for the same reason
+    /// as `cache_path`.
+    template <typename Client>
+    static void client_call_soon(Client& c, std::function<void()> f) {
+        c._jq.call_soon(std::move(f));
+    }
+    template <typename Client>
+    static void client_post_disk(Client& c, std::function<void()> f) {
+        c._disk_jq->call_soon(std::move(f));
+    }
+
+    /// How many of the three queues a Client shuts down -- Core's, its own and its disk queue --
+    /// still take work.
+    template <typename Client>
+    static int client_queues_running(Client& c) {
+        return queue_running(c.core) + c._jq.is_running() + c._disk_jq->is_running();
+    }
+
     template <typename Client, typename Id>
     static void sync_contact(Client& c, const Id& id) {
         on_loop(c.core, [&] { c._sync_contact(id); });
@@ -636,13 +697,107 @@ SELECT h.hash FROM swarm_hashes h JOIN swarm_nodes n ON n.id = h.node
 /// uses it drives each retrieve itself and counts what was sent.
 ///
 /// `config` for a test that depends on how the network is configured -- which router it uses, say.
-inline MockNetwork* attach_mock_network(core::Core& core, network::config::Config config = {}) {
-    auto net = std::make_unique<MockNetwork>(std::move(config));
-    auto* raw = net.get();
-    raw->core = &core;
+/// `Net` for one that needs a MockNetwork that behaves differently.
+template <std::derived_from<MockNetwork> Net = MockNetwork>
+Net* attach_mock_network(core::Core& core, network::config::Config config = {}) {
     TestHelper::no_receive_on_attach(core);
-    core.set_network(std::move(net));
+    Net* raw = nullptr;
+    core.make_network(
+            [&](network::config::Config c) {
+                auto net = std::make_unique<Net>(std::move(c));
+                net->core = &core;
+                raw = net.get();
+                return net;
+            },
+            std::move(config));
     return raw;
 }
+
+/// A Network with work in flight when it is torn down: it holds the requests and uploads it is
+/// given -- and its swarm lookups, if `hold_swarm_lookups` is set -- and completes them all from
+/// its destructor, on its own loop, as a real Network does as it goes.  Requests and uploads fail,
+/// except that either can be made to succeed, as one that finished in the moments before can.  A
+/// swarm lookup is answered as MockNetwork answers it.  A request `hold_if` turns down is sent as
+/// MockNetwork sends it instead, for the test to answer.
+class HoldingNetwork : public MockNetwork {
+  public:
+    using MockNetwork::MockNetwork;
+
+    bool hold_swarm_lookups = false;
+    bool uploads_succeed = false;
+    std::function<bool(const network::Request&)> hold_if;
+
+    /// The body a held request is answered with, successfully; with none, it fails.
+    std::function<std::optional<std::string>(const network::Request&)> answer_at_teardown;
+
+    /// Set the first time anything is held.
+    std::promise<void> holding;
+
+    void send_request(
+            network::Request request, network::network_response_callback_t callback) override {
+        if (hold_if && !hold_if(request))
+            return MockNetwork::send_request(std::move(request), std::move(callback));
+        _requests.emplace_back(std::move(request), std::move(callback));
+        _held();
+    }
+
+    void upload_file(network::FileUploadRequest request, std::span<const std::byte>) override {
+        _uploads.push_back(std::move(request));
+        _held();
+    }
+
+    void get_swarm(
+            network::x25519_pubkey swarm_pubkey,
+            bool ignore_strike_count,
+            std::function<
+                    void(network::swarm_id_t swarm_id, std::vector<network::service_node> swarm)>
+                    callback) override {
+        if (!hold_swarm_lookups)
+            return MockNetwork::get_swarm(swarm_pubkey, ignore_strike_count, std::move(callback));
+        _lookups.push_back(std::move(callback));
+        _held();
+    }
+
+    /// Answers the swarm lookups held so far, on the Network's own loop, as a real Network does.
+    void answer_lookups() {
+        TestHelper::network_loop(*this).call_get([this] {
+            for (auto& cb : std::exchange(_lookups, {}))
+                MockNetwork::get_swarm({}, false, std::move(cb));
+        });
+    }
+
+    ~HoldingNetwork() override {
+        TestHelper::network_loop(*this).call_get([this] {
+            for (auto& cb : _lookups)
+                MockNetwork::get_swarm({}, false, std::move(cb));
+            for (auto& r : _uploads) {
+                if (uploads_succeed)
+                    r.on_complete(
+                            std::pair{network::file_metadata{"1", 17, {}, {}}, cleared_b32{}},
+                            false);
+                else
+                    r.on_complete(network::ERROR_REQUEST_CANCELLED, false);
+            }
+            for (auto& [request, cb] : _requests) {
+                if (auto body = answer_at_teardown ? answer_at_teardown(request) : std::nullopt)
+                    cb(true, false, 200, {}, std::move(body));
+                else
+                    cb(false, false, network::ERROR_REQUEST_CANCELLED, {}, std::nullopt);
+            }
+        });
+    }
+
+  private:
+    std::vector<std::pair<network::Request, network::network_response_callback_t>> _requests;
+    std::vector<network::FileUploadRequest> _uploads;
+    std::vector<std::function<void(network::swarm_id_t, std::vector<network::service_node>)>>
+            _lookups;
+    bool _holding = false;
+
+    void _held() {
+        if (!std::exchange(_holding, true))
+            holding.set_value();
+    }
+};
 
 }  // namespace session

@@ -465,7 +465,20 @@ void Client::set_high_freq_dispatch_interval(std::chrono::milliseconds interval)
     call([this, interval] { _high_freq_dispatch_interval = interval; });
 }
 
+network::Network& Client::_make_network(
+        core::Core::network_factory make, network::config::Config config) {
+    config.deliver_app_hooks_through(
+            [this](std::function<void()> job) { _dispatch_out(std::move(job)); });
+    auto& net = core.make_network(std::move(make), std::move(config));
+    call([this] { _pump_auto_downloads(); });
+    return net;
+}
+
 void Client::_dispatch_out(std::function<void()> job) {
+    _dispatch(_dispatcher, std::move(job));
+}
+
+void Client::_dispatch(const dispatcher& d, std::function<void()> job) {
     auto guarded = [job = std::move(job)] {
         try {
             job();
@@ -474,8 +487,8 @@ void Client::_dispatch_out(std::function<void()> job) {
         }
     };
 
-    if (_dispatcher)
-        _dispatcher(std::move(guarded));
+    if (d)
+        d(std::move(guarded));
     else
         guarded();
 }
@@ -734,10 +747,56 @@ void Client::set_cache_dir(std::filesystem::path dir) {
     _sweep_cache();
 }
 
+void Client::wind_down() {
+    core.wind_down();
+}
+
+void Client::resume() {
+    // On our queue, which is Core's loop: Core's resume then runs inline, so the pump sees it.
+    core::detail::call_unless_stopped(_jq, [this] {
+        core.resume();
+        _pump_auto_downloads();
+    });
+}
+
 Client::~Client() {
-    // First, while everything a disk job reaches is still here.  On the disk loop, so that a job
-    // already running there finishes before the queue stops rather than alongside it.
-    _disk_loop->call_get([this] { _disk_jq->stop(); });
+    shutdown(std::nullopt, await);
+
+    // That stops every queue, but a non-blocking shutdown started earlier can still be finishing:
+    // see `_shutdowns_running`.
+    std::unique_lock lock{_shutdown_mutex};
+    _shutdown_finished.wait(lock, [this] { return _shutdowns_running == 0; });
+}
+
+void Client::shutdown(std::optional<std::chrono::milliseconds> timeout, result_function<bool> cb) {
+    {
+        std::lock_guard lock{_shutdown_mutex};
+        _shutdowns_running++;
+    }
+    core.shutdown_with(_drainer(timeout), [this, cb = std::move(cb)](bool forced) {
+        // The dispatcher is read before the count drops, after which ~Client may be destroying
+        // it; and the count drops before `cb` is handed over, since `cb` may be what destroys this
+        // Client, and may be run on another thread before the dispatcher returns.
+        auto dispatch = _dispatcher;
+        {
+            std::lock_guard lock{_shutdown_mutex};
+            _shutdowns_running--;
+            _shutdown_finished.notify_all();
+        }
+        if (cb)
+            _dispatch(dispatch, [cb, forced] { cb(Expected<bool>{forced}); });
+    });
+}
+
+bool Client::shutdown(std::optional<std::chrono::milliseconds> timeout, await_t) {
+    return core.shutdown_with(_drainer(timeout));
+}
+
+core::Core::queue_drainer Client::_drainer(std::optional<std::chrono::milliseconds> timeout) {
+    // Core's queue first, so that the drain reports on Core's loop, where the shutdown finishes.
+    return [this, timeout](oxen::quic::JobQueue& core_queue, std::function<void(bool)> on_drained) {
+        oxen::quic::drain(timeout, std::move(on_drained), core_queue, _jq, *_disk_jq);
+    };
 }
 
 void Client::_post_disk(std::function<void()> job) {
@@ -2786,13 +2845,16 @@ void Client::_auto_download(const ConversationId& convo_id, int64_t message_id) 
 }
 
 void Client::_pump_auto_downloads() {
-    if (_auto_pumping)
+    // Without a network every one of them would fail, and be reported failed, without having
+    // started; they wait instead, and attaching a network runs this again, as resuming does after
+    // a wind-down.
+    auto net = core.network();
+    if (_auto_pumping || !net || core.state() != core::run_state::running)
         return;
     _auto_pumping = true;
 
     size_t limit = 1;
-    if (auto net = core.network();
-        net && net->router() != network::opt::router::Type::onion_requests)
+    if (net->router() != network::opt::router::Type::onion_requests)
         limit = get_concurrency(core.globals).value_or(DEFAULT_AUTO_DL_CONCURRENCY);
 
     while (_auto_running < limit && !_auto_pending.empty()) {
@@ -4711,14 +4773,32 @@ void Client::_upload_one(
                     return _fail_attachment_send(client_id);
                 }
 
+                // An upload that finished as the network was going away is handled after it has
+                // gone, with no file server left to name in the url.
+                auto net = core.network();
+                if (!net) {
+                    log::warning(
+                            cat,
+                            "Uploaded attachment {} of message {}, but no network is attached any "
+                            "more",
+                            index,
+                            client_id);
+                    if (on_upload)
+                        (*on_upload)(
+                                index,
+                                0,
+                                0,
+                                unexpected{
+                                        Error{err::network_unavailable, "no network is attached"}});
+                    return _fail_attachment_send(client_id);
+                }
+
                 const auto& [meta, key] = std::get<0>(result);
                 // upload_file always encrypts with the stream scheme, so the url has to say
                 // so: without the fragment a recipient reaches for the legacy scheme and
                 // cannot open the file at all.
                 auto url = network::file_server::generate_download_url(
-                        meta.id,
-                        core.network()->file_server_config,
-                        /*stream_encrypted=*/true);
+                        meta.id, net->file_server_config, /*stream_encrypted=*/true);
 
                 {
                     auto c = core.database().conn();
@@ -6468,6 +6548,11 @@ void Client::_apply_send_status(
         bool sync,
         std::optional<std::string_view> swarm_hash) {
     auto state = state_for(status);
+    // A send that fails while shutting down was cut off by us rather than refused by the swarm, and
+    // nobody can say whether it got there first.
+    if (state == SendState::failed && status != core::MessageSendStatus::encrypt_failed &&
+        core.state() == core::run_state::shutting_down)
+        state = SendState::interrupted;
     std::optional<ConversationId> convo;
     {
         auto c = core.database().conn();

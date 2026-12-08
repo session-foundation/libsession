@@ -66,10 +66,10 @@ namespace detail {
 
         // Returns Core's job queue, which is where component work belongs.
         //
-        // A queue rather than the loop directly so that Core can *cancel* whatever is still
-        // outstanding when it goes away, instead of letting those jobs run against components
-        // that are already being destroyed.  Stopping the queue does not stop the loop, which
-        // Core does not own exclusively once a Network is attached.
+        // A queue rather than the loop directly so that Core's shutdown can drain and stop it
+        // before its components are destroyed, instead of leaving jobs to run against them.
+        // Stopping the queue does not stop the loop, which Core does not own exclusively once a
+        // Network is attached.
         quic::JobQueue& jq();
 
         // Puts `job` on that queue, running it inline if this already is the loop thread.
@@ -90,10 +90,10 @@ namespace detail {
         /// Runs `produce` on Core's job queue and reports what it produced to `cb`, or reports the
         /// reason it could not.
         ///
-        /// This is what makes "`cb` is invoked exactly once" true for everything except a Core
-        /// that is destroyed with the job still queued, which cancels it: the work is database and
-        /// config access, which throws on a disk error, and by then the caller's stack is gone --
-        /// so the handler they gave us is the only way left to tell them.
+        /// This is what makes "`cb` is invoked exactly once" true for everything except a job
+        /// still queued when a shutdown's time limit runs out, which drops it: the work is
+        /// database and config access, which throws on a disk error, and by then the caller's
+        /// stack is gone -- so the handler they gave us is the only way left to tell them.
         ///
         /// On failure a handler taking a value is given a default-constructed one alongside the
         /// error, which it is being told not to read.
