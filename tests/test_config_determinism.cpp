@@ -1,8 +1,7 @@
 // These tests check that config storage round-trips deterministically.
 //
 // Config recovery re-stores an unchanged config to refresh its TTL, rather than pushing a new
-// revision. It depends on two properties that were previously established only by reading the
-// code:
+// revision. It depends on two properties:
 //
 //  1. Loading a config from its stored dump and pushing it again reproduces, byte for byte, the
 //     message that was originally received from the swarm. Identical bytes normally come back
@@ -74,6 +73,24 @@ std::vector<unsigned char> unpad(std::vector<unsigned char> plain) {
     auto it = std::find_if(plain.begin(), plain.end(), [](unsigned char c) { return c != 0; });
     plain.erase(plain.begin(), it);
     return plain;
+}
+
+// Adds enough contacts to `contacts` that the config is too big for one message, so that pushing
+// it splits it into parts.
+void add_multipart_contacts(Contacts& contacts) {
+    for (size_t i = 0; i < 3000; i++) {
+        // Random session IDs compress poorly, which makes the config big enough to be split.
+        std::mt19937_64 rng{i};
+        std::array<unsigned char, 33> random_sessionid;
+        random_sessionid[0] = 0x05;
+        for (int j = 1; j < 33; j += 8)
+            oxenc::write_host_as_little(rng(), random_sessionid.data() + j);
+
+        auto c = contacts.get_or_construct(oxenc::to_hex(random_sessionid));
+        c.nickname = "My friend {}"_format(i);
+        c.approved = true;
+        contacts.set(c);
+    }
 }
 
 }  // namespace
@@ -194,20 +211,7 @@ TEST_CASE(
     // byte-identical after a dump and reload. That depends on the reassembly state that the dump
     // carries in its "*" key.
     Contacts contacts{to_span(user_seed), std::nullopt};
-
-    for (size_t i = 0; i < 3000; i++) {
-        // Random session IDs compress poorly, which makes the config big enough to be split.
-        std::mt19937_64 rng{i};
-        std::array<unsigned char, 33> random_sessionid;
-        random_sessionid[0] = 0x05;
-        for (int j = 1; j < 33; j += 8)
-            oxenc::write_host_as_little(rng(), random_sessionid.data() + j);
-
-        auto c = contacts.get_or_construct(oxenc::to_hex(random_sessionid));
-        c.nickname = "My friend {}"_format(i);
-        c.approved = true;
-        contacts.set(c);
-    }
+    add_multipart_contacts(contacts);
 
     auto [seqno, pushes, obs] = contacts.push();
     REQUIRE(pushes.size() > 1);
@@ -509,5 +513,51 @@ TEST_CASE(
     for (const auto& [ns, digest] : expected) {
         auto wrapped = protos::wrap_config(user_seed, payload, 1, ns);
         CHECK(to_hex(session::hash::hash(32, wrapped)) == digest);
+    }
+}
+
+TEST_CASE(
+        "compressed and multipart pushes match digests recorded earlier",
+        "[config][determinism][compressed]") {
+
+    // The round-trip tests above compare bytes produced within a single run, and the protobuf
+    // test pins only the wrapper, so a change in the compressed output for the same input, such
+    // as one from a zstd upgrade, would pass all of them.  A device re-storing an unchanged config
+    // after such an upgrade would produce different bytes, which the swarm stores as a new
+    // message.  These digests were recorded earlier, so a change in the compressed or multipart
+    // output fails here.  If one is expected, update the digests.
+
+    SECTION("a compressed push") {
+        Contacts contacts{to_span(user_seed), std::nullopt};
+        for (int i = 0; i < 200; i++) {
+            auto c = contacts.get_or_construct("05{:064x}"_format(i));
+            c.nickname = "My friend {}"_format(i);
+            c.approved = true;
+            contacts.set(c);
+        }
+        auto [seqno, pushes, obs] = contacts.push();
+        REQUIRE(pushes.size() == 1);
+
+        // A compressed config starts with "z" once decrypted and unpadded.
+        auto unwrapped = protos::unwrap_config(user_seed, pushes[0], Namespace::Contacts);
+        auto plain = unpad(decrypt(unwrapped, user_seed, "Contacts"));
+        REQUIRE_FALSE(plain.empty());
+        CHECK(plain[0] == 'z');
+
+        CHECK(to_hex(session::hash::hash(32, pushes[0])) ==
+              "37e429344a411f4a2760de53c7e1c8967d57f6f073d12cd02c673d9dbd56247b");
+    }
+
+    SECTION("a multipart push") {
+        Contacts contacts{to_span(user_seed), std::nullopt};
+        add_multipart_contacts(contacts);
+        auto [seqno, pushes, obs] = contacts.push();
+        REQUIRE(pushes.size() > 1);
+        std::vector<unsigned char> all_parts;
+        for (const auto& p : pushes)
+            all_parts.insert(all_parts.end(), p.begin(), p.end());
+        CHECK(pushes.size() == 3);
+        CHECK(to_hex(session::hash::hash(32, all_parts)) ==
+              "081db32e5131929c0d46e2032f720c5bd1e18db9146d9b1b580ae1cf8248752e");
     }
 }

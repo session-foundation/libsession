@@ -359,6 +359,12 @@ LIBSESSION_EXPORT bool groups_keys_replace_message_hash(
 /// before the newest key, or when keeping them would take the older generations over
 /// `Keys::RETAIN_BUDGET`.
 ///
+/// Bytes are also not kept for a generation above the newest key this device holds.  A member
+/// loads such a message when it was left out of a rekey, or when the message arrives before the
+/// rekey that carries the member's key for that generation.  Once the device holds a key for that
+/// generation or a later one, the window and the budget decide as they do for any other generation,
+/// so the hash normally leaves this list and its message can be fetched to retain the bytes.
+///
 /// The client should keep renewing these hashes, but it should not fetch their messages to retain
 /// the bytes, because the bytes would be dropped again.  Every hash returned here is also returned
 /// by `groups_keys_active_hashes` and has no bytes in `groups_keys_active_message`.

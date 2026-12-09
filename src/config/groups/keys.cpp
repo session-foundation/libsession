@@ -252,6 +252,18 @@ bool Keys::retain_message(std::string_view hash, std::span<const unsigned char> 
     return true;
 }
 
+bool Keys::retain_and_enforce(std::string_view hash, std::span<const unsigned char> data) {
+    const bool held_before = key_msgs_.contains(hash);
+    const auto count_before = key_msgs_.size();
+    const auto floor_before = retain_from_gen_;
+    retain_message(hash, data);
+    enforce_retention();
+    // Bytes that were retained and then dropped again straight away leave the count and the
+    // floor as they were, so they are not reported as a change.
+    return key_msgs_.contains(hash) != held_before || key_msgs_.size() != count_before ||
+           retain_from_gen_ != floor_before;
+}
+
 namespace {
     // Returns the highest generation that names each active hash.  The views point into
     // `active_msgs`, which must not be modified while the result is in use.
@@ -338,10 +350,16 @@ bool Keys::enforce_retention() {
                 entry->second = std::max(entry->second, it->second);
         }
 
+    // Bytes are kept only for generations up to the newest key this device holds.  A member left
+    // out of later rekeys still loads those rekey messages, and nothing would ever drop their
+    // bytes, because the newest key the member holds never moves past them.  With no keys held,
+    // `cutoff` already excludes every generation.
+    const auto newest_gen = keys_.empty() ? cutoff : keys_.back().generation;
     auto dropped = std::erase_if(key_msgs_, [&](const auto& item) {
         if (!hash_gen.contains(item.first))
             return true;
-        return body_gen.at(item.second.get()) < cutoff;
+        const auto gen = body_gen.at(item.second.get());
+        return gen < cutoff || gen > newest_gen;
     });
     return raised || dropped > 0;
 }
@@ -1001,8 +1019,7 @@ std::optional<std::span<const unsigned char>> Keys::pending_config() const {
     return std::span<const unsigned char>{pending_key_config_.data(), pending_key_config_.size()};
 }
 
-void Keys::insert_key(
-        std::string_view msg_hash, std::span<const unsigned char> msg_data, key_info&& new_key) {
+void Keys::insert_key(std::string_view msg_hash, key_info&& new_key) {
     // Find all keys with the same generation and see if our key is in there (that is: we are
     // deliberately ignoring timestamp so that we don't add the same key with slight timestamp
     // variations).
@@ -1013,15 +1030,10 @@ void Keys::insert_key(
     for (auto it = gen_begin; it != gen_end; ++it)
         if (it->key == new_key.key) {
             // We already hold this key, but the message may still be new to us.  A supplemental
-            // carries keys we already hold, and the same body can arrive under a second hash.  The
-            // message's hash needs renewing and its bytes may need re-storing, so both are
-            // recorded.  A dump is flagged only when a new hash or new bytes were recorded, so that
-            // re-loading a message whose hash and bytes are both held costs nothing.
-            bool new_hash = active_msgs_[new_key.generation].emplace(msg_hash).second;
-            bool new_bytes = retain_message(msg_hash, msg_data);
-            if (new_bytes)
-                enforce_retention();
-            if (new_hash || new_bytes)
+            // carries keys we already hold, and the same body can arrive under a second hash.
+            // The message's hash needs renewing, so it is recorded.  A dump is flagged only when
+            // the hash is new, so that re-loading a known message costs nothing.
+            if (active_msgs_[new_key.generation].emplace(msg_hash).second)
                 needs_dump_ = true;
             return;
         }
@@ -1035,10 +1047,6 @@ void Keys::insert_key(
         return;
 
     active_msgs_[new_key.generation].emplace(msg_hash);
-    // A supplemental carries every key in `keys_`, so one message reaches this once for each
-    // generation it brings that we did not already hold.  `retain_message()` keeps the first copy
-    // and ignores the others.
-    retain_message(msg_hash, msg_data);
     keys_.insert(it, std::move(new_key));
     remove_expired();
     needs_dump_ = true;
@@ -1311,7 +1319,9 @@ bool Keys::load_key_message(
 
     if (!new_keys.empty()) {
         for (auto& k : new_keys)
-            insert_key(hash, data, std::move(k));
+            insert_key(hash, std::move(k));
+        if (retain_and_enforce(hash, data))
+            needs_dump_ = true;
 
         auto new_key_list = group_keys();
         members.replace_keys(new_key_list, /*dirty=*/false);
@@ -1322,10 +1332,8 @@ bool Keys::load_key_message(
         // other members.  It is retained anyway, so that this device can re-store it for the
         // members it is addressed to.
         active_msgs_[*max_gen].emplace(hash);
-        // The storage server guarantees that identical hashes mean identical message bodies, so a
-        // re-delivery brings bytes we already hold, and the first copy is kept.
-        retain_message(hash, data);
         remove_expired();
+        retain_and_enforce(hash, data);
         // A dump is flagged here even when nothing new was retained, because `remove_expired()`
         // above can prune entries without setting `needs_dump_` itself.
         needs_dump_ = true;
@@ -1384,8 +1392,9 @@ bool Keys::replace_message_hash(std::string_view stored_hash, std::string_view r
 std::unordered_set<std::string> Keys::unretained_hashes() const {
     std::unordered_set<std::string> result;
     const auto cutoff = retention_cutoff();
+    const auto newest_gen = keys_.empty() ? cutoff : keys_.back().generation;
     for (const auto& [hash, gen] : highest_generation_by_hash(active_msgs_))
-        if (gen < cutoff && !key_msgs_.contains(hash))
+        if ((gen < cutoff || gen > newest_gen) && !key_msgs_.contains(hash))
             result.emplace(hash);
     return result;
 }
@@ -1436,12 +1445,6 @@ void Keys::remove_expired() {
         // something) and so it isn't really up to us to keep them alive, since that's a history of
         // the group we apparently don't have access to.
         active_msgs_.clear();
-
-    // Retained bytes are dropped with their hashes, and older generations are further limited by
-    // `RETAIN_WINDOW` and `RETAIN_BUDGET`.  A newer key can move an older generation out of the
-    // window without any hash being dropped, so this runs on every call, not only when hashes
-    // were dropped above.
-    enforce_retention();
 }
 
 bool Keys::needs_rekey() const {

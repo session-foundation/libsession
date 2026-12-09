@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
@@ -27,6 +28,10 @@ enum class SessionIDPrefix {
 namespace config {
     using seqno_t = std::int64_t;
 }
+
+/// This is the time-to-live a message is normally stored to the swarm with.  Group messages are
+/// stored with it.  Config messages are stored with a longer one.
+inline constexpr auto DEFAULT_MESSAGE_TTL = std::chrono::days{14};
 
 /// Create a span of bytes that owns the `size` bytes of memory requested. If allocation fails, this
 /// function throws a runtime exception. The `data` pointer is span must be freed once the span

@@ -134,7 +134,8 @@ class Keys : public ConfigSig {
     /// same message would add another full copy.
     ///
     /// Every key here is also a hash in `active_msgs_`.  Entries are added only by
-    /// `retain_message()`, which only the load paths call, and by `replace_message_hash()`.
+    /// `retain_message()`, which the load paths call through `retain_and_enforce()`, and by
+    /// `replace_message_hash()`.
     /// They are removed by `enforce_retention()`, which works out what survives from
     /// `active_msgs_` and `keys_`.
     std::map<std::string, std::shared_ptr<const std::vector<unsigned char>>, std::less<>> key_msgs_;
@@ -172,15 +173,25 @@ class Keys : public ConfigSig {
     // Returns true if anything was added.
     bool retain_message(std::string_view hash, std::span<const unsigned char> data);
 
+    // Retains `data` as the bytes of the message `hash` and then applies the retention rules.  A
+    // load calls this once, after recording the message's hash under every generation it names,
+    // so that the message is judged by the highest of them.  Returns true if the retained state
+    // changed: bytes are now held for `hash` that were not before, other bytes were dropped, or
+    // `retain_from_gen_` was raised.  Bytes that the rules drop straight after retaining them do
+    // not count as a change.
+    bool retain_and_enforce(std::string_view hash, std::span<const unsigned char> data);
+
     // Returns the lowest generation whose message bytes are kept, after applying `RETAIN_WINDOW`,
-    // `RETAIN_BUDGET` and `retain_from_gen_`.  Every generation from it upwards is kept, and
-    // nothing below it is.  If `over_budget` is given, it is set to whether the budget, rather
-    // than the window or the lack of older messages, decided the cutoff.
+    // `RETAIN_BUDGET` and `retain_from_gen_`.  Nothing below it is kept.  Generations above the
+    // newest key's generation are not kept either; `enforce_retention()` applies that bound.  If
+    // `over_budget` is given, it is set to whether the budget, rather than the window or the lack
+    // of older messages, decided the cutoff.
     int64_t retention_cutoff(bool* over_budget = nullptr) const;
 
-    // Drops retained bytes whose hash is no longer in `active_msgs_`, and bytes whose generation
-    // is below `retention_cutoff()`.  When the budget decided the cutoff, `retain_from_gen_` is
-    // raised to it.  Returns true if anything changed.
+    // Drops retained bytes whose hash is no longer in `active_msgs_`, bytes whose generation is
+    // below `retention_cutoff()`, and bytes whose generation is above the newest key this device
+    // holds.  When the budget decided the cutoff, `retain_from_gen_` is raised to it.  Returns
+    // true if anything changed.
     //
     // The survivors are worked out from `active_msgs_` rather than at each place that drops a
     // hash, so that a new way of dropping a hash cannot leak bytes.
@@ -193,12 +204,9 @@ class Keys : public ConfigSig {
     // Loads existing state from a previous dump of keys data
     void load_dump(std::span<const unsigned char> dump);
 
-    // Inserts a key into the correct place in `keys_`.  `message_data` is the raw message the key
-    // came from, retained alongside the hash so it can be re-stored verbatim later.
-    void insert_key(
-            std::string_view message_hash,
-            std::span<const unsigned char> message_data,
-            key_info&& key);
+    // Inserts a key into the correct place in `keys_`, and records `message_hash` under the key's
+    // generation.  The message's bytes are retained separately, by `retain_and_enforce()`.
+    void insert_key(std::string_view message_hash, key_info&& key);
 
     // Returned the blinding factor for a given session X25519 pubkey.  This depends on the group's
     // seed and thus is only obtainable by an admin account.
@@ -232,16 +240,17 @@ class Keys : public ConfigSig {
     static constexpr auto KEY_EXPIRY = 2 * 30 * 24h;
 
     /// This is how long the message bytes of an older generation are kept after a newer generation
-    /// replaced it, measured against the newest key's timestamp.  Group messages have a 14-day TTL
-    /// and group configs are always encrypted with the newest key, so once an older generation has
-    /// been replaced for longer than that TTL, nothing still on the swarm needs its key.  The
-    /// window is a little longer than the TTL, to allow for timestamps that disagree slightly.
+    /// replaced it, measured against the newest key's timestamp.  Group messages are stored with
+    /// `DEFAULT_MESSAGE_TTL`, and group configs are always encrypted with the newest key, so once
+    /// an older generation has been replaced for longer than that TTL, nothing still on the swarm
+    /// needs its key.  The window is a little longer than the TTL, to allow for timestamps that
+    /// disagree slightly.
     ///
     /// The newest key's timestamp is used rather than the local clock, as in `remove_expired()`.
     /// The current time is never earlier than the newest key's timestamp, so measuring from that
     /// timestamp can keep bytes longer than needed but never drops them too early.  The newest
     /// generation's bytes are always kept.
-    static constexpr auto RETAIN_WINDOW = 15 * 24h;
+    static constexpr auto RETAIN_WINDOW = DEFAULT_MESSAGE_TTL + 24h;
 
     /// This is the most message bytes kept for generations older than the newest.  It bounds a
     /// group that rekeys often within `RETAIN_WINDOW`.  When it is exceeded, whole generations are
@@ -759,6 +768,13 @@ class Keys : public ConfigSig {
     /// for an older generation are dropped when the generation was replaced more than
     /// `RETAIN_WINDOW` before the newest key, or when keeping them would take the older generations
     /// over `RETAIN_BUDGET`.
+    ///
+    /// Bytes are also not kept for a generation above the newest key this device holds.  A member
+    /// loads such a message when it was left out of a rekey, or when the message arrives before the
+    /// rekey that carries the member's key for that generation.  Once the device holds a key for
+    /// that generation or a later one, the window and the budget decide as they do for any other
+    /// generation, so the hash normally leaves this set and its message can be fetched to retain
+    /// the bytes.
     ///
     /// The client should keep renewing these hashes, because they are still in `active_hashes()`,
     /// but it should not fetch their messages to retain the bytes, because the bytes would be

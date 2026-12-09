@@ -1339,10 +1339,9 @@ TEST_CASE("Group Keys - retained message bytes", "[config][groups][keys][recover
 
             // The supplemental holds no key for this member, so the load returns false, but the
             // bytes are still retained.
-            reloaded.keys.dump();
             CHECK_FALSE(reloaded.keys.load_key_message(
                     "keyhash2", supp, t0 + 1000, reloaded.info, reloaded.members));
-            CHECK(reloaded.keys.needs_dump());
+            CHECK(reloaded.keys.active_key_message("keyhash2"));
 
             CHECK(reloaded.keys.size() == member.keys.size());
 
@@ -1841,9 +1840,12 @@ TEST_CASE(
     CHECK(reloaded.keys.unretained_hashes() == std::unordered_set<std::string>{"keyhash1"});
     CHECK(reloaded.keys.active_key_message("keyhash2"));
 
-    // Loading the dropped message again, as a backfill would, does not bring its bytes back.
+    // Loading the dropped message again, as a backfill would, does not bring its bytes back, and
+    // since nothing changed, no dump is flagged.
+    keys.dump();
     g.member->keys.load_key_message("keyhash1", msg1, t0, g.member->info, g.member->members);
     CHECK_FALSE(keys.active_key_message("keyhash1"));
+    CHECK_FALSE(keys.needs_dump());
 }
 
 TEST_CASE(
@@ -1921,4 +1923,92 @@ TEST_CASE(
     reloaded.keys.load_key_message(
             "keyhash1", msgs[0], t0 + 60 * 60 * 1000LL, reloaded.info, reloaded.members);
     CHECK_FALSE(reloaded.keys.active_key_message("keyhash1"));
+    CHECK_FALSE(reloaded.keys.needs_dump());
+}
+
+TEST_CASE(
+        "Group Keys - a supplemental counts against its newest generation, not its oldest",
+        "[config][groups][keys][recovery]") {
+    // A member that is a recipient of a supplemental and already holds every key in it records
+    // the supplemental's hash under each generation it carries, oldest first.  The message belongs
+    // to the newest of them, which the budget does not cover, so loading it must not drop any
+    // older generation's bytes.
+    retention_group g;
+    g.add_members(298);
+    constexpr int64_t t0 = 1'700'000'000'000;
+    constexpr int64_t hour_ms = 60 * 60 * 1000LL;
+    constexpr int rekeys = 80;
+    std::vector<std::vector<unsigned char>> msgs;
+    for (int i = 1; i <= rekeys; i++)
+        msgs.push_back(g.rekey("keyhash" + std::to_string(i), t0 + i * hour_ms));
+    auto& keys = g.member->keys;
+
+    const auto unretained_before = keys.unretained_hashes();
+    REQUIRE_FALSE(unretained_before.empty());
+    size_t older_bytes = 0;
+    for (int i = 1; i < rekeys; i++)
+        if (keys.active_key_message("keyhash" + std::to_string(i)))
+            older_bytes += msgs[i - 1].size();
+    REQUIRE(older_bytes <= groups::Keys::RETAIN_BUDGET);
+
+    // The supplemental is made larger than the room left in the budget, so that counting it
+    // against any older generation would take the older generations over the budget.
+    std::vector<std::string> invited{g.member->session_id};
+    auto supp = g.admin->keys.key_supplement(invited);
+    while (supp.size() <= groups::Keys::RETAIN_BUDGET - older_bytes) {
+        std::vector<unsigned char> seed(32, 0xa5);
+        seed[0] = invited.size() & 0xff;
+        auto sk = sk_from_seed(seed);
+        invited.push_back(session_id_from_ed(std::span<const unsigned char>{sk.data() + 32, 32}));
+        REQUIRE(invited.size() < 256);
+        supp = g.admin->keys.key_supplement(invited);
+    }
+
+    keys.dump();
+    REQUIRE(keys.load_key_message(
+            "supphash", supp, t0 + (rekeys + 1) * hour_ms, g.member->info, g.member->members));
+    CHECK(keys.active_key_message("supphash"));
+    CHECK(keys.unretained_hashes() == unretained_before);
+    for (int i = 1; i < rekeys; i++) {
+        INFO(i);
+        CHECK(static_cast<bool>(keys.active_key_message("keyhash" + std::to_string(i))) ==
+              !unretained_before.count("keyhash" + std::to_string(i)));
+    }
+}
+
+TEST_CASE(
+        "Group Keys - a generation above the newest key held is not retained",
+        "[config][groups][keys][recovery]") {
+    retention_group g;
+    constexpr int64_t t0 = 1'700'000'000'000;
+    g.rekey("keyhash1", t0);
+    auto& keys = g.member->keys;
+
+    // The admin removes the member and rekeys, so the member loads a message for a generation it
+    // holds no key for.  Its hash is renewed like any other, but its bytes are not kept, since
+    // nothing would ever drop them.
+    REQUIRE(g.admin->members.erase(g.member->session_id));
+    auto left_out = session::to_vector(g.admin->keys.rekey(g.admin->info, g.admin->members));
+    REQUIRE(g.admin->keys.load_key_message(
+            "keyhash2", left_out, t0 + day_ms, g.admin->info, g.admin->members));
+    CHECK_FALSE(keys.load_key_message(
+            "keyhash2", left_out, t0 + day_ms, g.member->info, g.member->members));
+    CHECK(keys.active_hashes().count("keyhash2"));
+    CHECK_FALSE(keys.active_key_message("keyhash2"));
+    CHECK(keys.unretained_hashes() == std::unordered_set<std::string>{"keyhash2"});
+
+    auto reloaded = g.reload_member();
+    CHECK(reloaded.keys.active_hashes().count("keyhash2"));
+    CHECK_FALSE(reloaded.keys.active_key_message("keyhash2"));
+    CHECK(reloaded.keys.unretained_hashes() == std::unordered_set<std::string>{"keyhash2"});
+
+    // Once the member holds a key for a later generation, the message belongs to an older
+    // generation within the window.  It is no longer reported as unretained, and loading it again
+    // keeps its bytes.
+    g.admin->members.set(g.admin->members.get_or_construct(g.member->session_id));
+    g.rekey("keyhash3", t0 + 2 * day_ms);
+    CHECK(keys.unretained_hashes().empty());
+    CHECK_FALSE(keys.load_key_message(
+            "keyhash2", left_out, t0 + day_ms, g.member->info, g.member->members));
+    CHECK(keys.active_key_message("keyhash2"));
 }
