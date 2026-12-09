@@ -770,14 +770,24 @@ class Core {
     static constexpr std::chrono::milliseconds PFS_FETCH_RETRY_FIRST = 10s;
     static constexpr std::chrono::milliseconds PFS_FETCH_RETRY_MAX = 5min;
 
-    /// Looks up the X25519 and ML-KEM-768 account public keys of a contact (33-byte 0x05-prefixed
-    /// session ID) if the cache says one is due -- `none` or `refresh_due` -- and none is already
-    /// in flight, so that a send started soon after does not wait on it: for when the user begins
-    /// a message to them.  Completes through `pfs_keys_fetched`.
+    /// Starts a lookup of a contact's PFS/PQ keys if the cache says that one is due, which is when
+    /// its state is `none` or `refresh_due`, and does nothing otherwise.  These are the X25519 and
+    /// ML-KEM-768 account keys that a message to that contact is encrypted to.
     ///
-    /// Returns the state the cache was in when called, which is the state it stays in until a
-    /// lookup started by this or anything else completes.  Callable from any thread.  Throws
-    /// std::logic_error if no network is attached.
+    /// An application should call this when the user starts composing a message to the contact, so
+    /// that the lookup happens while the user is typing.  Without it, a send made while a lookup
+    /// is due does that lookup first, and the user waits for it while the message is sending.
+    /// That makes this call a hint, and never a requirement: if it is not made, or if its lookup
+    /// fails, a send still does whatever lookup it needs.
+    ///
+    /// `session_id` is the contact's 33-byte Session ID.
+    ///
+    /// Returns the state the cache was in when this was called.  The cache stays in that state
+    /// until a lookup of the contact completes, whether this call started it or something else
+    /// did.  If a lookup of the contact is already in flight, this call starts no second one.
+    /// The outcome of the lookup is reported through the `pfs_keys_fetched` callback.
+    ///
+    /// This can be called from any thread.  It throws std::logic_error if no network is attached.
     PfsKeyState prefetch_pfs_keys(std::span<const std::byte, 33> session_id);
 
     /// What this device holds of a contact's PFS/PQ keys and where they stand; see PfsKeyInfo.  For
