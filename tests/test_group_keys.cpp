@@ -672,6 +672,10 @@ TEST_CASE("Group Keys - C API", "[config][groups][keys][c]") {
     for (const auto& m : members)
         REQUIRE(groups_members_size(m.members) == 0);
 
+    // The members have not loaded any keys message yet, so they hold no keys.
+    for (const auto& m : members)
+        CHECK(groups_keys_current_generation(m.keys) == -1);
+
     // add admin account, re-key, distribute
     auto& admin1 = admins[0];
     config_group_member new_admin1;
@@ -1274,9 +1278,9 @@ TEST_CASE("Group Keys - retained message bytes", "[config][groups][keys][recover
     }
 
     SECTION("pruning: bytes are dropped when we hold no keys at all") {
-        // When a client holds no keys at all, `remove_expired()` clears every active hash.
-        // member2 was never given any keys, so loading a supplemental addressed to another member
-        // leaves it in that state.
+        // A client that holds no keys at all records no active hashes, so it retains no bytes.
+        // member2 was never given any keys, and the supplemental it loads is addressed to another
+        // member.
         auto supp = admin.keys.key_supplement(member.session_id);
 
         REQUIRE(member2.keys.size() == 0);
@@ -1671,6 +1675,16 @@ struct retention_group {
 
 constexpr int64_t day_ms = 24 * 60 * 60 * 1000LL;
 
+// Returns a valid session id that belongs to no client in these tests.  Different values of `i`
+// give different session ids.
+std::string other_session_id(int i) {
+    std::vector<unsigned char> seed(32, 0x77);
+    seed[0] = i & 0xff;
+    seed[1] = (i >> 8) & 0xff;
+    auto sk = sk_from_seed(seed);
+    return session_id_from_ed(std::span<const unsigned char>{sk.data() + 32, 32});
+}
+
 }  // namespace
 
 TEST_CASE(
@@ -1735,6 +1749,196 @@ TEST_CASE(
                         "badhash", bytes, t0, g.member->info, g.member->members),
                 session::config::config_parse_error);
         CHECK_FALSE(g.member->keys.active_hashes().count("badhash"));
+    }
+}
+
+TEST_CASE(
+        "Group Keys - a key message that starts like a dict but does not parse is rejected with a "
+        "config error",
+        "[config][groups][keys][recovery]") {
+    retention_group g;
+    constexpr int64_t t0 = 1'700'000'000'000;
+    auto valid = session::to_vector(g.admin->keys.rekey(g.admin->info, g.admin->members));
+
+    std::vector<std::vector<unsigned char>> bad;
+    // The nonce is an integer instead of a string.
+    bad.push_back(session::to_vector("d1:#i1ee"sv));
+    // The nonce key has no value.
+    bad.push_back(session::to_vector("d1:#e"sv));
+    // A valid message cut short at several points.
+    for (auto len : {valid.size() / 4, valid.size() / 2, valid.size() - 70})
+        bad.emplace_back(valid.begin(), valid.begin() + len);
+
+    for (const auto& bytes : bad) {
+        INFO(oxenc::to_hex(bytes.begin(), bytes.end()));
+        CHECK_THROWS_AS(
+                g.member->keys.load_key_message(
+                        "badhash", bytes, t0, g.member->info, g.member->members),
+                session::config::config_parse_error);
+        CHECK_FALSE(g.member->keys.active_hashes().count("badhash"));
+    }
+    CHECK(g.member->keys.current_generation() == -1);
+
+    // The untruncated message still loads.
+    CHECK(g.member->keys.load_key_message(
+            "goodhash", valid, t0, g.member->info, g.member->members));
+}
+
+TEST_CASE(
+        "Group Keys - current_generation() is -1 until a key is held",
+        "[config][groups][keys][recovery]") {
+    retention_group g;
+    constexpr int64_t t0 = 1'700'000'000'000;
+    CHECK(g.member->keys.current_generation() == -1);
+
+    // The admin takes the group's first key, and the member has not loaded it yet.
+    auto rekey1 = session::to_vector(g.admin->keys.rekey(g.admin->info, g.admin->members));
+    REQUIRE(g.admin->keys.load_key_message(
+            "keyhash1", rekey1, t0, g.admin->info, g.admin->members));
+
+    // A supplemental addressed to someone else gives this member no key.
+    auto supp = g.admin->keys.key_supplement(other_session_id(0));
+    CHECK_FALSE(g.member->keys.load_key_message(
+            "supphash", supp, t0, g.member->info, g.member->members));
+    CHECK(g.member->keys.current_generation() == -1);
+
+    // The group's first key has generation 0, which is told apart from holding no key.
+    REQUIRE(g.member->keys.load_key_message(
+            "keyhash1", rekey1, t0, g.member->info, g.member->members));
+    CHECK(g.member->keys.current_generation() == 0);
+    g.rekey("keyhash2", t0 + 1000);
+    CHECK(g.member->keys.current_generation() == 1);
+}
+
+TEST_CASE(
+        "Group Keys - re-loading a message with no key for this device flags no dump",
+        "[config][groups][keys][recovery]") {
+    retention_group g;
+    constexpr int64_t t0 = 1'700'000'000'000;
+    g.rekey("keyhash1", t0);
+    // This supplemental is addressed to a session that is not `member`, so `member` loads it
+    // without finding a key it can use.
+    auto supp = g.admin->keys.key_supplement(other_session_id(0));
+    auto& keys = g.member->keys;
+    keys.dump();
+
+    CHECK_FALSE(
+            keys.load_key_message("supphash", supp, t0 + 1000, g.member->info, g.member->members));
+    CHECK(keys.needs_dump());
+    CHECK(keys.active_key_message("supphash"));
+    keys.dump();
+
+    // Nothing changes when the same message is loaded again, so no dump is needed.
+    CHECK_FALSE(
+            keys.load_key_message("supphash", supp, t0 + 1000, g.member->info, g.member->members));
+    CHECK_FALSE(keys.needs_dump());
+
+    // The same bytes under a new hash add an active hash, so a dump is needed.
+    CHECK_FALSE(
+            keys.load_key_message("supphash2", supp, t0 + 1000, g.member->info, g.member->members));
+    CHECK(keys.needs_dump());
+    CHECK(keys.active_hashes().count("supphash2"));
+}
+
+TEST_CASE(
+        "Group Keys - an admin is asked to rekey once supplementals outweigh the full rekey",
+        "[config][groups][keys][recovery]") {
+    retention_group g;
+    constexpr int64_t t0 = 1'700'000'000'000;
+    auto rekey1 = g.rekey("keyhash1", t0);
+    auto& admin = *g.admin;
+    REQUIRE_FALSE(admin.keys.needs_rekey());
+
+    // The admin issues supplementals one at a time, each for a new member, and loads each one
+    // back as it would from the swarm.  The first supplementals are smaller than the rekey.
+    size_t supp_bytes = 0;
+    int n = 0;
+    while (supp_bytes <= rekey1.size()) {
+        CHECK_FALSE(admin.keys.needs_rekey());
+        auto supp = admin.keys.key_supplement(other_session_id(n));
+        supp_bytes += supp.size();
+        CHECK_FALSE(admin.keys.load_key_message(
+                "supphash" + std::to_string(n), supp, t0 + 1000 + n, admin.info, admin.members));
+        n++;
+    }
+    REQUIRE(n > 1);
+    CHECK(admin.keys.needs_rekey());
+
+    // A member is never asked to rekey, because only an admin can.
+    CHECK_FALSE(g.member->keys.needs_rekey());
+
+    SECTION("not while a rekey is pending") {
+        auto rekey2 = session::to_vector(admin.keys.rekey(admin.info, admin.members));
+        CHECK_FALSE(admin.keys.needs_rekey());
+
+        // Once the rekey comes back from the swarm, the supplementals belong to an older
+        // generation and no longer count.
+        REQUIRE(admin.keys.load_key_message(
+                "keyhash2", rekey2, t0 + 100'000, admin.info, admin.members));
+        CHECK_FALSE(admin.keys.needs_rekey());
+    }
+
+    SECTION("a supplemental held under a second hash is counted once") {
+        // This rebuilds the same state with one supplemental fewer, so that the admin is one
+        // supplemental short of the threshold, and then loads the last one under two hashes.
+        retention_group h;
+        auto r1 = h.rekey("keyhash1", t0);
+        std::vector<std::vector<unsigned char>> supps;
+        for (int i = 0; i < n; i++)
+            supps.push_back(h.admin->keys.key_supplement(other_session_id(i)));
+        for (int i = 0; i + 1 < n; i++)
+            CHECK_FALSE(h.admin->keys.load_key_message(
+                    "supphash" + std::to_string(i),
+                    supps[i],
+                    t0 + 1000 + i,
+                    h.admin->info,
+                    h.admin->members));
+        CHECK_FALSE(h.admin->keys.needs_rekey());
+
+        // Loading the second-to-last supplemental again under another hash adds no bytes.
+        CHECK_FALSE(h.admin->keys.load_key_message(
+                "supphash-dup", supps[n - 2], t0 + 5000, h.admin->info, h.admin->members));
+        CHECK_FALSE(h.admin->keys.needs_rekey());
+
+        CHECK_FALSE(h.admin->keys.load_key_message(
+                "supphash-last", supps[n - 1], t0 + 6000, h.admin->info, h.admin->members));
+        CHECK(h.admin->keys.needs_rekey());
+    }
+
+    SECTION("an admin holding many keys still waits for the minimum number of supplementals") {
+        // Every supplemental carries every key the admin holds, so after many rekeys a couple of
+        // supplementals already outweigh the full rekey message.
+        retention_group h;
+        std::vector<unsigned char> newest;
+        for (int i = 0; i < 20; i++)
+            newest = h.rekey("keyhash" + std::to_string(i), t0 + i * 1000);
+        size_t bytes = 0;
+        for (int i = 0; i < groups::Keys::REKEY_MIN_SUPPLEMENTALS; i++) {
+            CHECK_FALSE(h.admin->keys.needs_rekey());
+            auto supp = h.admin->keys.key_supplement(other_session_id(i));
+            bytes += supp.size();
+            CHECK_FALSE(h.admin->keys.load_key_message(
+                    "supphash" + std::to_string(i),
+                    supp,
+                    t0 + 100'000 + i,
+                    h.admin->info,
+                    h.admin->members));
+            if (i == 1)
+                REQUIRE(bytes > newest.size());
+        }
+        CHECK(h.admin->keys.needs_rekey());
+    }
+
+    SECTION("the count survives a dump and reload") {
+        // `pseudo_client` rekeys when it is constructed as an admin, which would leave a rekey
+        // pending, so the reloaded objects are constructed directly.
+        auto dump = admin.keys.dump();
+        std::span<const unsigned char> gpk{g.group_pk.data(), 32};
+        std::span<const unsigned char> gsk{g.group_sk.data(), 64};
+        groups::Info info{gpk, gsk, std::nullopt};
+        groups::Members members{gpk, gsk, std::nullopt};
+        groups::Keys keys{session::to_span(admin.secret_key), gpk, gsk, dump, info, members};
+        CHECK(keys.needs_rekey());
     }
 }
 

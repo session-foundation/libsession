@@ -252,6 +252,21 @@ bool Keys::retain_message(std::string_view hash, std::span<const unsigned char> 
     return true;
 }
 
+namespace {
+    // Returns true if `msg`, the retained bytes of a keys message, is a supplemental rather than a
+    // full rekey.  A supplemental carries its keys under "+", which no full rekey message has.
+    // Retained bytes can also come from a dump, so bytes that do not parse are treated as not being
+    // a supplemental rather than throwing.
+    bool is_supplemental(std::span<const unsigned char> msg) {
+        try {
+            oxenc::bt_dict_consumer d{msg};
+            return d.skip_until("+");
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+}  // namespace
+
 bool Keys::retain_and_enforce(std::string_view hash, std::span<const unsigned char> data) {
     const bool held_before = key_msgs_.contains(hash);
     const auto count_before = key_msgs_.size();
@@ -1101,7 +1116,7 @@ bool Keys::load_key_message(
         std::span<const unsigned char> data,
         int64_t timestamp_ms,
         Info& info,
-        Members& members) {
+        Members& members) try {
 
     // The dict consumer throws std::runtime_error for input that is not a dict, and a caller
     // cannot tell that apart from other failures.  Checking the input here first makes it fail
@@ -1331,15 +1346,28 @@ bool Keys::load_key_message(
         // This is a valid keys message with no key for us, typically a supplemental addressed to
         // other members.  It is retained anyway, so that this device can re-store it for the
         // members it is addressed to.
-        active_msgs_[*max_gen].emplace(hash);
-        remove_expired();
-        retain_and_enforce(hash, data);
-        // A dump is flagged here even when nothing new was retained, because `remove_expired()`
-        // above can prune entries without setting `needs_dump_` itself.
-        needs_dump_ = true;
+        //
+        // A dump is flagged only if this load changed something.  Re-loading a message that is
+        // already held changes nothing, and each needless dump rewrites every retained message.
+        bool changed = remove_expired();
+        // The hash is recorded only if its generation is one that `remove_expired()` keeps.  It
+        // drops the hashes of every generation older than the oldest key held, and every hash when
+        // no keys are held.
+        if (!keys_.empty() && *max_gen >= keys_.front().generation &&
+            active_msgs_[*max_gen].emplace(hash).second)
+            changed = true;
+        if (retain_and_enforce(hash, data))
+            changed = true;
+        if (changed)
+            needs_dump_ = true;
     }
 
     return false;
+} catch (const oxenc::bt_deserialize_invalid& e) {
+    // Input that starts like a dict can still fail to parse, for example when it is truncated.  The
+    // parser reports that as std::invalid_argument, which is rethrown here so that every malformed
+    // key message fails with config_parse_error.
+    throw config_parse_error{"Key message could not be parsed: "s + e.what()};
 }
 
 std::unordered_set<std::string> Keys::active_hashes() const {
@@ -1399,7 +1427,9 @@ std::unordered_set<std::string> Keys::unretained_hashes() const {
     return result;
 }
 
-void Keys::remove_expired() {
+bool Keys::remove_expired() {
+    const auto keys_before = keys_.size();
+    const auto generations_before = active_msgs_.size();
     if (keys_.size() >= 2) {
         // When we're done, this will point at the first element we want to keep (i.e. we want to
         // remove everything in `[ begin(), lapsed_end )`).
@@ -1445,17 +1475,57 @@ void Keys::remove_expired() {
         // something) and so it isn't really up to us to keep them alive, since that's a history of
         // the group we apparently don't have access to.
         active_msgs_.clear();
+
+    return keys_.size() != keys_before || active_msgs_.size() != generations_before;
 }
 
 bool Keys::needs_rekey() const {
-    if (!admin() || keys_.size() < 2)
+    if (!admin() || keys_.empty())
         return false;
 
     // We rekey if the max generation value is being used across multiple keys (which indicates some
     // sort of rekey collision, somewhat analagous to merge configs in regular config messages).
-    auto last_it = std::prev(keys_.end());
-    auto second_it = std::prev(last_it);
-    return last_it->generation == second_it->generation;
+    if (keys_.size() >= 2) {
+        auto last_it = std::prev(keys_.end());
+        auto second_it = std::prev(last_it);
+        if (last_it->generation == second_it->generation)
+            return true;
+    }
+
+    // An admin also rekeys once there are at least `REKEY_MIN_SUPPLEMENTALS` supplementals issued
+    // against the newest generation, holding more bytes than that generation's full rekey message.
+    // Every member downloads and retains all of them, and one rekey replaces them with a single
+    // message for every current member.  The
+    // supplementals it replaces then belong to an older generation, which `RETAIN_WINDOW` and
+    // `RETAIN_BUDGET` bound.
+    //
+    // This check is skipped while a rekey is pending, so that an admin does not issue a second
+    // rekey before the first one has come back from the swarm and replaced the newest generation.
+    if (!pending_key_config_.empty())
+        return false;
+    auto gen_it = active_msgs_.find(keys_.back().generation);
+    if (gen_it == active_msgs_.end())
+        return false;
+    size_t supplemental_bytes = 0;
+    int supplementals = 0;
+    size_t rekey_bytes = 0;
+    // Identical bytes held under several hashes are one message, so each body is counted once.
+    std::unordered_set<const std::vector<unsigned char>*> counted;
+    for (const auto& hash : gen_it->second) {
+        auto it = key_msgs_.find(hash);
+        if (it == key_msgs_.end() || !counted.insert(it->second.get()).second)
+            continue;
+        const auto& body = *it->second;
+        if (is_supplemental(body)) {
+            supplemental_bytes += body.size();
+            supplementals++;
+        } else
+            rekey_bytes = std::max(rekey_bytes, body.size());
+    }
+    // Without the full rekey message's bytes there is nothing to compare against, so no rekey is
+    // asked for.
+    return rekey_bytes > 0 && supplementals >= REKEY_MIN_SUPPLEMENTALS &&
+           supplemental_bytes > rekey_bytes;
 }
 
 std::optional<std::span<const unsigned char>> Keys::pending_key() const {

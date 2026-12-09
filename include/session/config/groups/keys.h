@@ -379,9 +379,10 @@ LIBSESSION_EXPORT config_string_list* groups_keys_unretained_hashes(const config
 
 /// API: groups/groups_keys_needs_rekey
 ///
-/// Checks whether a rekey is required (for instance, because of key generation conflict).  Note
-/// that this is *not* a check for when members changed (such rekeys are up to the caller to
-/// manage), but mergely whether a rekey is needed after loading one or more config messages.
+/// Checks whether a rekey is required, because of a key generation conflict or because enough
+/// supplementals have been issued against the newest generation to outweigh its full rekey message.
+/// Note that this is *not* a check for when members changed (such rekeys are up to the caller to
+/// manage), but merely whether a rekey is needed after loading one or more config messages.
 ///
 /// See the C++ Keys::needs_rekey and Keys::rekey descriptions for more details.
 ///
@@ -457,13 +458,17 @@ LIBSESSION_EXPORT bool groups_keys_key_supplement(
 
 /// API: groups/groups_keys_current_generation
 ///
-/// Returns the current generation number for the latest keys message.
+/// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+///
+/// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
+/// loaded any keys message for the group gets -1, which lets a caller tell that state apart from
+/// holding the first key.
 ///
 /// Inputs:
 /// - `conf` -- [in] Pointer to the config object
 ///
 /// Outputs:
-/// - `int` -- latest keys generation number
+/// - `int` -- the newest key's generation, or -1 if no keys are held
 LIBSESSION_EXPORT int groups_keys_current_generation(config_group_keys* conf);
 
 /// API: groups/groups_keys_swarm_make_subaccount

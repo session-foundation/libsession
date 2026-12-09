@@ -165,8 +165,9 @@ class Keys : public ConfigSig {
 
     std::vector<unsigned char> sign(std::span<const unsigned char> data) const;
 
-    // Checks for and drops expired keys.
-    void remove_expired();
+    // Drops expired keys, and the active message hashes of generations older than every key still
+    // held.  Returns true if it dropped anything.
+    bool remove_expired();
 
     // Records `data` as the bytes of the message `hash`, unless bytes are already held for that
     // hash.  Identical bytes already held under another hash are shared rather than copied.
@@ -256,6 +257,12 @@ class Keys : public ConfigSig {
     /// group that rekeys often within `RETAIN_WINDOW`.  When it is exceeded, whole generations are
     /// dropped, oldest first.  For scale, a 300-member group's rekey message is about 16kB.
     static constexpr size_t RETAIN_BUDGET = 1024 * 1024;
+
+    /// This is the fewest supplementals against the newest generation that make `needs_rekey()`
+    /// ask an admin to rekey because of their size.  A rekey also adds a key that every later
+    /// supplemental carries, and it re-pushes the group's info and members configs, so a small
+    /// group or an admin holding many keys would otherwise rekey after only a couple of invites.
+    static constexpr int REKEY_MIN_SUPPLEMENTALS = 5;
 
     /// The maximum uncompressed message size we allow in message decryption/encryption.
     static constexpr size_t MAX_PLAINTEXT_MESSAGE_SIZE = 1'000'000;
@@ -457,13 +464,17 @@ class Keys : public ConfigSig {
 
     /// API: groups/current_generation
     ///
-    /// Returns the current generation number for the latest keys message.
+    /// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+    ///
+    /// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
+    /// loaded any keys message for the group gets -1, which lets a caller tell that state apart
+    /// from holding the first key.
     ///
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `int` -- latest keys generation number.
-    int current_generation() const { return keys_.empty() ? 0 : keys_.back().generation; }
+    /// - `int` -- the newest key's generation, or -1 if no keys are held.
+    int current_generation() const { return keys_.empty() ? -1 : keys_.back().generation; }
 
     /// API: groups/Keys::swarm_make_subaccount
     ///
@@ -791,13 +802,20 @@ class Keys : public ConfigSig {
     ///
     /// Returns true if the key list requires a new key to be generated and pushed to the server (by
     /// calling `rekey()`).  This will only be true for admin accounts (as only admin accounts can
-    /// call rekey()).  Note that this value will also remain true until the pushed data is fetched
-    /// and loaded via `load_key_message`.
+    /// call rekey()).
     ///
-    /// Note that this not only tracks when an automatic `rekey()` is needed because of a key
-    /// collision (such as two admins removing different members at the same time); there are other
-    /// situations in which rekey() should also be called (such as when kicking a member) that are
-    /// not reflected by this flag.
+    /// This is true in two cases:
+    /// - There is a key collision, such as two admins removing different members at the same time.
+    ///   It stays true until the new rekey message is fetched and loaded.
+    /// - There are at least `REKEY_MIN_SUPPLEMENTALS` supplementals against the newest generation,
+    ///   and together they hold more bytes than that generation's full rekey message.  Every
+    ///   member downloads and retains all of them, so past that point one new rekey message costs
+    ///   less.  Only messages whose bytes this object holds are counted, so an admin sees its own
+    ///   supplemental once it has loaded it back from the swarm.  This case is not reported while
+    ///   a rekey is pending.
+    ///
+    /// There are other situations in which rekey() should also be called (such as when kicking a
+    /// member) that are not reflected by this flag.
     ///
     /// The recommended use of this method is to call it immediately after fetching messages from
     /// the group config namespace of the swarm, whether or not new configs were retrieved, but
