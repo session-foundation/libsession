@@ -1785,11 +1785,15 @@ TEST_CASE(
 }
 
 TEST_CASE(
-        "Group Keys - current_generation() is -1 until a key is held",
+        "Group Keys - current_generation() reports a pending rekey, and -1 with no key",
         "[config][groups][keys][recovery]") {
     retention_group g;
     constexpr int64_t t0 = 1'700'000'000'000;
     CHECK(g.member->keys.current_generation() == -1);
+
+    // The admin's first rekey is pending from when it was constructed, as for the creator of a new
+    // group, so it already reports that key's generation.
+    CHECK(g.admin->keys.current_generation() == 0);
 
     // The admin takes the group's first key, and the member has not loaded it yet.
     auto rekey1 = session::to_vector(g.admin->keys.rekey(g.admin->info, g.admin->members));
@@ -1808,6 +1812,15 @@ TEST_CASE(
     CHECK(g.member->keys.current_generation() == 0);
     g.rekey("keyhash2", t0 + 1000);
     CHECK(g.member->keys.current_generation() == 1);
+
+    // An admin with a newer rekey pending reports that rekey's generation, as when it removes a
+    // second member before the first removal's rekey has come back.  A member is unaffected.
+    auto rekey3 = session::to_vector(g.admin->keys.rekey(g.admin->info, g.admin->members));
+    CHECK(g.admin->keys.current_generation() == 2);
+    CHECK(g.member->keys.current_generation() == 1);
+    REQUIRE(g.admin->keys.load_key_message(
+            "keyhash3", rekey3, t0 + 2000, g.admin->info, g.admin->members));
+    CHECK(g.admin->keys.current_generation() == 2);
 }
 
 TEST_CASE(

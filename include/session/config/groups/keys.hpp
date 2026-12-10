@@ -464,17 +464,30 @@ class Keys : public ConfigSig {
 
     /// API: groups/current_generation
     ///
-    /// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+    /// Returns the generation of the newest key this object holds or has pending, or -1 if it has
+    /// neither.
     ///
     /// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
     /// loaded any keys message for the group gets -1, which lets a caller tell that state apart
     /// from holding the first key.
     ///
+    /// An admin with a rekey pending gets the pending key's generation when it is newer than every
+    /// key held.  This covers the creator of a new group until its first rekey comes back from the
+    /// swarm, and an admin that removes a member before the rekey for an earlier removal has come
+    /// back.  The admin already encrypts with the pending key.  A kick it sends in that time has
+    /// to carry the pending key's generation, because a member that already holds that key
+    /// ignores a kick stamped with an older one.
+    ///
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `int` -- the newest key's generation, or -1 if no keys are held.
-    int current_generation() const { return keys_.empty() ? -1 : keys_.back().generation; }
+    /// - `int` -- the newest generation held or pending, or -1 if there is neither.
+    int current_generation() const {
+        int64_t gen = keys_.empty() ? -1 : keys_.back().generation;
+        if (!pending_key_config_.empty())
+            gen = std::max(gen, pending_gen_);
+        return gen;
+    }
 
     /// API: groups/Keys::swarm_make_subaccount
     ///
