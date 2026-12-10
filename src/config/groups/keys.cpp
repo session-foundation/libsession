@@ -1132,7 +1132,7 @@ bool Keys::load_key_message(
 
     if (!d.skip_until("#"))
         throw config_value_error{"Key message has no nonce"};
-    auto nonce = to_span(d.consume_string_view());
+    auto nonce = d.consume_span<unsigned char, 24>();
 
     sodium_vector<key_info> new_keys;
     std::optional<int64_t> max_gen;  // If set then associate the message with this generation
