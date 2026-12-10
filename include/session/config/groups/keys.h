@@ -458,17 +458,20 @@ LIBSESSION_EXPORT bool groups_keys_key_supplement(
 
 /// API: groups/groups_keys_current_generation
 ///
-/// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+/// Returns the generation of the newest key this object holds or has pending, or -1 if it has
+/// neither.
 ///
 /// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
 /// loaded any keys message for the group gets -1, which lets a caller tell that state apart from
-/// holding the first key.
+/// holding the first key.  An admin with a rekey pending gets the pending key's generation when it
+/// is newer than every key held, so that a kick it sends before the rekey comes back carries the
+/// generation members holding the new key expect.
 ///
 /// Inputs:
 /// - `conf` -- [in] Pointer to the config object
 ///
 /// Outputs:
-/// - `int` -- the newest key's generation, or -1 if no keys are held
+/// - `int` -- the newest generation held or pending, or -1 if there is neither
 LIBSESSION_EXPORT int groups_keys_current_generation(config_group_keys* conf);
 
 /// API: groups/groups_keys_swarm_make_subaccount
