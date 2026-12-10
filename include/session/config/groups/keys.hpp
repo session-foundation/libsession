@@ -1,6 +1,8 @@
 #pragma once
 
 #include <chrono>
+#include <limits>
+#include <memory>
 #include <unordered_set>
 
 #include "../../config.hpp"
@@ -60,6 +62,12 @@ using namespace std::literals;
 /// A -- active config messages list. A list of lists, where each list has:
 ///      - as first argument the generation number
 ///      - the rest are the hashes valid for that generation number
+/// C -- dict of the raw bytes of the messages named in "A", keyed by message hash.  The bytes are
+///      kept so that a message which has expired from the swarm can be stored again unchanged.
+///      Each distinct message body appears once, under the lowest of the hashes that name it.
+///      Dumps written before message bytes were retained do not have this key.
+/// D -- dict mapping each other hash that names a body in "C" to the hash it is stored under.  It
+///      is omitted when no body is named by more than one hash.
 /// L -- a list of dict representing all the keys. Each dict has:
 ///      - k -- same as "For supplemental messages"
 ///      - g -- same as "For supplemental messages"
@@ -68,6 +76,8 @@ using namespace std::literals;
 ///      - c -- the pending config message to push
 ///      - g -- same as "For supplemental messages"
 ///      - k -- same as "For supplemental messages"
+/// R -- the lowest generation whose message bytes may still be retained.  It is present only after
+///      the retention budget has dropped a generation's bytes.
 ///
 /// Some extra details:
 ///
@@ -108,6 +118,39 @@ class Keys : public ConfigSig {
     /// Hashes of messages we have successfully parsed; used for deciding what needs to be renewed.
     std::map<int64_t, std::unordered_set<std::string>> active_msgs_;
 
+    /// This holds the raw bytes of the messages named in `active_msgs_`.  It is keyed by hash so
+    /// that one generation can hold both the full rekey message and every supplemental issued
+    /// against it.
+    ///
+    /// These are kept so that a keys message which has expired from the swarm can be stored again
+    /// exactly as it was.  A keys message carries an admin signature and padding derived from
+    /// `_sign_sk`, neither of which a member can produce, so storing bytes it already holds is the
+    /// only way a member can put a keys message back.  The bytes are not secret, because the same
+    /// bytes sit on the swarm, so they are held in a plain vector rather than a `sodium_vector`.
+    ///
+    /// Hashes that name identical bytes share one vector, so one message delivered under many
+    /// hashes costs only the extra hash strings.  This matters most for the newest generation,
+    /// whose bytes are never dropped (see `RETAIN_WINDOW`), because otherwise each new hash for the
+    /// same message would add another full copy.
+    ///
+    /// Every key here is also a hash in `active_msgs_`.  Entries are added only by
+    /// `retain_message()`, which the load paths call through `retain_and_enforce()`, and by
+    /// `replace_message_hash()`.
+    /// They are removed by `enforce_retention()`, which works out what survives from
+    /// `active_msgs_` and `keys_`.
+    std::map<std::string, std::shared_ptr<const std::vector<unsigned char>>, std::less<>> key_msgs_;
+
+    /// This is the lowest generation whose message bytes may still be retained.  It is raised only
+    /// when `RETAIN_BUDGET` drops a generation, it never goes down, and it is saved in the dump.
+    ///
+    /// The budget is checked against the bytes currently held, so once a generation's bytes have
+    /// been dropped they no longer count against it.  Without this floor, that generation would
+    /// then fit within the budget again and would not be reported by `unretained_hashes()`, so a
+    /// client backfill would fetch its messages and the next check would drop them again.  The
+    /// window needs no such record, because it is worked out from key timestamps rather than from
+    /// the bytes held.
+    int64_t retain_from_gen_ = std::numeric_limits<int64_t>::min();
+
     sodium_cleared<std::array<unsigned char, 32>> pending_key_;
     sodium_vector<unsigned char> pending_key_config_;
     int64_t pending_gen_ = -1;
@@ -122,13 +165,48 @@ class Keys : public ConfigSig {
 
     std::vector<unsigned char> sign(std::span<const unsigned char> data) const;
 
-    // Checks for and drops expired keys.
-    void remove_expired();
+    // Drops expired keys, and the active message hashes of generations older than every key still
+    // held.  Returns true if it dropped anything.
+    bool remove_expired();
+
+    // Records `data` as the bytes of the message `hash`, unless bytes are already held for that
+    // hash.  Identical bytes already held under another hash are shared rather than copied.
+    // Returns true if anything was added.
+    bool retain_message(std::string_view hash, std::span<const unsigned char> data);
+
+    // Retains `data` as the bytes of the message `hash` and then applies the retention rules.  A
+    // load calls this once, after recording the message's hash under every generation it names,
+    // so that the message is judged by the highest of them.  Returns true if the retained state
+    // changed: bytes are now held for `hash` that were not before, other bytes were dropped, or
+    // `retain_from_gen_` was raised.  Bytes that the rules drop straight after retaining them do
+    // not count as a change.
+    bool retain_and_enforce(std::string_view hash, std::span<const unsigned char> data);
+
+    // Returns the lowest generation whose message bytes are kept, after applying `RETAIN_WINDOW`,
+    // `RETAIN_BUDGET` and `retain_from_gen_`.  Nothing below it is kept.  Generations above the
+    // newest key's generation are not kept either; `enforce_retention()` applies that bound.  If
+    // `over_budget` is given, it is set to whether the budget, rather than the window or the lack
+    // of older messages, decided the cutoff.
+    int64_t retention_cutoff(bool* over_budget = nullptr) const;
+
+    // Drops retained bytes whose hash is no longer in `active_msgs_`, bytes whose generation is
+    // below `retention_cutoff()`, and bytes whose generation is above the newest key this device
+    // holds.  When the budget decided the cutoff, `retain_from_gen_` is raised to it.  Returns
+    // true if anything changed.
+    //
+    // The survivors are worked out from `active_msgs_` rather than at each place that drops a
+    // hash, so that a new way of dropping a hash cannot leak bytes.
+    //
+    // A message's generation is the highest generation that names it.  A supplemental carries
+    // every key in `keys_`, so one hash is routinely named by several generations, and judging it
+    // by an older one would drop bytes that a newer generation still needs.
+    bool enforce_retention();
 
     // Loads existing state from a previous dump of keys data
     void load_dump(std::span<const unsigned char> dump);
 
-    // Inserts a key into the correct place in `keys_`.
+    // Inserts a key into the correct place in `keys_`, and records `message_hash` under the key's
+    // generation.  The message's bytes are retained separately, by `retain_and_enforce()`.
     void insert_key(std::string_view message_hash, key_info&& key);
 
     // Returned the blinding factor for a given session X25519 pubkey.  This depends on the group's
@@ -161,6 +239,30 @@ class Keys : public ConfigSig {
     /// 30-day old config messages that might need the key for a client that is only very rarely
     /// online.
     static constexpr auto KEY_EXPIRY = 2 * 30 * 24h;
+
+    /// This is how long the message bytes of an older generation are kept after a newer generation
+    /// replaced it, measured against the newest key's timestamp.  Group messages are stored with
+    /// `DEFAULT_MESSAGE_TTL`, and group configs are always encrypted with the newest key, so once
+    /// an older generation has been replaced for longer than that TTL, nothing still on the swarm
+    /// needs its key.  The window is a little longer than the TTL, to allow for timestamps that
+    /// disagree slightly.
+    ///
+    /// The newest key's timestamp is used rather than the local clock, as in `remove_expired()`.
+    /// The current time is never earlier than the newest key's timestamp, so measuring from that
+    /// timestamp can keep bytes longer than needed but never drops them too early.  The newest
+    /// generation's bytes are always kept.
+    static constexpr auto RETAIN_WINDOW = DEFAULT_MESSAGE_TTL + 24h;
+
+    /// This is the most message bytes kept for generations older than the newest.  It bounds a
+    /// group that rekeys often within `RETAIN_WINDOW`.  When it is exceeded, whole generations are
+    /// dropped, oldest first.  For scale, a 300-member group's rekey message is about 16kB.
+    static constexpr size_t RETAIN_BUDGET = 1024 * 1024;
+
+    /// This is the fewest supplementals against the newest generation that make `needs_rekey()`
+    /// ask an admin to rekey because of their size.  A rekey also adds a key that every later
+    /// supplemental carries, and it re-pushes the group's info and members configs, so a small
+    /// group or an admin holding many keys would otherwise rekey after only a couple of invites.
+    static constexpr int REKEY_MIN_SUPPLEMENTALS = 5;
 
     /// The maximum uncompressed message size we allow in message decryption/encryption.
     static constexpr size_t MAX_PLAINTEXT_MESSAGE_SIZE = 1'000'000;
@@ -362,13 +464,17 @@ class Keys : public ConfigSig {
 
     /// API: groups/current_generation
     ///
-    /// Returns the current generation number for the latest keys message.
+    /// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+    ///
+    /// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
+    /// loaded any keys message for the group gets -1, which lets a caller tell that state apart
+    /// from holding the first key.
     ///
     /// Inputs: none.
     ///
     /// Outputs:
-    /// - `int` -- latest keys generation number.
-    int current_generation() const { return keys_.empty() ? 0 : keys_.back().generation; }
+    /// - `int` -- the newest key's generation, or -1 if no keys are held.
+    int current_generation() const { return keys_.empty() ? -1 : keys_.back().generation; }
 
     /// API: groups/Keys::swarm_make_subaccount
     ///
@@ -596,17 +702,120 @@ class Keys : public ConfigSig {
     /// - vector of message hashes
     std::unordered_set<std::string> active_hashes() const;
 
+    /// API: groups/Keys::active_key_messages
+    ///
+    /// Returns the raw bytes of the currently active keys messages, keyed by message hash.  The
+    /// hashes are the ones `active_hashes()` returns.  The bytes let a client store a message that
+    /// has expired from the swarm again, exactly as it was.
+    ///
+    /// A keys message is signed by an admin and padded using the group secret key, so a member
+    /// cannot create one, but it can store bytes it already holds without changing them.  The
+    /// storage server normally returns the same hash for those bytes, but it may return a different
+    /// one if it changes how it derives hashes.  The caller must pass the returned hash to
+    /// `replace_message_hash()`.
+    ///
+    /// Some hashes returned by `active_hashes()` have no bytes here, for one of two reasons.  This
+    /// device may not have loaded the message since it began retaining message bytes, in which case
+    /// fetching the message from the swarm will retain them.  Or the bytes were dropped by the
+    /// retention rules, in which case the hash is returned by `unretained_hashes()` and should not
+    /// be fetched.  A message that has no bytes here and is missing from the swarm cannot be
+    /// recovered by this device, and the caller should not treat that as an error.
+    ///
+    /// Inputs: none
+    ///
+    /// Outputs:
+    /// - map of message hash to the message bytes.  The spans point at data owned by this object
+    ///   and are invalidated by anything that modifies it (e.g. `load_key_message`, `rekey`),
+    ///   exactly as for `pending_config()`.
+    std::map<std::string, std::span<const unsigned char>> active_key_messages() const;
+
+    /// API: groups/Keys::active_key_message
+    ///
+    /// Returns the raw bytes of a single active keys message, by its message hash, or
+    /// `std::nullopt` if no bytes are retained for that hash.  See `active_key_messages()` for what
+    /// the bytes are for and why a hash returned by `active_hashes()` can have none.
+    ///
+    /// Prefer this over `active_key_messages()` when looking up one hash, because
+    /// `active_key_messages()` builds a new map on every call.
+    ///
+    /// Inputs:
+    /// - `msg_hash` -- the message hash to look up
+    ///
+    /// Outputs:
+    /// - the message bytes, or `std::nullopt`.  The span points at data owned by this object and
+    ///   is invalidated by anything that modifies it (e.g. `load_key_message`, `rekey`), exactly
+    ///   as for `pending_config()`.
+    std::optional<std::span<const unsigned char>> active_key_message(
+            std::string_view msg_hash) const;
+
+    /// API: groups/Keys::replace_message_hash
+    ///
+    /// Records the hash that the storage server returned when this device re-stored a keys message
+    /// using the bytes from `active_key_message()`.  Call it from the store-response handler of
+    /// every re-store.
+    ///
+    /// The two hashes are normally the same, and then this call does nothing.  When they differ,
+    /// `returned_hash` takes the place of `stored_hash` in every generation that lists it, the
+    /// retained bytes move to `returned_hash`, and a dump is flagged.  Without this call,
+    /// `stored_hash` would stay in `active_hashes()` while missing from the swarm, so the client
+    /// would re-store the same bytes every time it checked.
+    ///
+    /// Dropping `stored_hash` is safe because it was already gone from the swarm, and storing its
+    /// bytes now produces `returned_hash`.  If `returned_hash` is already active, for instance
+    /// because a poll delivered it first, `stored_hash` is dropped and the existing entry is kept.
+    ///
+    /// Inputs:
+    /// - `stored_hash` -- the hash whose bytes were re-stored
+    /// - `returned_hash` -- the hash the storage server returned for that store
+    ///
+    /// Outputs:
+    /// - true if anything changed; false if the hashes are equal, `returned_hash` is empty, or
+    ///   `stored_hash` is not active.
+    bool replace_message_hash(std::string_view stored_hash, std::string_view returned_hash);
+
+    /// API: groups/Keys::unretained_hashes
+    ///
+    /// Returns the active hashes whose message bytes were dropped by the retention rules.  Bytes
+    /// for an older generation are dropped when the generation was replaced more than
+    /// `RETAIN_WINDOW` before the newest key, or when keeping them would take the older generations
+    /// over `RETAIN_BUDGET`.
+    ///
+    /// Bytes are also not kept for a generation above the newest key this device holds.  A member
+    /// loads such a message when it was left out of a rekey, or when the message arrives before the
+    /// rekey that carries the member's key for that generation.  Once the device holds a key for
+    /// that generation or a later one, the window and the budget decide as they do for any other
+    /// generation, so the hash normally leaves this set and its message can be fetched to retain
+    /// the bytes.
+    ///
+    /// The client should keep renewing these hashes, because they are still in `active_hashes()`,
+    /// but it should not fetch their messages to retain the bytes, because the bytes would be
+    /// dropped again.
+    ///
+    /// Inputs: none
+    ///
+    /// Outputs:
+    /// - set of message hashes, a subset of `active_hashes()` with no entry in
+    ///   `active_key_messages()`.
+    std::unordered_set<std::string> unretained_hashes() const;
+
     /// API: groups/Keys::needs_rekey
     ///
     /// Returns true if the key list requires a new key to be generated and pushed to the server (by
     /// calling `rekey()`).  This will only be true for admin accounts (as only admin accounts can
-    /// call rekey()).  Note that this value will also remain true until the pushed data is fetched
-    /// and loaded via `load_key_message`.
+    /// call rekey()).
     ///
-    /// Note that this not only tracks when an automatic `rekey()` is needed because of a key
-    /// collision (such as two admins removing different members at the same time); there are other
-    /// situations in which rekey() should also be called (such as when kicking a member) that are
-    /// not reflected by this flag.
+    /// This is true in two cases:
+    /// - There is a key collision, such as two admins removing different members at the same time.
+    ///   It stays true until the new rekey message is fetched and loaded.
+    /// - There are at least `REKEY_MIN_SUPPLEMENTALS` supplementals against the newest generation,
+    ///   and together they hold more bytes than that generation's full rekey message.  Every
+    ///   member downloads and retains all of them, so past that point one new rekey message costs
+    ///   less.  Only messages whose bytes this object holds are counted, so an admin sees its own
+    ///   supplemental once it has loaded it back from the swarm.  This case is not reported while
+    ///   a rekey is pending.
+    ///
+    /// There are other situations in which rekey() should also be called (such as when kicking a
+    /// member) that are not reflected by this flag.
     ///
     /// The recommended use of this method is to call it immediately after fetching messages from
     /// the group config namespace of the swarm, whether or not new configs were retrieved, but

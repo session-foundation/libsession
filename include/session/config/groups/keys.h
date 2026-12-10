@@ -293,11 +293,96 @@ LIBSESSION_EXPORT bool groups_keys_load_message(
 ///   to the caller and must be free()d when done.
 LIBSESSION_EXPORT config_string_list* groups_keys_active_hashes(const config_group_keys* conf);
 
+/// API: groups/groups_keys_active_message
+///
+/// Retrieves the raw bytes of an active keys message that this device has loaded, by its message
+/// hash.  Use this together with `groups_keys_active_hashes` to re-store a keys message that has
+/// expired from the swarm.  A keys message is signed by an admin, so a member cannot create one,
+/// but it can store these bytes again without changing them.
+///
+/// After storing the bytes, pass the hash that the storage server returned to
+/// `groups_keys_replace_message_hash`.
+///
+/// Some hashes returned by `groups_keys_active_hashes` have no bytes here, for one of two reasons.
+/// This device may not have loaded the message since it began retaining message bytes, in which
+/// case fetching the message from the swarm will retain them.  Or the bytes were dropped by the
+/// retention rules, in which case the hash is returned by `groups_keys_unretained_hashes` and
+/// should not be fetched.  A message that has no bytes here and is missing from the swarm cannot be
+/// recovered by this device, and the caller should not treat that as an error.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the keys config object
+/// - `msg_hash` -- [in] Null-terminated C string containing the message hash
+/// - `data` -- [out] Set to a pointer to the message bytes, if found
+/// - `datalen` -- [out] Set to the length of `data`, if found
+///
+/// Outputs:
+/// - `true` if bytes are retained for the hash, with `data` and `datalen` set.  The pointer belongs
+///   to `conf` and must NOT be free()d.  Anything that modifies `conf`, such as loading a message
+///   or rekeying, invalidates it, so copy the bytes if you need to keep them.
+/// - `false` if no bytes are retained for that hash, leaving `data`/`datalen` untouched.
+LIBSESSION_EXPORT bool groups_keys_active_message(
+        const config_group_keys* conf,
+        const char* msg_hash,
+        const unsigned char** data,
+        size_t* datalen);
+
+/// API: groups/groups_keys_replace_message_hash
+///
+/// Records the hash that the storage server returned when this device re-stored a keys message.
+/// Call it from the store-response handler of every re-store made with the bytes from
+/// `groups_keys_active_message`, passing the hash the bytes were stored under and the hash the
+/// storage server returned.
+///
+/// The two hashes are normally the same, and then this call does nothing.  When they differ,
+/// `returned_hash` takes the place of `stored_hash` in every generation that lists it, and the
+/// retained bytes move to `returned_hash`.  Without this call, `stored_hash` would stay in
+/// `groups_keys_active_hashes` while missing from the swarm, so the client would re-store the same
+/// bytes every time it checked.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the keys config object
+/// - `stored_hash` -- [in] Null-terminated C string containing the hash whose bytes were re-stored
+/// - `returned_hash` -- [in] Null-terminated C string containing the hash the storage server
+///   returned for that store
+///
+/// Outputs:
+/// - `true` if anything changed; `false` if the hashes are equal, `returned_hash` is empty, or
+///   `stored_hash` is not active.
+LIBSESSION_EXPORT bool groups_keys_replace_message_hash(
+        config_group_keys* conf, const char* stored_hash, const char* returned_hash);
+
+/// API: groups/groups_keys_unretained_hashes
+///
+/// Returns the active hashes whose message bytes were dropped by the retention rules.  Bytes for an
+/// older generation are dropped when the generation was replaced more than `Keys::RETAIN_WINDOW`
+/// before the newest key, or when keeping them would take the older generations over
+/// `Keys::RETAIN_BUDGET`.
+///
+/// Bytes are also not kept for a generation above the newest key this device holds.  A member
+/// loads such a message when it was left out of a rekey, or when the message arrives before the
+/// rekey that carries the member's key for that generation.  Once the device holds a key for that
+/// generation or a later one, the window and the budget decide as they do for any other generation,
+/// so the hash normally leaves this list and its message can be fetched to retain the bytes.
+///
+/// The client should keep renewing these hashes, but it should not fetch their messages to retain
+/// the bytes, because the bytes would be dropped again.  Every hash returned here is also returned
+/// by `groups_keys_active_hashes` and has no bytes in `groups_keys_active_message`.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the keys config object
+///
+/// Outputs:
+/// - `config_string_list*` -- pointer to the list of hashes.  The pointer belongs to the caller
+///   and must be free()d when done.
+LIBSESSION_EXPORT config_string_list* groups_keys_unretained_hashes(const config_group_keys* conf);
+
 /// API: groups/groups_keys_needs_rekey
 ///
-/// Checks whether a rekey is required (for instance, because of key generation conflict).  Note
-/// that this is *not* a check for when members changed (such rekeys are up to the caller to
-/// manage), but mergely whether a rekey is needed after loading one or more config messages.
+/// Checks whether a rekey is required, because of a key generation conflict or because enough
+/// supplementals have been issued against the newest generation to outweigh its full rekey message.
+/// Note that this is *not* a check for when members changed (such rekeys are up to the caller to
+/// manage), but merely whether a rekey is needed after loading one or more config messages.
 ///
 /// See the C++ Keys::needs_rekey and Keys::rekey descriptions for more details.
 ///
@@ -373,13 +458,17 @@ LIBSESSION_EXPORT bool groups_keys_key_supplement(
 
 /// API: groups/groups_keys_current_generation
 ///
-/// Returns the current generation number for the latest keys message.
+/// Returns the generation of the newest key this object holds, or -1 if it holds no keys.
+///
+/// Generations start at 0, so a group's first key has generation 0.  A device that has not yet
+/// loaded any keys message for the group gets -1, which lets a caller tell that state apart from
+/// holding the first key.
 ///
 /// Inputs:
 /// - `conf` -- [in] Pointer to the config object
 ///
 /// Outputs:
-/// - `int` -- latest keys generation number
+/// - `int` -- the newest key's generation, or -1 if no keys are held
 LIBSESSION_EXPORT int groups_keys_current_generation(config_group_keys* conf);
 
 /// API: groups/groups_keys_swarm_make_subaccount
