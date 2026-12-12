@@ -143,12 +143,11 @@ session_dep(vips 8.13)
 # so libsession::image asks libheif directly; 1.19 is the first with the grid tile API it needs.
 session_dep(libheif 1.19)
 
-if(SESSION_ENABLE_JPEGLI)
-    # Always our own build, even when everything else comes from the system: distributions do not
-    # package jpegli, and we want every client encoding JPEGs the same way whatever libvips it has.
-    set(BUILD_STATIC_jpegli ON CACHE BOOL "" FORCE)
-    session_dep(jpegli 0)
-endif()
+# Every JPEG we make is encoded by jpegli, ~10-15% smaller than libjpeg-turbo at the same perceived
+# quality; libvips only decodes them, through libjpeg-turbo.  Always our own build, even over system
+# deps: distributions do not package jpegli, and every client must encode JPEGs identically.
+set(BUILD_STATIC_jpegli ON CACHE BOOL "" FORCE)
+session_dep(jpegli 0)
 
 
 add_subdirectory(session-sqlite)
