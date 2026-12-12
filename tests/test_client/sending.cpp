@@ -414,3 +414,178 @@ TEST_CASE("Client: sending to ourselves stores once", "[client][send]") {
 
     CHECK(c->conversation(ConversationId::dm(me), await)->messages(await).size() == 1);
 }
+
+TEST_CASE("Client: every sent message carries our profile", "[client][send][profile]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    const std::vector<std::byte> key(32, std::byte{0x5a});
+    auto updated = in_configs(*c, [&](auto& cfg) {
+        auto& p = cfg.user_profile();
+        p.set_name("Obi-Wan");
+        p.set_profile_pic("http://fs.example/file/abc", key);
+        return p.get_profile_updated();
+    });
+    REQUIRE(updated > std::chrono::sys_seconds{});
+
+    auto check = [&](const SessionProtos::Content& content) {
+        REQUIRE(content.has_datamessage());
+        const auto& data = content.datamessage();
+        REQUIRE(data.has_profile());
+        CHECK(data.profile().displayname() == "Obi-Wan");
+        CHECK(data.profile().profilepicture() == "http://fs.example/file/abc");
+        CHECK(data.profile().lastupdateseconds() == static_cast<uint64_t>(epoch_seconds(updated)));
+        CHECK(data.profilekey() == std::string(32, '\x5a'));
+    };
+
+    SECTION("a plain message") {
+        auto id = c->send_message(ConversationId::dm(me), {.body = "hello there"}, await);
+        check(stored_content(*c, id));
+    }
+
+    // A message with attachments is rebuilt after its uploads finish, so this checks that the
+    // rebuilt message gets the profile as well.
+    SECTION("a message with an attachment") {
+        auto dir = std::filesystem::temp_directory_path() / random::unique_id("test_profile", 7);
+        std::filesystem::create_directories(dir);
+        auto file = dir / "plans.txt";
+        std::ofstream{file, std::ios::binary} << "death star";
+
+        auto id = c->send_message(
+                ConversationId::dm(me),
+                {.body = "the plans", .attachments = {OutgoingAttachment{.path = file}}},
+                await);
+        sync(*c);
+        REQUIRE(accept_stores(*net) == 1);
+
+        auto content = stored_content(*c, id);
+        REQUIRE(content.datamessage().attachments_size() == 1);
+        check(content);
+
+        std::filesystem::remove_all(dir);
+    }
+}
+
+TEST_CASE("Client: a name alone goes out without a picture", "[client][send][profile]") {
+    TempClient c;
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    in_configs(*c, [](auto& cfg) {
+        cfg.user_profile().set_name("Ben");
+        return 0;
+    });
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "hello"}, await);
+    auto data = stored_content(*c, id).datamessage();
+    REQUIRE(data.has_profile());
+    CHECK(data.profile().displayname() == "Ben");
+    CHECK_FALSE(data.profile().has_profilepicture());
+    CHECK_FALSE(data.has_profilekey());
+}
+
+TEST_CASE("Client: an empty profile sends nothing for one", "[client][send][profile]") {
+    TempClient c;
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "who am I"}, await);
+    auto data = stored_content(*c, id).datamessage();
+    CHECK_FALSE(data.has_profile());
+    CHECK_FALSE(data.has_profilekey());
+}
+
+TEST_CASE("Client: a sent message carries the conversation's expiry", "[client][send][expiry]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+
+    constexpr auto peer =
+            "05fe94b7ad4b7f1cc1bb92671f1f0d243f226e115b33770465e82b503fc3e96e1f"_hex_b;
+    auto convo = ConversationId::dm(peer);
+    TestHelper::seed_pfs_nak(c->core, peer);
+    TestHelper::seed_pfs_nak(c->core, own_sid(*c));
+
+    // The expiry can only be set on an existing conversation, and sending the first message is
+    // what creates it.
+    auto first = c->send_message(convo, {.body = "first"}, await);
+    REQUIRE(accept_stores(*net) == 2);
+    CHECK_FALSE(stored_content(*c, first).has_expirationtype());
+
+    // Returns the stored content, and the TTLs of the recipient's copy and of our own copy.
+    auto my_hex = oxenc::to_hex(own_sid(*c));
+    auto send = [&] {
+        auto id = c->send_message(convo, {.body = "this will self-destruct"}, await);
+        int64_t peer_ttl = 0, own_ttl = 0;
+        auto sent = stores(*net);
+        REQUIRE(sent.size() == 2);
+        for (const auto* r : sent) {
+            auto body = store_body(*r);
+            (body["pubkey"].get<std::string>() == my_hex ? own_ttl : peer_ttl) =
+                    body["ttl"].get<int64_t>();
+        }
+        CHECK(accept_stores(*net) == 2);
+        return std::tuple{stored_content(*c, id), peer_ttl, own_ttl};
+    };
+    auto def = std::chrono::milliseconds{core::DEFAULT_MESSAGE_TTL}.count();
+
+    SECTION("after send") {
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
+        auto [content, peer_ttl, own_ttl] = send();
+        CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_SEND);
+        CHECK(content.expirationtimer() == 60);
+        // Both the recipient's copy and the copy in our own swarm (read by our other devices)
+        // should use the timer as their TTL.
+        CHECK(peer_ttl == 60'000);
+        CHECK(own_ttl == 60'000);
+    }
+
+    SECTION("after read") {
+        c->conversation(convo, await)
+                ->set_expiry(config::expiration_mode::after_read, 3600s, await);
+        auto [content, peer_ttl, own_ttl] = send();
+        CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_READ);
+        CHECK(content.expirationtimer() == 3600);
+        // The recipient's timer starts when they read the message, so their copy gets the default
+        // TTL.  We have read our own message already, so our copy uses the timer.
+        CHECK(peer_ttl == def);
+        CHECK(own_ttl == 3'600'000);
+    }
+
+    SECTION("turned off again") {
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::after_send, 60s, await);
+        c->conversation(convo, await)->set_expiry(config::expiration_mode::none, 0s, await);
+        auto [content, peer_ttl, own_ttl] = send();
+        CHECK_FALSE(content.has_expirationtype());
+        CHECK_FALSE(content.has_expirationtimer());
+        CHECK(peer_ttl == def);
+        CHECK(own_ttl == def);
+    }
+}
+
+TEST_CASE(
+        "Client: the note that reveals note to self carries its expiry", "[client][send][expiry]") {
+    TempClient c;
+    auto* net = attach_mock_network(c->core);
+    auto me = own_sid(*c);
+    TestHelper::seed_pfs_nak(c->core, me);
+
+    // Note to Self is hidden and has no conversation row yet, but another device has set a timer
+    // in the config.  Sending the first message creates the row, and that message should still
+    // carry the timer.
+    in_configs(*c, [](auto& cfg) {
+        cfg.user_profile().set_nts_expiry(std::chrono::seconds{600});
+        return 0;
+    });
+    REQUIRE_FALSE(c->conversation(ConversationId::dm(me), await));
+
+    auto id = c->send_message(ConversationId::dm(me), {.body = "a reminder"}, await);
+    auto sent = stores(*net);
+    REQUIRE(sent.size() == 1);
+    CHECK(store_body(*sent[0])["ttl"].get<int64_t>() == 600'000);
+
+    auto content = stored_content(*c, id);
+    CHECK(content.expirationtype() == SessionProtos::Content::DELETE_AFTER_SEND);
+    CHECK(content.expirationtimer() == 600);
+}
