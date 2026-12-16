@@ -65,6 +65,14 @@ inline constexpr int STANDARD_CHARACTER_LIMIT = 2000;
 inline constexpr int PRO_HIGHER_CHARACTER_LIMIT = 10000;
 /// Number of conversations a user without Session Pro can pin.
 inline constexpr int STANDARD_PINNED_CONVERSATION_LIMIT = 5;
+/// Maximum number of members a group can have while the client has not enabled Session Pro.
+inline constexpr int PRE_PRO_GROUP_MEMBER_LIMIT = 100;
+/// Maximum number of members a group can have, once the client has enabled Session Pro, when none
+/// of its admins has a valid Session Pro proof stored in the group.
+inline constexpr int STANDARD_GROUP_MEMBER_LIMIT = 50;
+/// Maximum number of members a group can have when at least one of its admins has a valid Session
+/// Pro proof stored in the group.
+inline constexpr int PRO_GROUP_MEMBER_LIMIT = 300;
 /// Byte multiple a community or 1o1 message `Content` is padded up to before wrapping in an
 /// envelope.
 inline constexpr int COMMUNITY_OR_1O1_MSG_PADDING = 160;
@@ -85,6 +93,13 @@ static_assert(GENERATE_PROOF_DOMAIN.size() == 16);
 static_assert(BUILD_PROOF_DOMAIN.size() == 16);
 static_assert(GET_PRO_STATUS_DOMAIN.size() == 16);
 static_assert(GET_PAYMENT_DETAILS_DOMAIN.size() == 16);
+
+/// Signing domain prefix for the signature that binds a group admin's Session Pro proof to a group
+/// (see `groups::Info::set_admin_pro_proof`).  The proof's rotating key signs this prefix followed
+/// by the group's Ed25519 pubkey and the admin's session id.  Like the domains above it is part of
+/// the signed bytes, so it must not change.
+inline constexpr std::string_view PRO_GROUP_ADMIN_DOMAIN = "ProGroupAdmin_v0";
+static_assert(PRO_GROUP_ADMIN_DOMAIN.size() == 16);
 
 /// Rotation window for the Session Pro rotating key: ProProof::rotating_seed yields the same seed
 /// for all timestamps within one such period and a fresh one at each boundary.

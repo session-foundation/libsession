@@ -20,10 +20,19 @@ extern "C" {
 /// - `SESSION_PROTOCOL_STANDARD_PINNED_CONVERSATION_LIMIT` -- pins allowed without Session Pro.
 /// - `SESSION_PROTOCOL_COMMUNITY_OR_1O1_MSG_PADDING` -- byte multiple a community/1o1 `Content` is
 ///   padded up to before wrapping in an envelope.
+/// - `SESSION_PROTOCOL_PRE_PRO_GROUP_MEMBER_LIMIT` -- max members in a group while the client has
+///   not enabled Session Pro.
+/// - `SESSION_PROTOCOL_STANDARD_GROUP_MEMBER_LIMIT` -- max members in a group without a valid Pro
+///   admin proof, once the client has enabled Session Pro.
+/// - `SESSION_PROTOCOL_PRO_GROUP_MEMBER_LIMIT` -- max members in a group with a valid Pro admin
+///   proof.
 LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_STANDARD_CHARACTER_LIMIT;
 LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_PRO_HIGHER_CHARACTER_LIMIT;
 LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_STANDARD_PINNED_CONVERSATION_LIMIT;
 LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_COMMUNITY_OR_1O1_MSG_PADDING;
+LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_PRE_PRO_GROUP_MEMBER_LIMIT;
+LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_STANDARD_GROUP_MEMBER_LIMIT;
+LIBSESSION_EXPORT extern const int SESSION_PROTOCOL_PRO_GROUP_MEMBER_LIMIT;
 
 /// Bundle of hard-coded strings that an implementing application may use for various scenarios.
 /// Each is a static, null-terminated C string.

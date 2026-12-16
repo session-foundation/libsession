@@ -1,10 +1,14 @@
 #include "session/config/groups/info.hpp"
 
+#include <oxenc/bt_producer.h>
+#include <oxenc/bt_serialize.h>
 #include <oxenc/hex.h>
 #include <sodium/crypto_generichash_blake2b.h>
+#include <sodium/crypto_sign_ed25519.h>
 
 #include <variant>
 
+#include "../../pro_message.hpp"
 #include "../internal.hpp"
 #include "session/config/error.h"
 #include "session/config/groups/info.h"
@@ -123,6 +127,109 @@ bool Info::is_destroyed() const {
     if (auto* ts = data["!"].integer(); ts && *ts > 0)
         return true;
     return false;
+}
+
+std::vector<unsigned char> admin_pro_proof::group_binding_message(
+        std::span<const unsigned char> group_ed25519_pubkey, std::string_view admin_session_id) {
+    if (group_ed25519_pubkey.size() != crypto_sign_ed25519_PUBLICKEYBYTES)
+        throw std::invalid_argument{"Invalid group pubkey: expected 32 bytes"};
+    auto sid = session_id_to_bytes(admin_session_id);
+    return pro::signed_message(
+            PRO_GROUP_ADMIN_DOMAIN, group_ed25519_pubkey, to_span<unsigned char>(sid));
+}
+
+bool admin_pro_proof::verify(
+        std::span<const unsigned char> group_ed25519_pubkey,
+        std::span<const unsigned char> backend_pubkey) const {
+    return proof.verify_signature(backend_pubkey) &&
+           proof.verify_message(group_sig, group_binding_message(group_ed25519_pubkey, session_id));
+}
+
+namespace {
+
+    std::optional<admin_pro_proof> parse_admin_pro_proof(
+            std::string session_id, const std::string& encoded) {
+        try {
+            admin_pro_proof result{std::move(session_id)};
+            // Keys must be consumed in sorted order: b, e, g, k, s.
+            oxenc::bt_dict_consumer d{encoded};
+            auto group_sig = d.require_span<unsigned char, 64>("b");
+            auto expiry = d.require<int64_t>("e");
+            auto tag = d.require_span<unsigned char, 32>("g");
+            auto rotating_pk = d.require_span<unsigned char, 32>("k");
+            auto sig = d.require_span<unsigned char, 64>("s");
+            std::copy(group_sig.begin(), group_sig.end(), result.group_sig.begin());
+            result.proof.expiry_at = std::chrono::sys_seconds{std::chrono::seconds{expiry}};
+            std::copy(tag.begin(), tag.end(), result.proof.revocation_tag.begin());
+            std::copy(rotating_pk.begin(), rotating_pk.end(), result.proof.rotating_pubkey.begin());
+            std::copy(sig.begin(), sig.end(), result.proof.sig.begin());
+            return result;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+    }
+
+}  // namespace
+
+void Info::set_admin_pro_proof(
+        std::string_view admin_session_id,
+        const ProProof& proof,
+        std::span<const unsigned char> rotating_privkey) {
+    if (rotating_privkey.size() != crypto_sign_ed25519_SECRETKEYBYTES)
+        throw std::invalid_argument{"Invalid rotating private key: expected 64 bytes"};
+    // A libsodium Ed25519 secret key holds the seed followed by the public key.
+    if (!std::equal(
+                proof.rotating_pubkey.begin(),
+                proof.rotating_pubkey.end(),
+                rotating_privkey.begin() + 32))
+        throw std::invalid_argument{
+                "Invalid rotating private key: it is not the key for the proof's rotating pubkey"};
+
+    std::array<unsigned char, 32> group_pk;
+    oxenc::from_hex(id.begin() + 2, id.end(), group_pk.begin());
+    auto msg = admin_pro_proof::group_binding_message(group_pk, admin_session_id);
+    array_uc64 group_sig;
+    crypto_sign_ed25519_detached(
+            group_sig.data(), nullptr, msg.data(), msg.size(), rotating_privkey.data());
+
+    oxenc::bt_dict_producer d;
+    // bt dict keys must be appended in sorted order: b, e, g, k, s.
+    d.append("b", group_sig);
+    d.append("e", epoch_seconds(proof.expiry_at));
+    d.append("g", proof.revocation_tag);
+    d.append("k", proof.rotating_pubkey);
+    d.append("s", proof.sig);
+    data["P"][session_id_to_bytes(admin_session_id)] = std::string{d.view()};
+}
+
+bool Info::erase_admin_pro_proof(std::string_view admin_session_id) {
+    auto entry = data["P"][session_id_to_bytes(admin_session_id)];
+    if (!entry.exists())
+        return false;
+    entry.erase();
+    return true;
+}
+
+std::optional<admin_pro_proof> Info::get_admin_pro_proof(std::string_view admin_session_id) const {
+    if (auto* encoded = data["P"][session_id_to_bytes(admin_session_id)].string())
+        return parse_admin_pro_proof(std::string{admin_session_id}, *encoded);
+    return std::nullopt;
+}
+
+std::vector<admin_pro_proof> Info::admin_pro_proofs() const {
+    std::vector<admin_pro_proof> result;
+    auto* proofs = data["P"].dict();
+    if (!proofs)
+        return result;
+    for (const auto& [key, value] : *proofs) {
+        auto* sc = std::get_if<scalar>(&unwrap(value));
+        auto* encoded = sc ? std::get_if<std::string>(sc) : nullptr;
+        if (key.size() != 33 || key[0] != 0x05 || !encoded)
+            continue;
+        if (auto entry = parse_admin_pro_proof(oxenc::to_hex(key), *encoded))
+            result.push_back(*std::move(entry));
+    }
+    return result;
 }
 
 }  // namespace session::config::groups
@@ -396,4 +503,50 @@ LIBSESSION_C_API bool groups_info_is_destroyed(const config_object* conf) {
 /// - `conf` -- [in] Pointer to the config object
 LIBSESSION_C_API void groups_info_destroy_group(config_object* conf) {
     unbox<groups::Info>(conf)->destroy_group();
+}
+
+LIBSESSION_C_API bool groups_info_set_admin_pro_proof(
+        config_object* conf,
+        const char* admin_session_id,
+        const session_protocol_pro_proof* proof,
+        const unsigned char* rotating_privkey) {
+    return wrap_exceptions(
+            conf,
+            [&] {
+                ProProof p;
+                std::memcpy(p.revocation_tag.data(), proof->revocation_tag.data, 32);
+                std::memcpy(p.rotating_pubkey.data(), proof->rotating_pubkey.data, 32);
+                p.expiry_at = std::chrono::sys_seconds{std::chrono::seconds{proof->expiry_ts}};
+                std::memcpy(p.sig.data(), proof->sig.data, 64);
+                unbox<groups::Info>(conf)->set_admin_pro_proof(
+                        admin_session_id, p, {rotating_privkey, 64});
+                return true;
+            },
+            false);
+}
+
+LIBSESSION_C_API bool groups_info_erase_admin_pro_proof(
+        config_object* conf, const char* admin_session_id) {
+    return wrap_exceptions(
+            conf,
+            [&] { return unbox<groups::Info>(conf)->erase_admin_pro_proof(admin_session_id); },
+            false);
+}
+
+LIBSESSION_C_API bool groups_info_get_admin_pro_proof(
+        const config_object* conf, const char* admin_session_id, groups_info_admin_pro_proof* out) {
+    try {
+        auto entry = unbox<groups::Info>(conf)->get_admin_pro_proof(admin_session_id);
+        if (!entry)
+            return false;
+        copy_c_str(out->session_id, entry->session_id);
+        std::memcpy(out->proof.revocation_tag.data, entry->proof.revocation_tag.data(), 32);
+        std::memcpy(out->proof.rotating_pubkey.data, entry->proof.rotating_pubkey.data(), 32);
+        out->proof.expiry_ts = epoch_seconds(entry->proof.expiry_at);
+        std::memcpy(out->proof.sig.data, entry->proof.sig.data(), 64);
+        std::memcpy(out->group_sig.data, entry->group_sig.data(), 64);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
