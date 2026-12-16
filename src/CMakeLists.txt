@@ -74,6 +74,7 @@ add_libsession_util_library(config
     config/error.c
     config/groups/info.cpp
     config/groups/keys.cpp
+    config/groups/member_limit.cpp
     config/groups/members.cpp
     config/internal.cpp
     config/local.cpp

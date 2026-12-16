@@ -4,6 +4,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <session/config/groups/info.hpp>
+#include <session/config/groups/member_limit.hpp>
+#include <session/config/groups/members.hpp>
 #include <session/session_protocol.hpp>
 #include <session/util.hpp>
 
@@ -221,4 +223,262 @@ TEST_CASE("Group Info admin Pro proof binding", "[config][groups][info][pro]") {
     CHECK(oxenc::to_hex(msg.begin() + 16, msg.begin() + 48) ==
           oxenc::to_hex(group.keys.pk.begin(), group.keys.pk.end()));
     CHECK(oxenc::to_hex(msg.begin() + 48, msg.end()) == sid);
+}
+
+namespace {
+
+struct limit_fixture {
+    test_keypair backend, rotating, admin;
+    test_group group;
+    groups::Members members{group.keys.pk, group.keys.sk, std::nullopt};
+    std::string admin_sid = test_session_id(admin);
+    ProProof proof = make_proof(rotating, backend, expiry, 0x11);
+    std::vector<pro_backend::ProRevocationItem> revocations;
+    std::vector<std::string> added;
+
+    limit_fixture() {
+        members.add_key(
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"_hexbytes);
+        auto m = members.get_or_construct(admin_sid);
+        m.admin = true;
+        members.set(m);
+    }
+
+    // Adds plain members until the group has `n` members, counting the admin.
+    void fill_to(size_t n) {
+        while (members.size() < n) {
+            test_keypair k;
+            auto m = members.get_or_construct(test_session_id(k));
+            m.set_invite_sent();
+            members.set(m);
+            added.push_back(m.session_id);
+        }
+    }
+
+    groups::member_limit_status status(
+            std::chrono::sys_seconds now = expiry - 1h, bool pro_enabled = true) {
+        return groups::member_limit(group.info, members, pro_enabled, now, revocations, backend.pk);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("Group member limit constants", "[config][groups][pro]") {
+    CHECK(PRE_PRO_GROUP_MEMBER_LIMIT == 100);
+    CHECK(STANDARD_GROUP_MEMBER_LIMIT == 50);
+    CHECK(PRO_GROUP_MEMBER_LIMIT == 300);
+}
+
+TEST_CASE("Group member limit", "[config][groups][pro]") {
+    limit_fixture f;
+
+    SECTION("a group without proofs") {
+        CHECK_THROWS_AS(
+                groups::member_limit(
+                        f.group.info,
+                        f.members,
+                        true,
+                        expiry,
+                        f.revocations,
+                        std::span{f.backend.pk}.first(31)),
+                std::invalid_argument);
+
+        auto s = f.status();
+        CHECK(s.count == 1);
+        CHECK(s.limit == STANDARD_GROUP_MEMBER_LIMIT);
+        CHECK_FALSE(s.pro);
+        CHECK_FALSE(s.pro_until);
+        CHECK(f.status(expiry, false).limit == PRE_PRO_GROUP_MEMBER_LIMIT);
+    }
+
+    SECTION("a valid admin proof makes the group Pro") {
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        auto s = f.status();
+        CHECK(s.pro);
+        CHECK(s.pro_until == expiry);
+        CHECK(s.limit == PRO_GROUP_MEMBER_LIMIT);
+
+        // With Pro disabled the client gets the pre-Pro limit but still sees the Pro status.
+        s = f.status(expiry - 1h, false);
+        CHECK(s.limit == PRE_PRO_GROUP_MEMBER_LIMIT);
+        CHECK(s.pro);
+    }
+
+    SECTION("a proof counts up to and including its expiry") {
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        CHECK(f.status(expiry).pro);
+        auto s = f.status(expiry + 1s);
+        CHECK_FALSE(s.pro);
+        CHECK_FALSE(s.pro_until);
+        CHECK(s.limit == STANDARD_GROUP_MEMBER_LIMIT);
+    }
+
+    SECTION("a revoked proof stops counting when the revocation takes effect") {
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        auto revoke_at = expiry - 10h;
+        f.revocations.push_back({f.proof.revocation_tag, revoke_at});
+
+        auto s = f.status(revoke_at - 1s);
+        CHECK(s.pro);
+        CHECK(s.pro_until == revoke_at - 1s);
+        CHECK_FALSE(f.status(revoke_at).pro);
+
+        // A revocation of some other proof changes nothing.
+        f.revocations.front().revocation_tag.fill(0x99);
+        CHECK(f.status(revoke_at).pro);
+        CHECK(f.status(revoke_at).pro_until == expiry);
+    }
+
+    SECTION("an entry counts only for a current admin") {
+        test_keypair rotating2, member_kp, stranger_kp;
+        auto member_sid = test_session_id(member_kp);
+        auto stranger_sid = test_session_id(stranger_kp);
+        auto m = f.members.get_or_construct(member_sid);
+        m.set_invite_accepted();
+        f.members.set(m);
+
+        f.group.info.set_admin_pro_proof(
+                member_sid, make_proof(rotating2, f.backend, expiry, 0x22), rotating2.sk);
+        f.group.info.set_admin_pro_proof(stranger_sid, f.proof, f.rotating.sk);
+        CHECK_FALSE(f.status().pro);
+
+        // Promotion counts as soon as the member is marked as an admin.
+        m.set_promoted();
+        f.members.set(m);
+        CHECK(f.status().pro);
+
+        // An admin marked for removal no longer counts.
+        m.set_removed();
+        f.members.set(m);
+        CHECK_FALSE(f.status().pro);
+    }
+
+    SECTION("an entry that doesn't verify does not count") {
+        // Unsigned by the backend.
+        test_keypair not_backend;
+        f.group.info.set_admin_pro_proof(
+                f.admin_sid, make_proof(f.rotating, not_backend, expiry, 0x11), f.rotating.sk);
+        CHECK_FALSE(f.status().pro);
+
+        // Copied from another group, where the same admin stored it legitimately.
+        test_group other;
+        other.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        auto raw = other.info.data["P"][oxenc::from_hex(f.admin_sid)].string();
+        REQUIRE(raw);
+        f.group.info.data["P"][oxenc::from_hex(f.admin_sid)] = std::string{*raw};
+        CHECK_FALSE(f.status().pro);
+
+        // Copied from another admin of this group to this admin's id.
+        test_keypair admin2, rotating2;
+        auto admin2_sid = test_session_id(admin2);
+        f.group.info.set_admin_pro_proof(
+                admin2_sid, make_proof(rotating2, f.backend, expiry, 0x22), rotating2.sk);
+        raw = f.group.info.data["P"][oxenc::from_hex(admin2_sid)].string();
+        REQUIRE(raw);
+        f.group.info.data["P"][oxenc::from_hex(f.admin_sid)] = std::string{*raw};
+        f.group.info.erase_admin_pro_proof(admin2_sid);
+        CHECK_FALSE(f.status().pro);
+
+        // The real entry counts.
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        CHECK(f.status().pro);
+    }
+
+    SECTION("the group stays Pro until the last admin's proof ends") {
+        test_keypair admin2, rotating2;
+        auto admin2_sid = test_session_id(admin2);
+        auto m = f.members.get_or_construct(admin2_sid);
+        m.admin = true;
+        f.members.set(m);
+
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        f.group.info.set_admin_pro_proof(
+                admin2_sid, make_proof(rotating2, f.backend, expiry + 5h, 0x22), rotating2.sk);
+        CHECK(f.status().pro_until == expiry + 5h);
+        CHECK(f.status(expiry + 1s).pro);
+        CHECK(f.status(expiry + 1s).pro_until == expiry + 5h);
+        CHECK_FALSE(f.status(expiry + 5h + 1s).pro);
+    }
+
+    SECTION("members marked for removal don't count") {
+        f.fill_to(10);
+        CHECK(f.status().count == 10);
+        auto m = *f.members.get(f.added[0]);
+        m.set_removed(true);
+        f.members.set(m);
+        m = *f.members.get(f.added[1]);
+        m.set_invite_failed();
+        f.members.set(m);
+        CHECK(f.members.size() == 10);
+        CHECK(f.status().count == 9);
+        CHECK(f.status().room() == STANDARD_GROUP_MEMBER_LIMIT - 9);
+    }
+}
+
+TEST_CASE("Group member limit when adding", "[config][groups][pro]") {
+    limit_fixture f;
+
+    auto check_at = [&](size_t limit, auto&& status) {
+        f.fill_to(limit - 1);
+        auto s = status();
+        CHECK(s.limit == limit);
+        CHECK(s.room() == 1);
+        CHECK(s.can_add(1));
+        CHECK_FALSE(s.can_add(2));
+
+        f.fill_to(limit);
+        s = status();
+        CHECK(s.room() == 0);
+        CHECK(s.can_add(0));
+        CHECK_FALSE(s.can_add(1));
+
+        f.fill_to(limit + 1);
+        s = status();
+        CHECK(s.count == limit + 1);
+        CHECK(s.room() == 0);
+        CHECK_FALSE(s.can_add(1));
+    };
+
+    SECTION("non-Pro") {
+        check_at(STANDARD_GROUP_MEMBER_LIMIT, [&] { return f.status(); });
+    }
+    SECTION("Pro disabled") {
+        check_at(PRE_PRO_GROUP_MEMBER_LIMIT, [&] { return f.status(expiry, false); });
+    }
+    SECTION("Pro") {
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        check_at(PRO_GROUP_MEMBER_LIMIT, [&] { return f.status(); });
+    }
+
+    SECTION("a group over its limit after Pro ends keeps its members and can still remove them") {
+        f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
+        f.fill_to(127);
+        CHECK(f.status().can_add(1));
+
+        auto after = expiry + 1s;
+        auto s = f.status(after);
+        CHECK(s.count == 127);
+        CHECK(s.limit == STANDARD_GROUP_MEMBER_LIMIT);
+        CHECK_FALSE(s.can_add(1));
+
+        for (size_t i = 0; i < 77; i++) {
+            auto m = *f.members.get(f.added[i]);
+            m.set_removed();
+            f.members.set(m);
+        }
+        s = f.status(after);
+        CHECK(s.count == 50);
+        CHECK_FALSE(s.can_add(1));
+
+        auto m = *f.members.get(f.added[77]);
+        m.set_removed();
+        f.members.set(m);
+        CHECK(f.status(after).count == 49);
+        CHECK(f.status(after).can_add(1));
+
+        // Erasing members already marked for removal doesn't change the count.
+        for (size_t i = 0; i < 78; i++)
+            CHECK(f.members.erase(f.added[i]));
+        CHECK(f.status(after).count == 49);
+    }
 }
