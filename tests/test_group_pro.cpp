@@ -258,9 +258,8 @@ struct limit_fixture {
         }
     }
 
-    groups::member_limit_status status(
-            std::chrono::sys_seconds now = expiry - 1h, bool pro_enabled = true) {
-        return groups::member_limit(group.info, members, pro_enabled, now, revocations, backend.pk);
+    groups::member_limit_status status(std::chrono::sys_seconds now = expiry - 1h) {
+        return groups::member_limit(group.info, members, now, revocations, backend.pk);
     }
 };
 
@@ -280,7 +279,6 @@ TEST_CASE("Group member limit", "[config][groups][pro]") {
                 groups::member_limit(
                         f.group.info,
                         f.members,
-                        true,
                         expiry,
                         f.revocations,
                         std::span{f.backend.pk}.first(31)),
@@ -291,7 +289,6 @@ TEST_CASE("Group member limit", "[config][groups][pro]") {
         CHECK(s.limit == STANDARD_GROUP_MEMBER_LIMIT);
         CHECK_FALSE(s.pro);
         CHECK_FALSE(s.pro_until);
-        CHECK(f.status(expiry, false).limit == PRE_PRO_GROUP_MEMBER_LIMIT);
     }
 
     SECTION("a valid admin proof makes the group Pro") {
@@ -300,11 +297,6 @@ TEST_CASE("Group member limit", "[config][groups][pro]") {
         CHECK(s.pro);
         CHECK(s.pro_until == expiry);
         CHECK(s.limit == PRO_GROUP_MEMBER_LIMIT);
-
-        // With Pro disabled the client gets the pre-Pro limit but still sees the Pro status.
-        s = f.status(expiry - 1h, false);
-        CHECK(s.limit == PRE_PRO_GROUP_MEMBER_LIMIT);
-        CHECK(s.pro);
     }
 
     SECTION("a proof counts up to and including its expiry") {
@@ -445,9 +437,6 @@ TEST_CASE("Group member limit when adding", "[config][groups][pro]") {
     SECTION("non-Pro") {
         check_at(STANDARD_GROUP_MEMBER_LIMIT, [&] { return f.status(); });
     }
-    SECTION("Pro disabled") {
-        check_at(PRE_PRO_GROUP_MEMBER_LIMIT, [&] { return f.status(expiry, false); });
-    }
     SECTION("Pro") {
         f.group.info.set_admin_pro_proof(f.admin_sid, f.proof, f.rotating.sk);
         check_at(PRO_GROUP_MEMBER_LIMIT, [&] { return f.status(); });
@@ -561,7 +550,7 @@ TEST_CASE("Group member limit (C API)", "[config][groups][pro]") {
 
     auto now = epoch_seconds(expiry) - 3600;
     groups_member_limit_status status;
-    REQUIRE(groups_member_limit(info, members, true, now, nullptr, 0, backend.pk.data(), &status));
+    REQUIRE(groups_member_limit(info, members, now, nullptr, 0, backend.pk.data(), &status));
     CHECK(status.count == 2);
     CHECK(status.limit == STANDARD_GROUP_MEMBER_LIMIT);
     CHECK_FALSE(status.pro);
@@ -569,24 +558,21 @@ TEST_CASE("Group member limit (C API)", "[config][groups][pro]") {
     CHECK(groups_member_limit_can_add(&status, STANDARD_GROUP_MEMBER_LIMIT - 2));
     CHECK_FALSE(groups_member_limit_can_add(&status, STANDARD_GROUP_MEMBER_LIMIT - 1));
 
-    REQUIRE(groups_member_limit(info, members, false, now, nullptr, 0, backend.pk.data(), &status));
-    CHECK(status.limit == PRE_PRO_GROUP_MEMBER_LIMIT);
-
     unbox<groups::Info>(info)->set_admin_pro_proof(sid, proof, rotating.sk);
-    REQUIRE(groups_member_limit(info, members, true, now, nullptr, 0, backend.pk.data(), &status));
+    REQUIRE(groups_member_limit(info, members, now, nullptr, 0, backend.pk.data(), &status));
     CHECK(status.pro);
     CHECK(status.pro_until_ts == epoch_seconds(expiry));
     CHECK(status.limit == PRO_GROUP_MEMBER_LIMIT);
 
     // A revocation that has taken effect removes the group's Pro status.
     session_pro_backend_pro_revocation_item revoked{proof.revocation_tag.data(), now};
-    REQUIRE(groups_member_limit(info, members, true, now, &revoked, 1, backend.pk.data(), &status));
+    REQUIRE(groups_member_limit(info, members, now, &revoked, 1, backend.pk.data(), &status));
     CHECK_FALSE(status.pro);
     CHECK(status.limit == STANDARD_GROUP_MEMBER_LIMIT);
 
     // The production backend key didn't sign the test proof.
     REQUIRE(groups_member_limit(
-            info, members, true, now, nullptr, 0, SESSION_PRO_BACKEND_PUBKEY, &status));
+            info, members, now, nullptr, 0, SESSION_PRO_BACKEND_PUBKEY, &status));
     CHECK_FALSE(status.pro);
 
     config_free(info);

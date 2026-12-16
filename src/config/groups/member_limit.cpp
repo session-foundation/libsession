@@ -21,7 +21,6 @@ bool counts_toward_member_limit(const member& m) {
 member_limit_status member_limit(
         const Info& info,
         const Members& members,
-        bool pro_enabled,
         std::chrono::sys_seconds now,
         std::span<const pro_backend::ProRevocationItem> revocations,
         std::span<const unsigned char> backend_pubkey) {
@@ -54,9 +53,7 @@ member_limit_status member_limit(
         status.pro_until = std::max(status.pro_until.value_or(end), end);
     }
 
-    if (!pro_enabled)
-        status.limit = PRE_PRO_GROUP_MEMBER_LIMIT;
-    else if (status.pro)
+    if (status.pro)
         status.limit = PRO_GROUP_MEMBER_LIMIT;
     else
         status.limit = STANDARD_GROUP_MEMBER_LIMIT;
@@ -72,7 +69,6 @@ using namespace session::config;
 LIBSESSION_C_API bool groups_member_limit(
         const config_object* info,
         const config_object* members,
-        bool pro_enabled,
         int64_t now_ts,
         const session_pro_backend_pro_revocation_item* revocations,
         size_t revocations_len,
@@ -90,7 +86,6 @@ LIBSESSION_C_API bool groups_member_limit(
         auto status = groups::member_limit(
                 *unbox<groups::Info>(info),
                 *unbox<groups::Members>(members),
-                pro_enabled,
                 std::chrono::sys_seconds{std::chrono::seconds{now_ts}},
                 revoked,
                 {backend_pubkey, 32});

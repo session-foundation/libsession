@@ -67,9 +67,9 @@ struct member_limit_status {
 ///
 /// Returns the group's member count, its member limit, and whether it is Pro.
 ///
-/// The limit is `PRE_PRO_GROUP_MEMBER_LIMIT` when `pro_enabled` is false.  When it is true, the
-/// limit is `PRO_GROUP_MEMBER_LIMIT` if the group is Pro and `STANDARD_GROUP_MEMBER_LIMIT`
-/// otherwise.  `pro` and `pro_until` are reported whatever `pro_enabled` is.
+/// The limit is `PRO_GROUP_MEMBER_LIMIT` if the group is Pro and `STANDARD_GROUP_MEMBER_LIMIT`
+/// otherwise.  libsession does not know whether the client has enabled Session Pro: a client that
+/// has not should use `PRE_PRO_GROUP_MEMBER_LIMIT` as the limit and ignore `pro` and `pro_until`.
 ///
 /// The group is Pro when at least one entry stored with `Info::set_admin_pro_proof` passes every
 /// one of these checks:
@@ -82,13 +82,12 @@ struct member_limit_status {
 /// - the proof's revocation tag is not in `revocations` with an `effective_at` at or before `now`.
 ///
 /// The result depends only on the configs and the other arguments, so every device with the same
-/// configs, clock and revocation list reaches the same answer.  libsession keeps no revocation list
-/// and does not know whether the client has enabled Session Pro, so the caller provides both.
+/// configs, clock and revocation list reaches the same answer.  libsession keeps no revocation
+/// list, so the caller provides it.
 ///
 /// Inputs:
 /// - `info` -- the group's info config
 /// - `members` -- the group's members config
-/// - `pro_enabled` -- whether Session Pro is enabled in the client
 /// - `now` -- the current time
 /// - `revocations` -- the client's current Session Pro revocation list
 /// - `backend_pubkey` -- the Session Pro backend's Ed25519 public key; defaults to
@@ -100,7 +99,6 @@ struct member_limit_status {
 member_limit_status member_limit(
         const Info& info,
         const Members& members,
-        bool pro_enabled,
         std::chrono::sys_seconds now,
         std::span<const pro_backend::ProRevocationItem> revocations,
         std::span<const unsigned char> backend_pubkey = pro_backend::PUBKEY);

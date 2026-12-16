@@ -32,7 +32,6 @@ typedef struct groups_member_limit_status {
 /// Inputs:
 /// - `info` -- [in] the group's info config object
 /// - `members` -- [in] the group's members config object
-/// - `pro_enabled` -- [in] whether Session Pro is enabled in the client
 /// - `now_ts` -- [in] the current unix timestamp (seconds)
 /// - `revocations` -- [in] the client's current Session Pro revocation list; may be NULL if
 ///   `revocations_len` is 0
@@ -46,7 +45,6 @@ typedef struct groups_member_limit_status {
 LIBSESSION_EXPORT bool groups_member_limit(
         const config_object* info,
         const config_object* members,
-        bool pro_enabled,
         int64_t now_ts,
         const session_pro_backend_pro_revocation_item* revocations,
         size_t revocations_len,
