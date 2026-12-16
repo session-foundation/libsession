@@ -94,6 +94,13 @@ static_assert(BUILD_PROOF_DOMAIN.size() == 16);
 static_assert(GET_PRO_STATUS_DOMAIN.size() == 16);
 static_assert(GET_PAYMENT_DETAILS_DOMAIN.size() == 16);
 
+/// Signing domain prefix for the signature that binds a group admin's Session Pro proof to a group
+/// (see `groups::Info::set_admin_pro_proof`).  The proof's rotating key signs this prefix followed
+/// by the group's Ed25519 pubkey and the admin's session id.  Like the domains above it is part of
+/// the signed bytes, so it must not change.
+inline constexpr std::string_view PRO_GROUP_ADMIN_DOMAIN = "ProGroupAdmin_v0";
+static_assert(PRO_GROUP_ADMIN_DOMAIN.size() == 16);
+
 /// Rotation window for the Session Pro rotating key: ProProof::rotating_seed yields the same seed
 /// for all timestamps within one such period and a fresh one at each boundary.
 inline constexpr auto PRO_ROTATING_SEED_PERIOD = 7 * 24h;

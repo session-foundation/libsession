@@ -2,7 +2,12 @@
 
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <session/config.hpp>
+#include <session/session_protocol.hpp>
+#include <span>
+#include <string>
+#include <vector>
 
 #include "../base.hpp"
 #include "../namespaces.hpp"
@@ -24,7 +29,69 @@ using namespace std::literals;
 /// n - utf8 group name (human-readable); may not contain nulls, max length 100.
 /// o - utf8 group description (human-readable); may not contain nulls, max length 2000.
 /// p - group profile url
+/// P - dict of admins' Session Pro proofs (see `Info::set_admin_pro_proof`).  Each key is an
+///     admin's session id (33 bytes).  Each value is a single opaque bt-encoded string rather than
+///     a sub-dict, because config dicts merge per key: a proof split across sibling keys could end
+///     up with its signatures attached to fields from a different update.  The bt-encoded dict
+///     inside is:
+///       b - signature by the proof's rotating key over the group binding (64 bytes); see
+///           `admin_pro_proof::group_binding_message`
+///       e - proof expiry unix timestamp (seconds)
+///       g - revocation tag (32 bytes)
+///       k - rotating Ed25519 pubkey (32 bytes)
+///       s - proof signature by the Session Pro backend's Ed25519 key (64 bytes)
 /// q - group profile decryption key (binary)
+
+/// An admin's Session Pro proof as stored in a group's info config.  Nothing in it has been
+/// verified when it is read; see `verify` and `groups::member_limit`.
+struct admin_pro_proof {
+    /// The admin's session id, as 66 hex digits starting with 05.
+    std::string session_id;
+
+    /// The admin's Session Pro proof.
+    ProProof proof;
+
+    /// The signature by `proof.rotating_pubkey` over `group_binding_message(group, session_id)`.
+    array_uc64 group_sig;
+
+    /// API: groups/admin_pro_proof::group_binding_message
+    ///
+    /// Returns the bytes that `group_sig` signs: `PRO_GROUP_ADMIN_DOMAIN`, then the group's 32-byte
+    /// Ed25519 pubkey, then the admin's 33-byte session id.
+    ///
+    /// The signature shows that whoever stored the entry holds the proof's rotating private key.
+    /// Without it, any admin could make a group Pro with a proof copied from another user's
+    /// message, because every admin signs the info config with the same group key.  Covering the
+    /// group and the session id stops an entry being copied into another group or to another
+    /// admin.
+    ///
+    /// Inputs:
+    /// - `group_ed25519_pubkey` -- the group's 32-byte Ed25519 pubkey
+    /// - `admin_session_id` -- the admin's session id in hex
+    ///
+    /// Outputs:
+    /// - the message to sign or verify.  Throws std::invalid_argument if either input is invalid.
+    static std::vector<unsigned char> group_binding_message(
+            std::span<const unsigned char> group_ed25519_pubkey, std::string_view admin_session_id);
+
+    /// API: groups/admin_pro_proof::verify
+    ///
+    /// Returns true if `proof` is signed by `backend_pubkey` and `group_sig` is a valid signature
+    /// by the proof's rotating key binding it to this group and `session_id`.  It does not check
+    /// expiry, revocation or whether `session_id` is an admin; `groups::member_limit` does all of
+    /// those.
+    ///
+    /// Inputs:
+    /// - `group_ed25519_pubkey` -- the group's 32-byte Ed25519 pubkey
+    /// - `backend_pubkey` -- the Session Pro backend's Ed25519 pubkey (normally
+    ///   `pro_backend::PUBKEY`)
+    ///
+    /// Outputs:
+    /// - `bool` -- true if both signatures are valid
+    bool verify(
+            std::span<const unsigned char> group_ed25519_pubkey,
+            std::span<const unsigned char> backend_pubkey) const;
+};
 
 class Info : public ConfigBase {
 
@@ -312,6 +379,69 @@ class Info : public ConfigBase {
     /// Outputs:
     /// - `true` if the group has been destroyed, `false` otherwise.
     bool is_destroyed() const;
+
+    /// API: groups/Info::set_admin_pro_proof
+    ///
+    /// Stores an admin's Session Pro proof in the group, replacing any proof already stored for
+    /// that admin, so that the group gets the Pro member limit while the proof is valid.  This
+    /// signs the binding described in `admin_pro_proof::group_binding_message` with
+    /// `rotating_privkey`.
+    ///
+    /// Storing an entry identical to the one already stored leaves the config unchanged, so a
+    /// client can call this every time it refreshes its proof without causing a push when nothing
+    /// changed.  Ed25519 signatures are deterministic, so the same proof and key always produce
+    /// the same entry.  Changing this config never needs a rekey.
+    ///
+    /// The entry is visible to every member of the group, so storing it tells them that the admin
+    /// has Session Pro, when the proof expires, and the proof's rotating pubkey and revocation tag.
+    ///
+    /// The proof is not checked against the backend key here; readers check it.
+    ///
+    /// Inputs:
+    /// - `admin_session_id` -- the admin's session id in hex
+    /// - `proof` -- the admin's current Session Pro proof
+    /// - `rotating_privkey` -- the 64-byte Ed25519 secret key for `proof.rotating_pubkey`
+    ///
+    /// Throws std::invalid_argument if the session id is invalid, or if `rotating_privkey` is not
+    /// 64 bytes or is not the key for `proof.rotating_pubkey`.
+    void set_admin_pro_proof(
+            std::string_view admin_session_id,
+            const ProProof& proof,
+            std::span<const unsigned char> rotating_privkey);
+
+    /// API: groups/Info::erase_admin_pro_proof
+    ///
+    /// Removes the proof stored for an admin, if there is one.
+    ///
+    /// Inputs:
+    /// - `admin_session_id` -- the admin's session id in hex
+    ///
+    /// Outputs:
+    /// - `bool` -- true if a proof was stored for the admin and has been removed
+    bool erase_admin_pro_proof(std::string_view admin_session_id);
+
+    /// API: groups/Info::get_admin_pro_proof
+    ///
+    /// Returns the proof stored for an admin, without verifying it.  Returns nullopt if there is
+    /// no entry for the admin or the entry cannot be parsed.
+    ///
+    /// Inputs:
+    /// - `admin_session_id` -- the admin's session id in hex
+    ///
+    /// Outputs:
+    /// - `std::optional<admin_pro_proof>` -- the stored entry, if any
+    std::optional<admin_pro_proof> get_admin_pro_proof(std::string_view admin_session_id) const;
+
+    /// API: groups/Info::admin_pro_proofs
+    ///
+    /// Returns every admin proof stored in the group, without verifying them.  Entries that cannot
+    /// be parsed are left out.
+    ///
+    /// Inputs: none.
+    ///
+    /// Outputs:
+    /// - `std::vector<admin_pro_proof>` -- the stored entries, ordered by session id
+    std::vector<admin_pro_proof> admin_pro_proofs() const;
 };
 
 }  // namespace session::config::groups
