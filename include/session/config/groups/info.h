@@ -4,6 +4,7 @@
 extern "C" {
 #endif
 
+#include "../../session_protocol.h"
 #include "../base.h"
 #include "../profile_pic.h"
 
@@ -230,6 +231,67 @@ LIBSESSION_EXPORT bool groups_info_is_destroyed(const config_object* conf);
 /// Inputs:
 /// - `conf` -- [in] Pointer to the config object
 LIBSESSION_EXPORT void groups_info_destroy_group(config_object* conf);
+
+/// An admin's Session Pro proof as stored in a group's info config; see the C++
+/// `groups::admin_pro_proof`.
+typedef struct groups_info_admin_pro_proof {
+    /// The admin's session id: 66 hex digits and a null terminator.
+    char session_id[67];
+    /// The admin's Session Pro proof.
+    session_protocol_pro_proof proof;
+    /// The signature by `proof.rotating_pubkey` binding the proof to the group and the admin.
+    bytes64 group_sig;
+} groups_info_admin_pro_proof;
+
+/// API: groups_info/groups_info_set_admin_pro_proof
+///
+/// Stores an admin's Session Pro proof in the group, replacing any proof already stored for that
+/// admin.  Storing an identical entry leaves the config unchanged.  Storing an entry shows every
+/// member of the group that the admin has Session Pro.  See the C++ `Info::set_admin_pro_proof`.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the config object
+/// - `admin_session_id` -- [in] the admin's session id as a null-terminated hex string
+/// - `proof` -- [in] the admin's current Session Pro proof
+/// - `rotating_privkey` -- [in] 64-byte Ed25519 secret key for `proof->rotating_pubkey`
+///
+/// Outputs:
+/// - `bool` -- true on success; false if the session id or key is invalid, in which case the
+///   config object's error string is set
+LIBSESSION_EXPORT bool groups_info_set_admin_pro_proof(
+        config_object* conf,
+        const char* admin_session_id,
+        const session_protocol_pro_proof* proof,
+        const unsigned char* rotating_privkey);
+
+/// API: groups_info/groups_info_erase_admin_pro_proof
+///
+/// Removes the proof stored for an admin, if there is one.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the config object
+/// - `admin_session_id` -- [in] the admin's session id as a null-terminated hex string
+///
+/// Outputs:
+/// - `bool` -- true if a proof was stored and has been removed; false if there was none or the
+///   session id is invalid (which also sets the config object's error string)
+LIBSESSION_EXPORT bool groups_info_erase_admin_pro_proof(
+        config_object* conf, const char* admin_session_id);
+
+/// API: groups_info/groups_info_get_admin_pro_proof
+///
+/// Gets the proof stored for an admin, without verifying it.
+///
+/// Inputs:
+/// - `conf` -- [in] Pointer to the config object
+/// - `admin_session_id` -- [in] the admin's session id as a null-terminated hex string
+/// - `out` -- [out] filled with the stored entry when this returns true
+///
+/// Outputs:
+/// - `bool` -- true if an entry is stored for the admin; false if there is none, it cannot be
+///   parsed, or the session id is invalid
+LIBSESSION_EXPORT bool groups_info_get_admin_pro_proof(
+        const config_object* conf, const char* admin_session_id, groups_info_admin_pro_proof* out);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -504,3 +504,49 @@ LIBSESSION_C_API bool groups_info_is_destroyed(const config_object* conf) {
 LIBSESSION_C_API void groups_info_destroy_group(config_object* conf) {
     unbox<groups::Info>(conf)->destroy_group();
 }
+
+LIBSESSION_C_API bool groups_info_set_admin_pro_proof(
+        config_object* conf,
+        const char* admin_session_id,
+        const session_protocol_pro_proof* proof,
+        const unsigned char* rotating_privkey) {
+    return wrap_exceptions(
+            conf,
+            [&] {
+                ProProof p;
+                std::memcpy(p.revocation_tag.data(), proof->revocation_tag.data, 32);
+                std::memcpy(p.rotating_pubkey.data(), proof->rotating_pubkey.data, 32);
+                p.expiry_at = std::chrono::sys_seconds{std::chrono::seconds{proof->expiry_ts}};
+                std::memcpy(p.sig.data(), proof->sig.data, 64);
+                unbox<groups::Info>(conf)->set_admin_pro_proof(
+                        admin_session_id, p, {rotating_privkey, 64});
+                return true;
+            },
+            false);
+}
+
+LIBSESSION_C_API bool groups_info_erase_admin_pro_proof(
+        config_object* conf, const char* admin_session_id) {
+    return wrap_exceptions(
+            conf,
+            [&] { return unbox<groups::Info>(conf)->erase_admin_pro_proof(admin_session_id); },
+            false);
+}
+
+LIBSESSION_C_API bool groups_info_get_admin_pro_proof(
+        const config_object* conf, const char* admin_session_id, groups_info_admin_pro_proof* out) {
+    try {
+        auto entry = unbox<groups::Info>(conf)->get_admin_pro_proof(admin_session_id);
+        if (!entry)
+            return false;
+        copy_c_str(out->session_id, entry->session_id);
+        std::memcpy(out->proof.revocation_tag.data, entry->proof.revocation_tag.data(), 32);
+        std::memcpy(out->proof.rotating_pubkey.data, entry->proof.rotating_pubkey.data(), 32);
+        out->proof.expiry_ts = epoch_seconds(entry->proof.expiry_at);
+        std::memcpy(out->proof.sig.data, entry->proof.sig.data(), 64);
+        std::memcpy(out->group_sig.data, entry->group_sig.data(), 64);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}

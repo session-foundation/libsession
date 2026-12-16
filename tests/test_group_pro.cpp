@@ -1,5 +1,6 @@
 #include <oxenc/bt_producer.h>
 #include <oxenc/hex.h>
+#include <session/config/groups/info.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -481,4 +482,50 @@ TEST_CASE("Group member limit when adding", "[config][groups][pro]") {
             CHECK(f.members.erase(f.added[i]));
         CHECK(f.status(after).count == 49);
     }
+}
+
+TEST_CASE("Group Info admin Pro proofs (C API)", "[config][groups][info][pro]") {
+    test_keypair backend, rotating, admin, group_keys;
+    auto sid = test_session_id(admin);
+    auto proof = make_proof(rotating, backend, expiry, 0x11);
+
+    session_protocol_pro_proof c_proof;
+    std::memcpy(c_proof.revocation_tag.data, proof.revocation_tag.data(), 32);
+    std::memcpy(c_proof.rotating_pubkey.data, proof.rotating_pubkey.data(), 32);
+    c_proof.expiry_ts = epoch_seconds(proof.expiry_at);
+    std::memcpy(c_proof.sig.data, proof.sig.data(), 64);
+
+    config_object* conf;
+    REQUIRE(groups_info_init(
+                    &conf, group_keys.pk.data(), group_keys.sk.data(), nullptr, 0, nullptr) == 0);
+
+    groups_info_admin_pro_proof out;
+    CHECK_FALSE(groups_info_get_admin_pro_proof(conf, sid.c_str(), &out));
+
+    test_keypair other;
+    CHECK_FALSE(groups_info_set_admin_pro_proof(conf, sid.c_str(), &c_proof, other.sk.data()));
+    CHECK(conf->last_error != nullptr);
+    CHECK_FALSE(config_needs_push(conf));
+
+    REQUIRE(groups_info_set_admin_pro_proof(conf, sid.c_str(), &c_proof, rotating.sk.data()));
+    CHECK(config_needs_push(conf));
+    REQUIRE(groups_info_get_admin_pro_proof(conf, sid.c_str(), &out));
+    CHECK(std::string_view{out.session_id} == sid);
+    CHECK(out.proof.expiry_ts == c_proof.expiry_ts);
+    CHECK(std::memcmp(out.proof.revocation_tag.data, c_proof.revocation_tag.data, 32) == 0);
+    CHECK(std::memcmp(out.proof.rotating_pubkey.data, c_proof.rotating_pubkey.data, 32) == 0);
+    CHECK(std::memcmp(out.proof.sig.data, c_proof.sig.data, 64) == 0);
+
+    // The C API stores exactly what the C++ API would.
+    auto cpp = unbox<groups::Info>(conf)->get_admin_pro_proof(sid);
+    REQUIRE(cpp);
+    CHECK(cpp->proof == proof);
+    CHECK(std::memcmp(out.group_sig.data, cpp->group_sig.data(), 64) == 0);
+    CHECK(cpp->verify(group_keys.pk, backend.pk));
+
+    CHECK(groups_info_erase_admin_pro_proof(conf, sid.c_str()));
+    CHECK_FALSE(groups_info_get_admin_pro_proof(conf, sid.c_str(), &out));
+    CHECK_FALSE(groups_info_erase_admin_pro_proof(conf, sid.c_str()));
+
+    config_free(conf);
 }
