@@ -1,6 +1,8 @@
 #include <oxenc/bt_producer.h>
 #include <oxenc/hex.h>
 #include <session/config/groups/info.h>
+#include <session/config/groups/member_limit.h>
+#include <session/config/groups/members.h>
 #include <sodium/crypto_sign_ed25519.h>
 
 #include <catch2/catch_test_macros.hpp>
@@ -528,4 +530,65 @@ TEST_CASE("Group Info admin Pro proofs (C API)", "[config][groups][info][pro]") 
     CHECK_FALSE(groups_info_erase_admin_pro_proof(conf, sid.c_str()));
 
     config_free(conf);
+}
+
+TEST_CASE("Group member limit (C API)", "[config][groups][pro]") {
+    CHECK(SESSION_PROTOCOL_PRE_PRO_GROUP_MEMBER_LIMIT == PRE_PRO_GROUP_MEMBER_LIMIT);
+    CHECK(SESSION_PROTOCOL_STANDARD_GROUP_MEMBER_LIMIT == STANDARD_GROUP_MEMBER_LIMIT);
+    CHECK(SESSION_PROTOCOL_PRO_GROUP_MEMBER_LIMIT == PRO_GROUP_MEMBER_LIMIT);
+
+    test_keypair backend, rotating, admin, group_keys;
+    auto sid = test_session_id(admin);
+    auto proof = make_proof(rotating, backend, expiry, 0x11);
+
+    config_object *info, *members;
+    REQUIRE(groups_info_init(
+                    &info, group_keys.pk.data(), group_keys.sk.data(), nullptr, 0, nullptr) == 0);
+    REQUIRE(groups_members_init(
+                    &members, group_keys.pk.data(), group_keys.sk.data(), nullptr, 0, nullptr) ==
+            0);
+
+    config_group_member m;
+    REQUIRE(groups_members_get_or_construct(members, &m, sid.c_str()));
+    m.admin = true;
+    REQUIRE(groups_members_set(members, &m));
+    for (int i = 0; i < 2; i++) {
+        test_keypair k;
+        REQUIRE(groups_members_get_or_construct(members, &m, test_session_id(k).c_str()));
+        m.removed = i == 0 ? 0 : REMOVED_MEMBER;
+        REQUIRE(groups_members_set(members, &m));
+    }
+
+    auto now = epoch_seconds(expiry) - 3600;
+    groups_member_limit_status status;
+    REQUIRE(groups_member_limit(info, members, true, now, nullptr, 0, backend.pk.data(), &status));
+    CHECK(status.count == 2);
+    CHECK(status.limit == STANDARD_GROUP_MEMBER_LIMIT);
+    CHECK_FALSE(status.pro);
+    CHECK(status.pro_until_ts == 0);
+    CHECK(groups_member_limit_can_add(&status, STANDARD_GROUP_MEMBER_LIMIT - 2));
+    CHECK_FALSE(groups_member_limit_can_add(&status, STANDARD_GROUP_MEMBER_LIMIT - 1));
+
+    REQUIRE(groups_member_limit(info, members, false, now, nullptr, 0, backend.pk.data(), &status));
+    CHECK(status.limit == PRE_PRO_GROUP_MEMBER_LIMIT);
+
+    unbox<groups::Info>(info)->set_admin_pro_proof(sid, proof, rotating.sk);
+    REQUIRE(groups_member_limit(info, members, true, now, nullptr, 0, backend.pk.data(), &status));
+    CHECK(status.pro);
+    CHECK(status.pro_until_ts == epoch_seconds(expiry));
+    CHECK(status.limit == PRO_GROUP_MEMBER_LIMIT);
+
+    // A revocation that has taken effect removes the group's Pro status.
+    session_pro_backend_pro_revocation_item revoked{proof.revocation_tag.data(), now};
+    REQUIRE(groups_member_limit(info, members, true, now, &revoked, 1, backend.pk.data(), &status));
+    CHECK_FALSE(status.pro);
+    CHECK(status.limit == STANDARD_GROUP_MEMBER_LIMIT);
+
+    // The production backend key didn't sign the test proof.
+    REQUIRE(groups_member_limit(
+            info, members, true, now, nullptr, 0, SESSION_PRO_BACKEND_PUBKEY, &status));
+    CHECK_FALSE(status.pro);
+
+    config_free(info);
+    config_free(members);
 }
