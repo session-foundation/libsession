@@ -43,6 +43,12 @@ namespace config {
         /// Deliberately a version rather than a reason: what the version *means* belongs to
         /// whoever sets this, and this layer only has to order by it.
         std::optional<std::array<uint16_t, 3>> prefer_min_version;
+
+        /// How many usable nodes the router needs from this pool in order to connect, for a router
+        /// that builds its paths from the pool.  When at least this many are usable, a refresh that
+        /// would go direct only because the router isn't connected defers for a limited time; see
+        /// `_refresh_snode_cache`.  Zero, the default, means a refresh never defers.
+        size_t router_min_usable_nodes = 0;
     };
 }  // namespace config
 
@@ -192,6 +198,14 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
 
+    // How long a refresh defers for a router that builds its paths from the pool, and how often
+    // it checks the router meanwhile; see `_refresh_snode_cache`.  `_deferred_for_router_since` is
+    // when the refresh first deferred, and is cleared once a refresh succeeds or is abandoned.
+    // Members rather than constants so that tests can shorten them.
+    std::chrono::milliseconds _defer_for_router_limit = std::chrono::seconds{16};
+    std::chrono::milliseconds _defer_for_router_interval = std::chrono::seconds{1};
+    std::optional<std::chrono::steady_clock::time_point> _deferred_for_router_since;
+
     // The source the next refresh asks instead of its usual one, set when an attempt has run out
     // of nodes to ask without a usable answer.  It goes back to `none` once a refresh succeeds or
     // is abandoned.
@@ -214,6 +228,11 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // raw vector answers a different question - every strike the node has ever collected.
     size_t _active_strike_count(const ed25519_pubkey& key) const;
     bool _node_struck_out(const ed25519_pubkey& key) const;
+
+    // Returns up to `count` cached nodes that aren't struck out or in `exclude`, keeping to one
+    // node per subnet when subnet diversity is enforced.  Call it on the loop thread.
+    std::vector<service_node> _unused_nodes(
+            size_t count, const std::vector<service_node>& exclude) const;
 
     /// This pool's own jobs, rather than the loop's shared queue, so that ~SnodePool can take them
     /// away from the loop before anything is torn down: `stop()` waits out whatever is running and
@@ -240,7 +259,9 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // a refresh is not relied on for the requests that remain.
     bool _routed_fetcher_available() const;
 
-    void _refresh_snode_cache(std::optional<std::string> request_id = std::nullopt);
+    void _refresh_snode_cache(
+            std::optional<std::string> request_id = std::nullopt,
+            std::vector<service_node> exclude_nodes = {});
     void _launch_next_refresh_request(
             const std::string& request_id,
             const uint8_t index,

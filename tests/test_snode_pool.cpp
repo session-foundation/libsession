@@ -7,6 +7,7 @@
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <session/network/request_queue.hpp>
+#include <session/network/routing/onion_request_router.hpp>
 #include <session/network/snode_pool.hpp>
 #include <session/random.hpp>
 #include <set>
@@ -178,6 +179,14 @@ class TestSnodePool : public SnodePool {
 
     void debug_set_routed_refresh_timeout(std::chrono::milliseconds timeout) {
         _jq.call_get([this, timeout] { _routed_refresh_overall_timeout = timeout; });
+    }
+
+    void debug_set_router_deferral(
+            std::chrono::milliseconds limit, std::chrono::milliseconds interval) {
+        _jq.call_get([this, limit, interval] {
+            _defer_for_router_limit = limit;
+            _defer_for_router_interval = interval;
+        });
     }
 };
 
@@ -1580,11 +1589,12 @@ TEST_CASE(
         FallbackPoolFile file{prepackaged};
         auto pool = std::make_shared<TestSnodePool>(
                 routing_test_config(seed, file.path), *loop, *disk_loop, direct.fetcher());
+        // The wait runs from when the fetcher is set, so that is what the time is measured from
+        const auto started = std::chrono::steady_clock::now();
         pool->set_routed_fetcher(
                 routed.fetcher(), [&] { return router_connected.load(); }, std::nullopt, 300ms);
         pool->update_cache(cache);
         pool->debug_queue_post_refresh_callback(on_refresh);
-        const auto started = std::chrono::steady_clock::now();
         pool->debug_start_refresh();
 
         REQUIRE(wait_for([&] { return !direct.requests().empty(); }));
@@ -1687,4 +1697,222 @@ TEST_CASE(
     std::lock_guard lock{mutex};
     REQUIRE(timeouts.size() == 1);
     CHECK(timeouts[0] == 35s);
+}
+
+namespace {
+
+// A transport that only answers the first-hop handshake of an onion path build, 50ms after it is
+// asked, with success.  Nothing else should reach it while a pool refresh is being tested.
+struct HandshakeTransport : ITransport {
+    oxen::quic::JobQueue jq;
+    std::atomic<int> handshakes{0};
+
+    explicit HandshakeTransport(oxen::quic::Loop& loop) : jq{loop} {}
+
+    void suspend() override {}
+    void resume(bool) override {}
+    void close_connections() override {}
+    ConnectionStatus get_status() const override { return ConnectionStatus::unknown; }
+    void verify_connectivity(
+            service_node,
+            std::chrono::milliseconds,
+            const std::string&,
+            const RequestCategory,
+            std::function<void(bool success, std::optional<uint64_t> error_code)> callback)
+            override {
+        ++handshakes;
+        jq.call_later(50ms, [callback = std::move(callback)] { callback(true, std::nullopt); });
+    }
+    void add_failure_listener(const ed25519_pubkey&, std::function<void()>) override {}
+    void remove_failure_listeners(const ed25519_pubkey&) override {}
+    void send_request(Request, network_response_callback_t) override {}
+};
+
+}  // namespace
+
+TEST_CASE(
+        "SnodePool: a refresh defers for a router that builds its paths from the pool",
+        "[network][refresh_routing]") {
+    // Onion request mode: the router needs `router_min_usable_nodes` usable nodes from the pool to
+    // connect, and a refresh of an expired cache defers while it does
+    auto seed = routing_test_nodes(2, 90);
+    auto cache = routing_test_nodes(12, 1);
+    auto refreshed = routing_test_nodes(10, 2);
+    auto prepackaged = routing_test_nodes(8, 3);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    RefreshFetcher direct{*loop};
+    RefreshFetcher routed{*loop, true};
+    auto answer = [&refreshed](const service_node&) {
+        return std::optional{to_snode_cache_bin(refreshed)};
+    };
+    direct.answer = routed.answer = answer;
+    std::atomic<bool> router_connected{false};
+    std::atomic<int> completed{0}, declined{0};
+    auto on_refresh = [&](bool ok) { ok ? ++completed : ++declined; };
+
+    std::optional<FallbackPoolFile> file;
+    auto make_pool = [&](std::chrono::milliseconds limit) {
+        auto config = routing_test_config(seed, (file ? std::optional{file->path} : std::nullopt));
+        config.router_min_usable_nodes = 3;
+        auto pool = std::make_shared<TestSnodePool>(config, *loop, *disk_loop, direct.fetcher());
+        pool->debug_set_router_deferral(limit, 20ms);
+        pool->set_routed_fetcher(routed.fetcher(), [&] { return router_connected.load(); });
+        return pool;
+    };
+
+    SECTION("and goes through the router once it connects") {
+        auto pool = make_pool(5s);
+        pool->update_cache(cache);
+        pool->debug_age_pool(3h);
+        pool->debug_refresh_if_needed(on_refresh);
+
+        std::this_thread::sleep_for(150ms);
+        CHECK(direct.requests().empty());
+        CHECK(routed.requests().empty());
+        CHECK(completed == 0);
+
+        router_connected = true;
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(direct.requests().empty());
+        CHECK(routed.requests().size() == 3);
+        CHECK(all_in(routed.requests(), cache));
+    }
+
+    SECTION("and if it never connects, goes direct when the time is up, to every source in turn") {
+        direct.answer = [](const service_node&) { return std::nullopt; };
+        file.emplace(prepackaged);
+        auto pool = make_pool(300ms);
+        pool->update_cache(cache);
+        pool->debug_age_pool(3h);
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_refresh_if_needed(on_refresh);
+
+        REQUIRE(wait_for([&] { return !direct.requests().empty(); }));
+        CHECK(std::chrono::steady_clock::now() - started >= 300ms);
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(routed.requests().empty());
+        auto asked = direct.requests();
+        REQUIRE(asked.size() == cache.size() + seed.size());
+        CHECK(all_in({asked.begin(), asked.begin() + cache.size()}, cache));
+        CHECK(all_in({asked.begin() + cache.size(), asked.end()}, seed));
+        CHECK(pool->size() == prepackaged.size());
+    }
+
+    SECTION("but not with an empty pool") {
+        auto pool = make_pool(5s);
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_refresh_if_needed(on_refresh);
+
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < 1s);
+        CHECK(routed.requests().empty());
+        REQUIRE(direct.requests().size() == 1);
+        CHECK(all_in(direct.requests(), seed));
+    }
+
+    SECTION("nor when too few of the saved nodes are usable") {
+        auto pool = make_pool(5s);
+        pool->update_cache(cache);
+        for (size_t i = 0; i < cache.size() - 2; ++i)
+            pool->record_node_failure(cache[i], true);
+        pool->debug_age_pool(3h);
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_refresh_if_needed(on_refresh);
+
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < 1s);
+        CHECK(routed.requests().empty());
+        CHECK_FALSE(direct.requests().empty());
+    }
+
+    SECTION("and again when the router has dropped since the last refresh") {
+        router_connected = true;
+        auto pool = make_pool(5s);
+        pool->update_cache(cache);
+        pool->debug_age_pool(3h);
+        pool->debug_refresh_if_needed(on_refresh);
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        REQUIRE(routed.requests().size() == 3);
+
+        router_connected = false;
+        pool->debug_age_pool(3h);
+        pool->debug_refresh_if_needed(on_refresh);
+        std::this_thread::sleep_for(150ms);
+        CHECK(routed.requests().size() == 3);
+        CHECK(completed == 1);
+
+        router_connected = true;
+        REQUIRE(wait_for([&] { return completed == 2; }));
+        CHECK(direct.requests().empty());
+        CHECK(routed.requests().size() == 6);
+    }
+
+    SECTION("and is abandoned by a suspension like any other refresh") {
+        auto pool = make_pool(5s);
+        pool->update_cache(cache);
+        pool->debug_age_pool(3h);
+        pool->debug_refresh_if_needed(on_refresh);
+        std::this_thread::sleep_for(100ms);
+
+        pool->suspend();
+        CHECK(declined == 1);
+        pool->resume();
+        router_connected = true;
+
+        // The deferred checks would have started it by now
+        std::this_thread::sleep_for(200ms);
+        CHECK(completed == 0);
+        CHECK(routed.requests().empty());
+        CHECK(direct.requests().empty());
+    }
+
+    SECTION("and a real onion request router connects from the saved nodes without it") {
+        // The router builds its path from the pool while the refresh defers.  The pool's own
+        // `refresh_if_needed` is a no-op here, so a path build that needed the refresh would never
+        // finish and the refresh would only go ahead, directly, once the time was up.
+        auto pool = make_pool(5s);
+        pool->update_cache(cache);
+        pool->debug_age_pool(3h);
+
+        auto transport = std::make_shared<HandshakeTransport>(*loop);
+        auto router = OnionRequestRouter::make(
+                {.file_server_config = file_server::DEFAULT_CONFIG,
+                 .cache_directory = std::nullopt,
+                 .edge_node_cache_duration = std::chrono::days{10},
+                 .netid = opt::netid::Target::testnet,
+                 .seed_nodes = {},
+                 .retry_delay = network::opt::retry_delay{50ms, 200ms},
+                 .path_length = 3,
+                 .path_strike_threshold = 3,
+                 .path_build_retry_limit = 10,
+                 .path_rotation_frequency = 10min,
+                 .node_strike_threshold = 3,
+                 .disable_pre_build_paths = false,
+                 .single_path_mode = true,
+                 .min_path_counts = {{PathCategory::standard, 1}}},
+                *loop,
+                *disk_loop,
+                pool,
+                transport);
+        pool->set_routed_fetcher(routed.fetcher(), [r = std::weak_ptr{router}, &loop] {
+            return loop->call_get([&r] {
+                auto router = r.lock();
+                return router && router->can_route_requests();
+            });
+        });
+
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_refresh_if_needed(on_refresh);
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < 2s);
+        CHECK(transport->handshakes >= 1);
+        CHECK(direct.requests().empty());
+        CHECK(routed.requests().size() == 3);
+
+        // The router goes first: its jobs capture it bare, and so do the transport's timers
+        router.reset();
+        loop->call_get([] {});
+    }
 }

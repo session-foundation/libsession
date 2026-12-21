@@ -111,7 +111,11 @@ namespace {
                 // swarm for no reason.
                 main_config.router == opt::router::Type::session_router
                         ? std::optional{opt::MIN_SESSION_ROUTER_SS_VERSION}
-                        : std::nullopt};
+                        : std::nullopt,
+                // Only the onion request router builds its paths from the pool.  Session Router
+                // has its own wait (see `set_routed_fetcher` below), and `direct` never routes.
+                (main_config.router == opt::router::Type::onion_requests ? main_config.path_length
+                                                                         : size_t{0})};
     }
 
     config::QuicTransport build_quic_transport_config(const config::Config& main_config) {
