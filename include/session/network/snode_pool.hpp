@@ -32,6 +32,12 @@ namespace config {
         uint8_t cache_num_nodes_to_use_for_refresh;
         uint8_t cache_min_num_refresh_presence_to_include_node;
         uint16_t cache_node_strike_threshold;
+
+        // How many usable nodes the router needs from this pool in order to connect, for a router
+        // that builds its paths from the pool.  When at least this many are usable, a refresh that
+        // finds the router not connected waits a limited time for it rather than going direct; see
+        // `_refresh_snode_cache`.  Zero, the default, means a refresh never waits.
+        size_t router_min_usable_nodes = 0;
     };
 }  // namespace config
 
@@ -154,6 +160,14 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
 
+    // How long a refresh waits for the router, and how often it checks it while waiting; see
+    // `_refresh_snode_cache`.  `_router_wait_started` is when the refresh first waited, and is
+    // cleared once a refresh succeeds or is abandoned.  Members rather than constants so that tests
+    // can shorten them.
+    std::chrono::milliseconds _router_wait_limit = std::chrono::seconds{10};
+    std::chrono::milliseconds _router_wait_check_interval = std::chrono::seconds{1};
+    std::optional<std::chrono::steady_clock::time_point> _router_wait_started;
+
     // The source the next refresh asks instead of its usual one, set when an attempt has run out
     // of nodes to ask without a usable answer.  It goes back to `none` once a refresh succeeds or
     // is abandoned.
@@ -177,6 +191,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     size_t _active_strike_count(const ed25519_pubkey& key) const;
     bool _node_struck_out(const ed25519_pubkey& key) const;
 
+    // Returns how many cached nodes `get_unused_nodes` could pick with `exclude` excluded, counting
+    // no further than `limit`.  Call it on the loop thread.
+    size_t _usable_node_count(size_t limit, const std::vector<service_node>& exclude) const;
+
     // Disk I/O functions
     void _load_from_disk();
     static void _clear_disk_cache(const std::filesystem::path& path);
@@ -191,7 +209,9 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // Returns whether a routed fetcher is set and its connectivity check passes.  Call it on the
     // loop thread.
     bool _routed_fetcher_ready() const;
-    void _refresh_snode_cache(std::optional<std::string> request_id = std::nullopt);
+    void _refresh_snode_cache(
+            std::optional<std::string> request_id = std::nullopt,
+            std::vector<service_node> exclude_nodes = {});
     void _launch_next_refresh_request(
             const std::string& request_id,
             const uint8_t index,

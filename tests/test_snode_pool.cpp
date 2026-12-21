@@ -160,6 +160,14 @@ class TestSnodePool : public SnodePool {
         });
     }
 
+    void debug_set_router_wait(
+            std::chrono::milliseconds limit, std::chrono::milliseconds check_interval) {
+        _loop->call_get([this, limit, check_interval] {
+            _router_wait_limit = limit;
+            _router_wait_check_interval = check_interval;
+        });
+    }
+
     void debug_on_refresh_complete(std::vector<std::vector<std::byte>> raw_results) {
         auto total_requests = static_cast<uint8_t>(raw_results.size());
         _loop->call_get([&] {
@@ -1546,5 +1554,220 @@ TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
         REQUIRE(eventually([&] { return direct.count() == cache.size() + 4; }));
         auto asked = direct.destinations();
         CHECK(all_from(asked, cache.size() + 1, asked.size(), cache));
+    }
+}
+
+TEST_CASE("Network", "[network][refresh_routing][router_wait]") {
+    auto cache = make_nodes(0, 10);
+    auto seeds = make_nodes(1, 2);
+    auto refreshed = make_nodes(2, 8);
+
+    // The router needs this many usable nodes to connect, as an onion path of three hops does
+    constexpr size_t path_length = 3;
+
+    // Shortened from the pool's 10s and 1s, so that a test that waits out the limit doesn't take
+    // long.  A refresh that goes direct "at once" has to do so well inside the limit.
+    constexpr auto wait_limit = 1s;
+    constexpr auto check_interval = 20ms;
+    constexpr auto well_inside_limit = 500ms;
+
+    FakeFetcher direct;
+    FakeFetcher routed;
+    std::atomic<bool> router_connected = false;
+    std::atomic<int> refresh_result = -1;
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+
+    auto make_pool = [&](size_t router_min_usable_nodes) {
+        auto pool = std::make_shared<TestSnodePool>(
+                session::network::config::SnodePool{
+                        .cache_expiration = 2h,
+                        .cache_min_lifetime = 0ms,
+                        .enforce_subnet_diversity = false,
+                        .retry_delay = network::opt::retry_delay{10ms, 20ms},
+                        .netid = opt::netid::Target::testnet,
+                        .seed_nodes = seeds,
+                        .cache_min_size = 6,
+                        .cache_min_swarm_size = 1,
+                        .cache_num_nodes_to_use_for_refresh = 3,
+                        .cache_min_num_refresh_presence_to_include_node = 2,
+                        .cache_node_strike_threshold = 3,
+                        .router_min_usable_nodes = router_min_usable_nodes},
+                loop,
+                disk_loop,
+                direct.fetcher());
+        pool->set_routed_fetcher(
+                routed.fetcher(), [&router_connected] { return router_connected.load(); });
+        pool->debug_set_router_wait(wait_limit, check_interval);
+        return pool;
+    };
+    auto snode_pool = make_pool(path_length);
+
+    // Sets the pool to `nodes` and makes it expired, as a pool loaded at launch more than two hours
+    // after it was last refreshed is
+    auto expire_pool = [&](TestSnodePool& pool, const std::vector<service_node>& nodes) {
+        pool.update_cache(nodes);
+        pool.debug_age_pool(3h);
+    };
+
+    // Asks for a refresh as the clock resync does at launch, and records its outcome in
+    // `refresh_result`
+    auto ask_for_refresh = [&](TestSnodePool& pool) {
+        refresh_result = -1;
+        pool.debug_refresh_if_needed([&refresh_result](bool ok) { refresh_result = ok; });
+    };
+
+    // Waits long enough that a refresh which wasn't going to wait would have sent its requests
+    auto settle = [] { std::this_thread::sleep_for(100ms); };
+
+    SECTION("An expired pool is refreshed through the router once it connects") {
+        expire_pool(*snode_pool, cache);
+        ask_for_refresh(*snode_pool);
+        settle();
+
+        CHECK(direct.count() == 0);
+        CHECK(routed.count() == 0);
+        CHECK(refresh_result == -1);
+        CHECK(snode_pool->debug_refresh_in_progress());
+
+        router_connected = true;
+        REQUIRE(eventually([&] { return routed.count() == 3; }));
+        CHECK(direct.count() == 0);
+
+        for (size_t i = 0; i < 3; ++i) {
+            CHECK(contains(cache, routed.destination(i)));
+            answer(*snode_pool, routed.call(i), routed_body(refreshed));
+        }
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("A router that never connects is given up on after the limit") {
+        // The refresh then goes direct and down the fallback chain: the cached nodes fail, so a
+        // seed node is asked, without waiting for the router again
+        direct.answer_automatically(loop, [&seeds, &refreshed](const service_node& node) {
+            return (contains(seeds, node) ? std::optional{direct_body(refreshed)} : std::nullopt);
+        });
+        auto started = std::chrono::steady_clock::now();
+        expire_pool(*snode_pool, cache);
+        ask_for_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() > 0; }));
+        CHECK(std::chrono::steady_clock::now() - started >= wait_limit - 100ms);
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+
+        auto asked = direct.destinations();
+        REQUIRE(asked.size() == cache.size() + 1);
+        CHECK(all_from(asked, 0, cache.size(), cache));
+        CHECK(all_from(asked, cache.size(), asked.size(), seeds));
+        CHECK(routed.count() == 0);
+    }
+
+    SECTION("An empty pool is refreshed directly at once") {
+        auto started = std::chrono::steady_clock::now();
+        ask_for_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < well_inside_limit);
+        CHECK(contains(seeds, direct.destination(0)));
+
+        answer(*snode_pool, direct.call(0), direct_body(refreshed));
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+    }
+
+    SECTION("A pool with too few usable nodes is refreshed directly at once") {
+        // All ten nodes are saved, but eight are struck out, which leaves fewer than a path needs
+        expire_pool(*snode_pool, cache);
+        for (size_t i = 0; i < 8; ++i)
+            snode_pool->record_node_failure(cache[i], true);
+        auto started = std::chrono::steady_clock::now();
+        ask_for_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() == 3; }));
+        CHECK(std::chrono::steady_clock::now() - started < well_inside_limit);
+        CHECK(routed.count() == 0);
+    }
+
+    SECTION("A refresh due after the router drops waits for it to come back") {
+        router_connected = true;
+        expire_pool(*snode_pool, cache);
+        ask_for_refresh(*snode_pool);
+        REQUIRE(eventually([&] { return routed.count() == 3; }));
+        for (size_t i = 0; i < 3; ++i)
+            answer(*snode_pool, routed.call(i), routed_body(refreshed));
+        REQUIRE(eventually([&] { return refresh_result == 1; }));
+
+        // The router loses its paths, and the pool expires again
+        router_connected = false;
+        snode_pool->debug_age_pool(3h);
+        ask_for_refresh(*snode_pool);
+        settle();
+        CHECK(direct.count() == 0);
+        CHECK(routed.count() == 3);
+
+        router_connected = true;
+        REQUIRE(eventually([&] { return routed.count() == 6; }));
+        for (size_t i = 3; i < 6; ++i)
+            answer(*snode_pool, routed.call(i), routed_body(refreshed));
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        CHECK(direct.count() == 0);
+    }
+
+    SECTION("Suspending ends a refresh that is waiting for the router") {
+        expire_pool(*snode_pool, cache);
+        ask_for_refresh(*snode_pool);
+        settle();
+        REQUIRE(refresh_result == -1);
+
+        snode_pool->suspend();
+        CHECK(refresh_result == 0);
+        CHECK_FALSE(snode_pool->debug_refresh_in_progress());
+
+        // Nothing it scheduled runs afterwards, even once the pool is resumed
+        snode_pool->resume();
+        std::this_thread::sleep_for(wait_limit + 200ms);
+        CHECK(direct.count() == 0);
+        CHECK(routed.count() == 0);
+        CHECK_FALSE(snode_pool->debug_refresh_in_progress());
+    }
+
+    SECTION("A path build that needs the refresh doesn't wait for the router") {
+        // With too few nodes for a path, the router's path build asks the pool for a refresh, and
+        // the clock resync asks for one too.  The router can't connect until the refresh has
+        // filled the pool, so the refresh goes direct at once and answers both.
+        expire_pool(*snode_pool, std::vector<service_node>(cache.begin(), cache.begin() + 2));
+        std::atomic<int> path_build_result = -1;
+        auto started = std::chrono::steady_clock::now();
+        snode_pool->debug_refresh_if_needed(
+                [&path_build_result](bool ok) { path_build_result = ok; });
+        ask_for_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < well_inside_limit);
+        answer(*snode_pool, direct.call(0), direct_body(refreshed));
+
+        REQUIRE(eventually([&] { return path_build_result != -1 && refresh_result != -1; }));
+        CHECK(path_build_result == 1);
+        CHECK(refresh_result == 1);
+        CHECK(direct.count() == 1);
+        CHECK(routed.count() == 0);
+    }
+
+    SECTION("A pool with no minimum set never waits for the router") {
+        // As with any router other than the onion request router
+        auto pool = make_pool(0);
+        auto started = std::chrono::steady_clock::now();
+        expire_pool(*pool, cache);
+        ask_for_refresh(*pool);
+
+        REQUIRE(eventually([&] { return direct.count() == 3; }));
+        CHECK(std::chrono::steady_clock::now() - started < well_inside_limit);
+        CHECK(routed.count() == 0);
     }
 }

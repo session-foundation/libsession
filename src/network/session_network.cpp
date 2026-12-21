@@ -76,7 +76,11 @@ namespace {
                 main_config.cache_min_swarm_size,
                 main_config.cache_num_nodes_to_use_for_refresh,
                 main_config.cache_min_num_refresh_presence_to_include_node,
-                main_config.cache_node_strike_threshold};
+                main_config.cache_node_strike_threshold,
+                // Only the onion request router builds its paths from the pool, so with any other
+                // router a refresh never waits for it
+                (main_config.router == opt::router::Type::onion_requests ? main_config.path_length
+                                                                         : size_t{0})};
     }
 
     config::QuicTransport build_quic_transport_config(const config::Config& main_config) {
