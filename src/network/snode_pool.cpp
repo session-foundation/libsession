@@ -406,12 +406,22 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
         const auto cache_insufficient =
                 (_config.cache_num_nodes_to_use_for_refresh > 0 &&
                  _snode_cache.size() < _config.cache_num_nodes_to_use_for_refresh);
-        use_routed_fetcher = _routed_fetcher_available();
 
-        // We should only refresh using seed nodes if using cached nodes is disabled, or there
-        // aren't enough cached nodes to refresh from
+        // A fallback chosen when the previous attempt ran out of nodes needs seed nodes to ask, and
+        // with none configured the cache is all there is to try again.
+        if (_config.seed_nodes.empty())
+            _refresh_fallback = RefreshFallback::none;
+        const bool falling_back = (_refresh_fallback != RefreshFallback::none);
+
+        use_routed_fetcher =
+                (_refresh_fallback != RefreshFallback::seed_nodes_direct &&
+                 _routed_fetcher_available());
+
+        // We should only refresh using seed nodes if using cached nodes is disabled, there aren't
+        // enough cached nodes to refresh from, or the previous attempt ran out of nodes to ask
         const auto use_seed_nodes =
-                (_config.cache_num_nodes_to_use_for_refresh == 0 || cache_insufficient);
+                (_config.cache_num_nodes_to_use_for_refresh == 0 || cache_insufficient ||
+                 falling_back);
 
         // Seed nodes are trusted so we only need to use a single node when refreshing from them
         num_nodes_for_refresh = (use_seed_nodes ? 1 : _config.cache_num_nodes_to_use_for_refresh);
@@ -423,7 +433,9 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
                     cat,
                     "[Request {}] Refreshing using seed nodes{} via the {} fetcher.",
                     request_id,
-                    (cache_insufficient ? " (cache is insufficient)" : ""),
+                    (falling_back         ? " (the previous attempt ran out of nodes)"
+                     : cache_insufficient ? " (cache is insufficient)"
+                                          : ""),
                     (use_routed_fetcher ? "routed" : "direct"));
         else if (!use_routed_fetcher)
             log::warning(
@@ -572,6 +584,18 @@ void SnodePool::_launch_next_refresh_request(
                 }
             }
 
+            // The next attempt asks a different source, so that no single set of nodes that has
+            // stopped answering can keep the cache from being refreshed: cached nodes are followed
+            // by the seed nodes, and seed nodes asked through the router by the same seed nodes
+            // asked directly.  After that the choice starts over, through the router if it is
+            // available.
+            if (!refreshing_from_seed_nodes)
+                _refresh_fallback = RefreshFallback::seed_nodes;
+            else if (!use_direct_fetcher)
+                _refresh_fallback = RefreshFallback::seed_nodes_direct;
+            else
+                _refresh_fallback = RefreshFallback::none;
+
             _snode_cache_refresh_failure_count++;
             auto delay = _config.retry_delay.exponential(_snode_cache_refresh_failure_count);
             log::warning(
@@ -614,6 +638,7 @@ void SnodePool::_launch_next_refresh_request(
             log::critical(
                     cat, "[Request {}] No fetcher available, aborting refresh.", target_request_id);
             _current_snode_cache_refresh_id.reset();
+            _refresh_fallback = RefreshFallback::none;
             _refresh_candidate_nodes.clear();
             _run_pending_refresh_callbacks(false);
             return;
@@ -929,6 +954,7 @@ void SnodePool::_update_cache(std::string refresh_id, std::vector<service_node> 
         _snode_refresh_results.clear();
         _refresh_candidate_nodes.clear();
         _snode_cache_refresh_failure_count = 0;
+        _refresh_fallback = RefreshFallback::none;
 
         _disk_loop.call([path = _snode_cache_file_path, cache = _snode_cache] {
             SnodePool::_perform_cache_write(path, cache);
@@ -985,6 +1011,7 @@ void SnodePool::suspend() {
             _refresh_candidate_nodes.clear();
             _snode_refresh_results.clear();
             _snode_cache_refresh_failure_count = 0;
+            _refresh_fallback = RefreshFallback::none;
             _run_pending_refresh_callbacks(false);
         }
 
