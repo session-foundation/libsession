@@ -16,6 +16,14 @@ class IRouter {
     virtual void clear_cache() = 0;
 
     virtual ConnectionStatus get_status() const = 0;
+
+    /// Returns true when a request sent through this router now would be carried without first
+    /// waiting for the router to get onto the network.  The snode pool only sends a refresh through
+    /// the router while this holds, so it must not depend on the pool having been refreshed.
+    ///
+    /// The default is a connected status, which suits a router that builds its routes from the
+    /// pool and so cannot carry anything before the pool's first refresh.
+    virtual bool can_route_requests() const { return get_status() == ConnectionStatus::connected; }
     /// The route traffic to `node` is taking right now, for showing a user where it goes.
     ///
     /// A snapshot, not a commitment: a router may rotate away from it at any time, and asking

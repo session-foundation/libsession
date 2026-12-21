@@ -41,6 +41,10 @@ class SessionRouter : public IRouter, public std::enable_shared_from_this<Sessio
   private:
     bool _ready = false;
     bool _suspended = false;
+
+    // Whether Session Router itself is on the network, as its connection callbacks report it.
+    // This is separate from `_status`, which says whether we have a tunnel up.
+    bool _network_connected = false;
     config::SessionRouter _config;
     // The one component that keeps a share of the loop rather than a reference: the session-router
     // library takes a `shared_ptr<Loop>` (router.hpp:137), so ownership has to be shared with it.
@@ -82,6 +86,12 @@ class SessionRouter : public IRouter, public std::enable_shared_from_this<Sessio
     void clear_cache() override;
 
     ConnectionStatus get_status() const override { return _status.load(); };
+
+    // Returns true once Session Router is on the network and setup has finished, rather than only
+    // once a tunnel is up: a tunnel is built for a request, so requiring one would keep the first
+    // request, the snode pool's bootstrap fetch, from ever being routed.  Must be called on the
+    // loop.
+    bool can_route_requests() const override;
     std::optional<PathInfo> get_path_to(const service_node& node) override;
     void send_request(Request request, network_response_callback_t callback) override;
     void upload(UploadRequest request) override;  // deprecated: use upload_file()
@@ -99,6 +109,7 @@ class SessionRouter : public IRouter, public std::enable_shared_from_this<Sessio
     void _init();
 
     // All of the below functions should only be called from within `_loop`
+    void _on_network_connected();
     void _finish_setup();
     void _close_connections();
     void _update_status(ConnectionStatus new_status);
