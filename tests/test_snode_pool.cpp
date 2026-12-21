@@ -6,6 +6,7 @@
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <session/network/request_queue.hpp>
 #include <session/network/snode_pool.hpp>
 #include <session/random.hpp>
 #include <set>
@@ -173,6 +174,10 @@ class TestSnodePool : public SnodePool {
         _jq.call_get([&] {
             _on_refresh_complete("test", std::move(raw_results), false, true, total_requests);
         });
+    }
+
+    void debug_set_routed_refresh_timeout(std::chrono::milliseconds timeout) {
+        _jq.call_get([this, timeout] { _routed_refresh_overall_timeout = timeout; });
     }
 };
 
@@ -1456,4 +1461,73 @@ TEST_CASE(
     CHECK(direct.requests().size() == 1);
     CHECK(routed.requests().size() == 3);
     CHECK(all_in(routed.requests(), refreshed));
+}
+
+TEST_CASE(
+        "SnodePool: a routed refresh request held waiting for a path times out and is retried "
+        "directly",
+        "[network][refresh_routing]") {
+    // The onion request router holds a request in its queue until it has a path for it, and only
+    // the request's overall timeout expires it there.  Building that path can need a pool refresh,
+    // which joins the refresh already waiting on the held request, so without the timeout neither
+    // can finish.  Here the router loses its path as the request arrives, holds the request in a
+    // real request queue, and asks for a refresh the way a path build does.
+    auto seed = routing_test_nodes(2, 90);
+    auto cache = routing_test_nodes(12, 1);
+    auto refreshed = routing_test_nodes(10, 2);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    session::network::detail::RequestQueue waiting_for_path{*loop};
+    RefreshFetcher direct{*loop};
+    direct.answer = [&refreshed](const service_node&) {
+        return std::optional{to_snode_cache_bin(refreshed)};
+    };
+    std::atomic<bool> router_connected{true};
+
+    std::mutex mutex;
+    std::vector<std::optional<std::chrono::milliseconds>> routed_timeouts, direct_timeouts;
+    std::optional<bool> path_build_refresh;
+
+    std::shared_ptr<TestSnodePool> pool;
+    pool = std::make_shared<TestSnodePool>(
+            routing_test_config(seed),
+            *loop,
+            *disk_loop,
+            [&, fetch = direct.fetcher()](Request request, network_response_callback_t callback) {
+                {
+                    std::lock_guard lock{mutex};
+                    direct_timeouts.push_back(request.overall_timeout);
+                }
+                fetch(std::move(request), std::move(callback));
+            });
+    pool->set_routed_fetcher(
+            [&](Request request, network_response_callback_t callback) {
+                {
+                    std::lock_guard lock{mutex};
+                    routed_timeouts.push_back(request.overall_timeout);
+                }
+                router_connected = false;
+                waiting_for_path.add(std::move(request), std::move(callback));
+                pool->debug_refresh_if_needed([&](bool refreshed) {
+                    std::lock_guard lock{mutex};
+                    path_build_refresh = refreshed;
+                });
+            },
+            [&] { return router_connected.load(); });
+    pool->debug_set_routed_refresh_timeout(200ms);
+    pool->update_cache(cache);
+
+    std::atomic<int> completed{0};
+    pool->debug_queue_post_refresh_callback([&](bool ok) { completed += ok; });
+    pool->debug_start_refresh();
+    REQUIRE(wait_for([&] { return completed > 0; }));
+    CHECK(pool->size() == refreshed.size());
+
+    std::lock_guard lock{mutex};
+    REQUIRE(routed_timeouts.size() == 1);
+    CHECK(routed_timeouts[0] == 200ms);
+    CHECK(direct_timeouts.size() == 3);
+    CHECK(std::ranges::none_of(direct_timeouts, [](const auto& t) { return t.has_value(); }));
+    CHECK(path_build_refresh == true);
 }

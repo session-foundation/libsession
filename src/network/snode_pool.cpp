@@ -65,6 +65,21 @@ namespace {
     // also asks for the refresh that can settle it.  Legitimate rearrangements count too (nothing
     // resets this short of a refresh), hence the headroom.
     constexpr uint8_t SWARM_REDIRECTS_BEFORE_REFRESH = 8;
+
+    // How long a refresh request sent through the router may take in all, including any time it
+    // spends waiting for the router to build a path.  A router can hold a request until it has a
+    // path, and building one can itself need a pool refresh, which would join the refresh that is
+    // waiting on this request; only an overall timeout expires a request held like that.
+    //
+    // The figure is sized to the onion request router.  Building a path takes one QUIC handshake
+    // with its guard node, bounded by `quic_handshake_timeout` (5s by default), and a guard that
+    // fails is replaced after the first retry delay (200ms by default).  One failed handshake, one
+    // that succeeds and the request's own 10s come to about 20.2s, which 25s covers with a margin.
+    //
+    // A direct request has no overall timeout: the transport counts connection setup against it,
+    // and the direct fetcher is both the first-launch bootstrap and the fallback when routing has
+    // failed, which are the last places to cut short.
+    constexpr std::chrono::seconds ROUTED_REFRESH_OVERALL_TIMEOUT = 25s;
 }  // namespace
 
 SnodePool::SnodePool(
@@ -75,7 +90,8 @@ SnodePool::SnodePool(
         _config{std::move(config)},
         _loop{loop},
         _disk_loop{disk_loop},
-        _direct_fetcher{std::move(direct_fetcher)} {
+        _direct_fetcher{std::move(direct_fetcher)},
+        _routed_refresh_overall_timeout{ROUTED_REFRESH_OVERALL_TIMEOUT} {
 
     if (_config.cache_directory) {
         std::string cache_file_name;
@@ -650,16 +666,17 @@ void SnodePool::_launch_next_refresh_request(
                 target_request_id,
                 (direct ? "direct" : "routed"),
                 target_node.to_string());
-        const auto request =
-                Request{target_request_id,
-                        network_destination{target_node},
-                        std::string{"active_nodes_bin"},
-                        std::nullopt,
-                        RequestCategory::standard,
-                        10s,
-                        std::nullopt,       // overall_timeout
-                        std::nullopt,       // desired_path_index
-                        std::monostate{}};  // details
+        const auto request = Request{
+                target_request_id,
+                network_destination{target_node},
+                std::string{"active_nodes_bin"},
+                std::nullopt,
+                RequestCategory::standard,
+                10s,
+                (direct ? std::nullopt
+                        : std::optional{_routed_refresh_overall_timeout}),  // overall_timeout
+                std::nullopt,                                               // desired_path_index
+                std::monostate{}};                                          // details
 
         fetcher_to_use(
                 request,

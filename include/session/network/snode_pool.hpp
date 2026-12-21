@@ -142,6 +142,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<network_fetcher_t> _routed_fetcher;
     std::optional<fetcher_connectivity_check_t> _routed_fetcher_connectivity_check;
 
+    // The overall timeout given to a refresh request sent through the router.  It is a member
+    // rather than a constant only so that tests can shorten it.
+    std::chrono::milliseconds _routed_refresh_overall_timeout;
+
     // Data
     std::vector<service_node> _snode_cache;
     std::vector<std::pair<swarm::swarm_id_t, std::vector<service_node>>> _all_swarms;
