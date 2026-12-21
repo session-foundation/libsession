@@ -599,7 +599,14 @@ void SnodePool::_launch_next_refresh_request(
 
         auto target_node = _refresh_candidate_nodes.back();
         _refresh_candidate_nodes.pop_back();
-        auto fetcher_to_use = (use_direct_fetcher ? _direct_fetcher : *_routed_fetcher);
+
+        // The router is asked again for every request rather than once for the whole refresh: one
+        // that has gone away since the refresh started would otherwise fail or hold each of its
+        // retries in turn, and the refresh could not finish until routing came back.
+        // `use_direct_fetcher` is still what the retries are given, so that they go back to the
+        // router if it returns.
+        const bool direct = (use_direct_fetcher || !_routed_fetcher_available());
+        auto fetcher_to_use = (direct ? _direct_fetcher : *_routed_fetcher);
 
         // If we somehow got into '_launch_next_refresh_request' for a routed request then we need
         // to make sure '_routed_fetcher' was set before we try to use it
@@ -616,7 +623,7 @@ void SnodePool::_launch_next_refresh_request(
                 cat,
                 "[Request {}] Launching {} refresh request to {}",
                 target_request_id,
-                (use_direct_fetcher ? "direct" : "routed"),
+                (direct ? "direct" : "routed"),
                 target_node.to_string());
         const auto request =
                 Request{target_request_id,
@@ -640,6 +647,7 @@ void SnodePool::_launch_next_refresh_request(
                  target_request_id,
                  refreshing_from_seed_nodes,
                  use_direct_fetcher,
+                 direct,
                  total_requests](
                         bool success,
                         bool timeout,
@@ -673,10 +681,18 @@ void SnodePool::_launch_next_refresh_request(
                                     "Request failed with status code: {}, error: {}"_format(
                                             status_code, response.value_or("Unknown error."))};
 
-                        result.assign(
-                                reinterpret_cast<const std::byte*>(response->data()),
-                                reinterpret_cast<const std::byte*>(
-                                        response->data() + response->length()));
+                        // A response that came through an onion request has to be JSON, so the
+                        // node list may arrive base64-encoded.  This is decided here, where it is
+                        // known which fetcher the response came from, because a single refresh can
+                        // be answered by both.
+                        if (!direct && oxenc::is_base64(*response))
+                            oxenc::from_base64(
+                                    response->begin(), response->end(), std::back_inserter(result));
+                        else
+                            result.assign(
+                                    reinterpret_cast<const std::byte*>(response->data()),
+                                    reinterpret_cast<const std::byte*>(
+                                            response->data() + response->length()));
                     } catch (const std::exception& e) {
                         _snode_cache_refresh_failure_count++;
                         auto delay =
@@ -796,21 +812,7 @@ void SnodePool::_on_refresh_complete(
         processed_nodes.reserve(raw_results.size());
         for (size_t i = 0; i < raw_results.size(); ++i) {
             try {
-                auto& nodes_bin = raw_results[i];
-                std::pair<std::vector<service_node>, int> result;
-                auto& [nodes, invalid_count] = result;
-
-                // Due to how onion requests work they need to return JSON data which means the data
-                // could be base64-encoded, so handle that case if needed
-                if (!use_direct_fetcher && oxenc::is_base64(nodes_bin)) {
-                    std::vector<std::byte> converted_nodes;
-                    oxenc::from_base64(
-                            nodes_bin.begin(),
-                            nodes_bin.end(),
-                            std::back_inserter(converted_nodes));
-                    result = service_node::process_snode_cache_bin(converted_nodes);
-                } else
-                    result = service_node::process_snode_cache_bin(nodes_bin);
+                auto [nodes, invalid_count] = service_node::process_snode_cache_bin(raw_results[i]);
 
                 log::info(
                         cat,

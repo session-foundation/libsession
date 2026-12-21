@@ -1228,3 +1228,67 @@ TEST_CASE(
         CHECK(pool->size() == refreshed.size());
     }
 }
+
+TEST_CASE(
+        "SnodePool: a refresh carries on directly once the router goes away partway through",
+        "[network][refresh_routing]") {
+    auto seed = routing_test_nodes(2, 90);
+    auto cache = routing_test_nodes(12, 1);
+    auto refreshed = routing_test_nodes(10, 2);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    RefreshFetcher direct{*loop};
+    RefreshFetcher routed{*loop, true};
+    direct.answer = [&refreshed](const service_node&) {
+        return std::optional{to_snode_cache_bin(refreshed)};
+    };
+    std::atomic<bool> router_connected{true};
+    std::atomic<int> routed_while_disconnected{0};
+
+    auto pool = std::make_shared<TestSnodePool>(
+            routing_test_config(seed), *loop, *disk_loop, direct.fetcher());
+    pool->set_routed_fetcher(
+            [&, fetch = routed.fetcher()](Request request, network_response_callback_t callback) {
+                if (!router_connected)
+                    ++routed_while_disconnected;
+                fetch(std::move(request), std::move(callback));
+            },
+            [&] { return router_connected.load(); });
+    pool->update_cache(cache);
+
+    std::atomic<int> completed{0};
+    pool->debug_queue_post_refresh_callback([&](bool ok) { completed += ok; });
+
+    SECTION("when the router fails its request as it goes") {
+        // The router loses its connection while sending the first request, which it then fails.
+        // Every request after that, the failed one's retry included, has to go direct.
+        routed.answer = [&](const service_node&) -> std::optional<std::vector<std::byte>> {
+            router_connected = false;
+            return std::nullopt;
+        };
+
+        pool->debug_start_refresh();
+        REQUIRE(wait_for([&] { return completed > 0; }));
+        CHECK(routed.requests().size() == 1);
+        CHECK(routed_while_disconnected == 0);
+        CHECK(direct.requests().size() == 3);
+        CHECK(all_in(direct.requests(), cache));
+        CHECK(pool->size() == refreshed.size());
+    }
+
+    SECTION("when the router answers first, so the answers are mixed") {
+        // The routed answer is base64-encoded and the direct ones are not, and the refresh has to
+        // decode each one according to the fetcher that brought it.
+        routed.answer = [&](const service_node&) {
+            router_connected = false;
+            return std::optional{to_snode_cache_bin(refreshed)};
+        };
+
+        pool->debug_start_refresh();
+        REQUIRE(wait_for([&] { return completed > 0; }));
+        CHECK(routed.requests().size() == 1);
+        CHECK(direct.requests().size() == 2);
+        CHECK(pool->size() == refreshed.size());
+    }
+}

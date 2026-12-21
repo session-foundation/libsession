@@ -197,7 +197,8 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
 
     // Returns true when a routed fetcher is set and its connectivity check passes, which is the
     // only condition for a refresh request to go through the router rather than straight to the
-    // node.
+    // node.  It is asked again for each request, so that a router which goes away partway through
+    // a refresh is not relied on for the requests that remain.
     bool _routed_fetcher_available() const;
 
     void _refresh_snode_cache(std::optional<std::string> request_id = std::nullopt);
