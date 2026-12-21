@@ -1531,3 +1531,160 @@ TEST_CASE(
     CHECK(std::ranges::none_of(direct_timeouts, [](const auto& t) { return t.has_value(); }));
     CHECK(path_build_refresh == true);
 }
+
+TEST_CASE(
+        "SnodePool: a refresh waits a limited time for a router that can connect without the pool",
+        "[network][refresh_routing]") {
+    // Session Router connects to the network without the pool, so a refresh needed while it is
+    // still connecting waits for it, up to `connect_wait`, rather than going direct at once.
+    auto seed = routing_test_nodes(2, 90);
+    auto cache = routing_test_nodes(12, 1);
+    auto refreshed = routing_test_nodes(10, 2);
+    auto prepackaged = routing_test_nodes(8, 3);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    RefreshFetcher direct{*loop};
+    RefreshFetcher routed{*loop, true};
+    auto answer = [&refreshed](const service_node&) {
+        return std::optional{to_snode_cache_bin(refreshed)};
+    };
+    std::atomic<bool> router_connected{false};
+    std::atomic<int> completed{0}, declined{0};
+    auto on_refresh = [&](bool ok) { ok ? ++completed : ++declined; };
+
+    SECTION("and once it connects, the first fetch goes through it") {
+        direct.answer = routed.answer = answer;
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed), *loop, *disk_loop, direct.fetcher());
+        pool->set_routed_fetcher(
+                routed.fetcher(), [&] { return router_connected.load(); }, std::nullopt, 10s);
+        pool->debug_refresh_if_needed(on_refresh);
+
+        std::this_thread::sleep_for(100ms);
+        CHECK(direct.requests().empty());
+        CHECK(routed.requests().empty());
+        CHECK(completed == 0);
+
+        router_connected = true;
+        pool->notify_routed_fetcher_available();
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(direct.requests().empty());
+        REQUIRE(routed.requests().size() == 1);
+        CHECK(all_in(routed.requests(), seed));
+    }
+
+    SECTION("and if it never connects, goes direct when the time is up, to every source in turn") {
+        // Neither the cached nodes nor the seed nodes answer, so the refresh asks each of them in
+        // turn and ends with the prepackaged pool
+        FallbackPoolFile file{prepackaged};
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed, file.path), *loop, *disk_loop, direct.fetcher());
+        pool->set_routed_fetcher(
+                routed.fetcher(), [&] { return router_connected.load(); }, std::nullopt, 300ms);
+        pool->update_cache(cache);
+        pool->debug_queue_post_refresh_callback(on_refresh);
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_start_refresh();
+
+        REQUIRE(wait_for([&] { return !direct.requests().empty(); }));
+        CHECK(std::chrono::steady_clock::now() - started >= 300ms);
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(routed.requests().empty());
+        auto asked = direct.requests();
+        REQUIRE(asked.size() == cache.size() + seed.size());
+        CHECK(all_in({asked.begin(), asked.begin() + cache.size()}, cache));
+        CHECK(all_in({asked.begin() + cache.size(), asked.end()}, seed));
+        CHECK(pool->size() == prepackaged.size());
+    }
+
+    SECTION("and if it drops partway through, the rest of the refresh goes direct") {
+        direct.answer = answer;
+        routed.answer = [&](const service_node&) -> std::optional<std::vector<std::byte>> {
+            router_connected = false;
+            return std::nullopt;
+        };
+        router_connected = true;
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed), *loop, *disk_loop, direct.fetcher());
+        pool->set_routed_fetcher(
+                routed.fetcher(), [&] { return router_connected.load(); }, std::nullopt, 10s);
+        pool->update_cache(cache);
+        pool->debug_queue_post_refresh_callback(on_refresh);
+
+        pool->debug_start_refresh();
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(routed.requests().size() == 1);
+        CHECK(direct.requests().size() == 3);
+        CHECK(all_in(direct.requests(), cache));
+    }
+
+    SECTION("but not across a suspension, which declines it") {
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed), *loop, *disk_loop, direct.fetcher());
+        pool->set_routed_fetcher(
+                routed.fetcher(), [&] { return router_connected.load(); }, std::nullopt, 10s);
+        pool->debug_refresh_if_needed(on_refresh);
+        std::this_thread::sleep_for(50ms);
+
+        pool->suspend();
+        CHECK(declined == 1);
+        pool->resume();
+        router_connected = true;
+        pool->notify_routed_fetcher_available();
+        std::this_thread::sleep_for(50ms);
+        CHECK(routed.requests().empty());
+        CHECK(direct.requests().empty());
+    }
+
+    SECTION("and not at all for a router that needs the pool to connect") {
+        direct.answer = answer;
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed), *loop, *disk_loop, direct.fetcher());
+        pool->set_routed_fetcher(routed.fetcher(), [&] { return router_connected.load(); });
+        const auto started = std::chrono::steady_clock::now();
+        pool->debug_refresh_if_needed(on_refresh);
+
+        REQUIRE(wait_for([&] { return completed == 1; }));
+        CHECK(std::chrono::steady_clock::now() - started < 1s);
+        CHECK(routed.requests().empty());
+        CHECK(direct.requests().size() == 1);
+    }
+}
+
+TEST_CASE(
+        "SnodePool: a router can replace the routed overall timeout",
+        "[network][refresh_routing]") {
+    auto seed = routing_test_nodes(2, 90);
+    auto refreshed = routing_test_nodes(10, 2);
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    std::mutex mutex;
+    std::vector<std::optional<std::chrono::milliseconds>> timeouts;
+    RefreshFetcher routed{*loop, true};
+    routed.answer = [&refreshed](const service_node&) {
+        return std::optional{to_snode_cache_bin(refreshed)};
+    };
+
+    auto pool = std::make_shared<TestSnodePool>(routing_test_config(seed), *loop, *disk_loop);
+    pool->set_routed_fetcher(
+            [&, fetch = routed.fetcher()](Request request, network_response_callback_t callback) {
+                {
+                    std::lock_guard lock{mutex};
+                    timeouts.push_back(request.overall_timeout);
+                }
+                fetch(std::move(request), std::move(callback));
+            },
+            [] { return true; },
+            35s);
+
+    std::atomic<int> completed{0};
+    pool->debug_queue_post_refresh_callback([&](bool ok) { completed += ok; });
+    pool->debug_start_refresh();
+    REQUIRE(wait_for([&] { return completed == 1; }));
+
+    std::lock_guard lock{mutex};
+    REQUIRE(timeouts.size() == 1);
+    CHECK(timeouts[0] == 35s);
+}

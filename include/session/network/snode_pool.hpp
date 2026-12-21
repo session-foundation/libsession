@@ -74,9 +74,24 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     void suspend();
     void resume();
 
-    // Sets the network fetcher which should be used once the snode cache exists
+    // Sets the fetcher that sends refresh requests through the router, which is used for every
+    // request while `connectivity_check` passes.
+    //
+    // `overall_timeout` replaces the overall timeout given to each routed request, whose default is
+    // sized to onion request paths.  `connect_wait` is for a router that can connect without the
+    // pool: for that long from this call, a refresh that finds the router unavailable waits for
+    // it rather than going direct, until `notify_routed_fetcher_available` is called or the time
+    // runs out.  It defaults to no wait, which a router that needs the pool to connect must keep.
     void set_routed_fetcher(
-            network_fetcher_t routed_fetcher, fetcher_connectivity_check_t connectivity_check);
+            network_fetcher_t routed_fetcher,
+            fetcher_connectivity_check_t connectivity_check,
+            std::optional<std::chrono::milliseconds> overall_timeout = std::nullopt,
+            std::chrono::milliseconds connect_wait = std::chrono::milliseconds{0});
+
+    // Tells the pool that the routed fetcher's connectivity check may now pass, which starts a
+    // refresh that is waiting for the router (see `set_routed_fetcher`) without waiting out the
+    // rest of `connect_wait`.
+    void notify_routed_fetcher_available();
 
     // Returns the number of nodes currently in the pool
     size_t size();
@@ -143,8 +158,13 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<fetcher_connectivity_check_t> _routed_fetcher_connectivity_check;
 
     // The overall timeout given to a refresh request sent through the router.  It is a member
-    // rather than a constant only so that tests can shorten it.
+    // rather than a constant so that a router can replace it and tests can shorten it.
     std::chrono::milliseconds _routed_refresh_overall_timeout;
+
+    // Until this time a refresh that finds the router unavailable waits for it rather than going
+    // direct; see `set_routed_fetcher`.  `_refresh_waiting_for_router` is set while one is waiting.
+    std::chrono::steady_clock::time_point _wait_for_router_until{};
+    bool _refresh_waiting_for_router = false;
 
     // Data
     std::vector<service_node> _snode_cache;

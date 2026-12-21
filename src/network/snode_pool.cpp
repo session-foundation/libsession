@@ -409,6 +409,30 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
             return;
         }
 
+        // A router that can connect without the pool gets a limited time to do so before a
+        // refresh gives up on it and goes direct, so that the first fetch can be routed too.  The
+        // refresh is started again when the router reports in or the time runs out, whichever is
+        // first; a refresh already waiting has a restart scheduled, so a second one adds nothing.
+        if (const auto now = std::chrono::steady_clock::now();
+            now < _wait_for_router_until && !_routed_fetcher_available()) {
+            if (!_refresh_waiting_for_router) {
+                _refresh_waiting_for_router = true;
+                auto wait =
+                        std::chrono::ceil<std::chrono::milliseconds>(_wait_for_router_until - now);
+                log::info(
+                        cat,
+                        "[Request {}] Waiting up to {}ms for the router before refreshing.",
+                        request_id,
+                        wait.count());
+                _jq.call_later(wait, [this] {
+                    if (std::exchange(_refresh_waiting_for_router, false))
+                        _refresh_snode_cache();
+                });
+            }
+            return;
+        }
+        _refresh_waiting_for_router = false;
+
         log::info(cat, "[Request {}] Starting cache refresh.", request_id);
         _current_snode_cache_refresh_id = request_id;
         _snode_refresh_results.clear();
@@ -1032,6 +1056,11 @@ void SnodePool::suspend() {
             _run_pending_refresh_callbacks(false);
         }
 
+        // A refresh waiting for the router is declined in the same way, since it could only start
+        // into a suspended pool
+        if (std::exchange(_refresh_waiting_for_router, false))
+            _run_pending_refresh_callbacks(false);
+
         // Force a strike write immediately if we had one scheduled
         if (_strikes_flush_scheduled)
             _disk_loop.call([path = _strikes_file_path, strikes = _snode_strikes] {
@@ -1053,10 +1082,27 @@ void SnodePool::resume() {
 }
 
 void SnodePool::set_routed_fetcher(
-        network_fetcher_t routed_fetcher, fetcher_connectivity_check_t connectivity_check) {
-    _jq.call([this, rf = std::move(routed_fetcher), cc = std::move(connectivity_check)] {
+        network_fetcher_t routed_fetcher,
+        fetcher_connectivity_check_t connectivity_check,
+        std::optional<std::chrono::milliseconds> overall_timeout,
+        std::chrono::milliseconds connect_wait) {
+    _jq.call([this,
+              rf = std::move(routed_fetcher),
+              cc = std::move(connectivity_check),
+              overall_timeout,
+              wait_until = std::chrono::steady_clock::now() + connect_wait] {
         _routed_fetcher = std::move(rf);
         _routed_fetcher_connectivity_check = std::move(cc);
+        if (overall_timeout)
+            _routed_refresh_overall_timeout = *overall_timeout;
+        _wait_for_router_until = wait_until;
+    });
+}
+
+void SnodePool::notify_routed_fetcher_available() {
+    _jq.call([this] {
+        if (std::exchange(_refresh_waiting_for_router, false))
+            _refresh_snode_cache();
     });
 }
 
