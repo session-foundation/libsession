@@ -1219,3 +1219,79 @@ TEST_CASE("Network", "[network][refresh_routing]") {
         CHECK(direct.count() == 1);
     }
 }
+
+TEST_CASE("Network", "[network][refresh_routing_router_drops]") {
+    auto cache = make_nodes(0, 10);
+    auto refreshed = make_nodes(2, 8);
+
+    session::network::config::SnodePool pool_config{
+            .cache_expiration = 2h,
+            .cache_min_lifetime = 0ms,
+            .enforce_subnet_diversity = false,
+            .retry_delay = network::opt::retry_delay{10ms, 20ms},
+            .netid = opt::netid::Target::testnet,
+            .seed_nodes = make_nodes(1, 2),
+            .cache_min_size = 6,
+            .cache_min_swarm_size = 1,
+            .cache_num_nodes_to_use_for_refresh = 3,
+            .cache_min_num_refresh_presence_to_include_node = 2,
+            .cache_node_strike_threshold = 3};
+
+    FakeFetcher direct;
+    FakeFetcher routed;
+    std::atomic<bool> router_connected = true;
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    auto snode_pool =
+            std::make_shared<TestSnodePool>(pool_config, loop, disk_loop, direct.fetcher());
+    snode_pool->set_routed_fetcher(
+            routed.fetcher(), [&router_connected] { return router_connected.load(); });
+    snode_pool->update_cache(cache);
+
+    snode_pool->debug_start_refresh();
+    REQUIRE(eventually([&] { return routed.count() == 3; }));
+    REQUIRE(direct.count() == 0);
+
+    // A router can hold a request while it waits for a path that needs this refresh, so each
+    // routed request has to carry a deadline that covers that wait.  Without one, the request never
+    // fails and the refresh never gets to retry it directly.  The deadline has to be longer than
+    // the request timeout, or a request sent after an ordinary path build could expire first.
+    auto check_routed_deadline = [&routed](size_t index) {
+        auto request = routed.call(index).request;
+        REQUIRE(request.overall_timeout.has_value());
+        CHECK(*request.overall_timeout > request.request_timeout);
+    };
+
+    for (size_t i = 0; i < 3; ++i)
+        check_routed_deadline(i);
+
+    // The router loses its connection, so the failed request is retried directly
+    router_connected = false;
+    answer(*snode_pool, routed.call(0), std::nullopt);
+    REQUIRE(eventually([&] { return direct.count() == 1; }));
+    CHECK(routed.count() == 3);
+    CHECK(contains(cache, direct.destination(0)));
+
+    // A direct request has only its request timeout, so connecting to the node doesn't count
+    // against it
+    CHECK_FALSE(direct.call(0).request.overall_timeout.has_value());
+
+    // The router reconnects, so a retry goes back through it
+    router_connected = true;
+    answer(*snode_pool, direct.call(0), std::nullopt);
+    REQUIRE(eventually([&] { return routed.count() == 4; }));
+    CHECK(direct.count() == 1);
+    check_routed_deadline(3);
+
+    // Responses that came by either route complete the refresh together
+    answer(*snode_pool, routed.call(1), routed_body(refreshed));
+    answer(*snode_pool, routed.call(2), routed_body(refreshed));
+    router_connected = false;
+    answer(*snode_pool, routed.call(3), std::nullopt);
+    REQUIRE(eventually([&] { return direct.count() == 2; }));
+    answer(*snode_pool, direct.call(1), direct_body(refreshed));
+
+    CHECK_FALSE(snode_pool->debug_refresh_in_progress());
+    CHECK(snode_pool->size() == refreshed.size());
+}
