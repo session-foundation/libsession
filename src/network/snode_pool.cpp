@@ -388,14 +388,15 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
         _snode_refresh_results.clear();
         _refresh_candidate_nodes.clear();
 
-        // We should only use the routed_fetcher if it exists, passes a connectivity check, and
-        // there are enough cached nodes
+        // The refresh goes through the router whenever the router is connected, whichever nodes
+        // it is fetched from, so that refreshing doesn't reveal the device's IP address to the
+        // nodes it asks.  The direct fetcher is only for when the router can't be used, which
+        // includes the first launch: the router can't connect until it has nodes to build paths
+        // from, and those come from this refresh.
         const auto cache_insufficient =
                 (_config.cache_num_nodes_to_use_for_refresh > 0 &&
                  _snode_cache.size() < _config.cache_num_nodes_to_use_for_refresh);
-        use_routed_fetcher =
-                (cache_insufficient && _routed_fetcher && _routed_fetcher_connectivity_check &&
-                 (*_routed_fetcher_connectivity_check)());
+        use_routed_fetcher = _routed_fetcher_ready();
 
         // We should only refresh using seed nodes if using cached nodes is disabled, or there
         // aren't enough cached nodes to refresh from
@@ -410,7 +411,7 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
         if (!use_routed_fetcher && use_seed_nodes)
             log::debug(
                     cat,
-                    "[Request {}] Refreshing using seed nodes{}.",
+                    "[Request {}] Refreshing directly using seed nodes{}.",
                     request_id,
                     (cache_insufficient ? " (cache is insufficient)" : ""));
         else if (!use_routed_fetcher && !use_seed_nodes)
@@ -424,12 +425,13 @@ void SnodePool::_refresh_snode_cache(std::optional<std::string> request_id_opt) 
         else if (use_routed_fetcher && use_seed_nodes)
             log::debug(
                     cat,
-                    "[Request {}] Refreshing using seed nodes (cache is insufficient).",
-                    request_id);
+                    "[Request {}] Refreshing via routed fetcher using seed nodes{}.",
+                    request_id,
+                    (cache_insufficient ? " (cache is insufficient)" : ""));
         else
             log::debug(
                     cat,
-                    "[Request {}] Refrshing via routed fetcher using {} nodes.",
+                    "[Request {}] Refreshing via routed fetcher using {} nodes.",
                     request_id,
                     num_nodes_for_refresh);
 
@@ -1009,6 +1011,11 @@ void SnodePool::set_routed_fetcher(
         _routed_fetcher = std::move(rf);
         _routed_fetcher_connectivity_check = std::move(cc);
     });
+}
+
+bool SnodePool::_routed_fetcher_ready() const {
+    return _routed_fetcher && _routed_fetcher_connectivity_check &&
+           (*_routed_fetcher_connectivity_check)();
 }
 
 size_t SnodePool::size() {

@@ -172,6 +172,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
             const std::map<ed25519_pubkey, std::vector<std::chrono::sys_seconds>>& strikes);
 
     // Refresh functions
+
+    // Returns whether a routed fetcher is set and its connectivity check passes.  Call it on the
+    // loop thread.
+    bool _routed_fetcher_ready() const;
     void _refresh_snode_cache(std::optional<std::string> request_id = std::nullopt);
     void _launch_next_refresh_request(
             const std::string& request_id,
