@@ -153,6 +153,21 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::chrono::seconds _evidence_refresh_backoff{0};
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
+
+    // The source the next refresh asks instead of its usual one, set when an attempt has run out
+    // of nodes to ask without a usable answer.  It goes back to `none` once a refresh succeeds or
+    // is abandoned.
+    enum class RefreshFallback : uint8_t {
+        none,
+
+        // The cached nodes did not answer, so the seed nodes are asked, through the router if it
+        // is available.
+        seed_nodes,
+
+        // The seed nodes did not answer through the router, so they are asked directly.
+        seed_nodes_direct,
+    };
+    RefreshFallback _refresh_fallback = RefreshFallback::none;
     std::vector<service_node> _refresh_candidate_nodes;
     std::vector<std::vector<std::byte>> _snode_refresh_results;
     std::vector<refresh_callback_t> _after_snode_cache_refresh;

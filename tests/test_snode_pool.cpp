@@ -1003,14 +1003,52 @@ struct FakeFetcher {
         network_response_callback_t callback;
     };
 
+    using answer_t = std::function<std::optional<std::string>(const service_node&)>;
+    using hold_t = std::function<bool(const service_node&)>;
+
     std::mutex mutex;
     std::vector<Call> calls;
+
+    // When `auto_answer` is set, the fetcher answers each request itself with what `auto_answer`
+    // returns for the request's node, and a request it returns no value for fails.  The answer is
+    // posted to `loop`, so it arrives after the fetcher has returned, as a real fetcher's does.  A
+    // request to a node `hold` returns true for is left unanswered as usual.
+    answer_t auto_answer;
+    hold_t hold;
+    std::shared_ptr<oxen::quic::Loop> loop;
+
+    void answer_automatically(
+            std::shared_ptr<oxen::quic::Loop> answer_loop, answer_t answer, hold_t held = nullptr) {
+        std::lock_guard lock{mutex};
+        loop = std::move(answer_loop);
+        auto_answer = std::move(answer);
+        hold = std::move(held);
+    }
 
     SnodePool::network_fetcher_t fetcher() {
         return [this](Request request, network_response_callback_t callback) {
             std::lock_guard lock{mutex};
-            calls.push_back({std::move(request), std::move(callback)});
+            auto node = std::get<service_node>(request.destination);
+            calls.push_back({std::move(request), callback});
+
+            if (!auto_answer || (hold && hold(node)))
+                return;
+
+            loop->call_soon([callback = std::move(callback), body = auto_answer(node)] {
+                if (body)
+                    callback(true, false, 200, {}, body);
+                else
+                    callback(false, false, -1, {}, "Failed");
+            });
         };
+    }
+
+    std::vector<service_node> destinations() {
+        std::lock_guard lock{mutex};
+        std::vector<service_node> result;
+        for (const auto& call : calls)
+            result.push_back(std::get<service_node>(call.request.destination));
+        return result;
     }
 
     size_t count() {
@@ -1056,6 +1094,20 @@ bool eventually(const std::function<bool()>& condition) {
 
 bool contains(const std::vector<service_node>& nodes, const service_node& node) {
     return std::ranges::find(nodes, node) != nodes.end();
+}
+
+// Whether every node in `nodes[begin, end)` is one of `from`.
+bool all_from(
+        const std::vector<service_node>& nodes,
+        size_t begin,
+        size_t end,
+        const std::vector<service_node>& from) {
+    if (end > nodes.size() || begin > end)
+        return false;
+
+    return std::all_of(nodes.begin() + begin, nodes.begin() + end, [&from](const auto& node) {
+        return contains(from, node);
+    });
 }
 
 // Writes `nodes` in the format of the bundled fallback node list and removes the file again when
@@ -1294,4 +1346,205 @@ TEST_CASE("Network", "[network][refresh_routing_router_drops]") {
 
     CHECK_FALSE(snode_pool->debug_refresh_in_progress());
     CHECK(snode_pool->size() == refreshed.size());
+}
+
+TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
+    auto cache = make_nodes(0, 10);
+    auto seeds = make_nodes(1, 2);
+    auto refreshed = make_nodes(2, 8);
+
+    auto pool_config = [](std::vector<service_node> seed_nodes) {
+        return session::network::config::SnodePool{
+                .cache_expiration = 2h,
+                .cache_min_lifetime = 0ms,
+                .enforce_subnet_diversity = false,
+                .retry_delay = network::opt::retry_delay{10ms, 20ms},
+                .netid = opt::netid::Target::testnet,
+                .seed_nodes = std::move(seed_nodes),
+                .cache_min_size = 6,
+                .cache_min_swarm_size = 1,
+                .cache_num_nodes_to_use_for_refresh = 3,
+                .cache_min_num_refresh_presence_to_include_node = 2,
+                .cache_node_strike_threshold = 3};
+    };
+
+    // Returns an answer function that answers only requests to `nodes`, with `body`.
+    auto answer_only = [](std::vector<service_node> nodes, std::string body) {
+        return [nodes = std::move(nodes),
+                body = std::move(body)](const service_node& node) -> std::optional<std::string> {
+            if (!contains(nodes, node))
+                return std::nullopt;
+            return body;
+        };
+    };
+    auto fail_all = [](const service_node&) -> std::optional<std::string> { return std::nullopt; };
+
+    FakeFetcher direct;
+    FakeFetcher routed;
+    std::atomic<bool> router_connected = true;
+    std::atomic<int> refresh_result = -1;
+
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+
+    auto make_pool = [&](std::vector<service_node> seed_nodes, bool with_router) {
+        auto pool = std::make_shared<TestSnodePool>(
+                pool_config(std::move(seed_nodes)), loop, disk_loop, direct.fetcher());
+        if (with_router)
+            pool->set_routed_fetcher(
+                    routed.fetcher(), [&router_connected] { return router_connected.load(); });
+        return pool;
+    };
+
+    // Starts a refresh whose outcome `refresh_result` records.  The callback is queued here rather
+    // than when the pool is made, because `update_cache` runs the queued callbacks.
+    auto start_refresh = [&refresh_result](TestSnodePool& pool) {
+        refresh_result = -1;
+        pool.debug_queue_post_refresh_callback([&refresh_result](bool ok) { refresh_result = ok; });
+        pool.debug_start_refresh();
+    };
+
+    SECTION("With no router, the seed nodes are asked once every cached node has failed") {
+        direct.answer_automatically(loop, answer_only(seeds, direct_body(refreshed)));
+        auto snode_pool = make_pool(seeds, false);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto asked = direct.destinations();
+        REQUIRE(asked.size() == cache.size() + 1);
+        CHECK(all_from(asked, 0, cache.size(), cache));
+        CHECK(all_from(asked, cache.size(), asked.size(), seeds));
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("With a router that never answers, the seed nodes are asked directly in the end") {
+        // The router reports itself connected throughout, but every request through it fails: the
+        // cached nodes are asked through it, then the seed nodes, then the seed nodes directly.
+        routed.answer_automatically(loop, fail_all);
+        direct.answer_automatically(loop, answer_only(seeds, direct_body(refreshed)));
+        auto snode_pool = make_pool(seeds, true);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto through_router = routed.destinations();
+        REQUIRE(through_router.size() == cache.size() + seeds.size());
+        CHECK(all_from(through_router, 0, cache.size(), cache));
+        CHECK(all_from(through_router, cache.size(), through_router.size(), seeds));
+        REQUIRE(direct.count() == 1);
+        CHECK(contains(seeds, direct.destination(0)));
+        CHECK(snode_pool->size() == refreshed.size());
+
+        // The refresh succeeded, so the next one starts from the cached nodes through the router
+        // again
+        routed.answer_automatically(loop, answer_only(refreshed, routed_body(refreshed)));
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        through_router = routed.destinations();
+        CHECK(through_router.size() == cache.size() + seeds.size() + 3);
+        CHECK(all_from(
+                through_router, cache.size() + seeds.size(), through_router.size(), refreshed));
+        CHECK(direct.count() == 1);
+    }
+
+    SECTION("With an empty pool, seed nodes that fail through the router are asked directly") {
+        routed.answer_automatically(loop, fail_all);
+        direct.answer_automatically(loop, answer_only(seeds, direct_body(refreshed)));
+        auto snode_pool = make_pool(seeds, true);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto through_router = routed.destinations();
+        CHECK(through_router.size() == seeds.size());
+        CHECK(all_from(through_router, 0, through_router.size(), seeds));
+        REQUIRE(direct.count() == 1);
+        CHECK(contains(seeds, direct.destination(0)));
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("Once the seed nodes have failed directly too, the chain starts over") {
+        // Each cached node fails the first time it is asked and answers the second time, and the
+        // seed nodes never answer by either route, so only a second pass over the cache, after the
+        // seed nodes have been tried both ways, can succeed.
+        std::mutex mutex;
+        std::set<ed25519_pubkey> failed_once;
+        routed.answer_automatically(
+                loop, [&](const service_node& node) -> std::optional<std::string> {
+                    std::lock_guard lock{mutex};
+                    if (contains(seeds, node) || failed_once.insert(node.remote_pubkey).second)
+                        return std::nullopt;
+                    return routed_body(refreshed);
+                });
+        direct.answer_automatically(loop, fail_all);
+        auto snode_pool = make_pool(seeds, true);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto through_router = routed.destinations();
+        auto first_pass_end = cache.size() + seeds.size();
+        REQUIRE(through_router.size() == first_pass_end + 3);
+        CHECK(all_from(through_router, 0, cache.size(), cache));
+        CHECK(all_from(through_router, cache.size(), first_pass_end, seeds));
+        CHECK(all_from(through_router, first_pass_end, through_router.size(), cache));
+        auto asked_directly = direct.destinations();
+        CHECK(asked_directly.size() == seeds.size());
+        CHECK(all_from(asked_directly, 0, asked_directly.size(), seeds));
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("With no seed nodes configured, the cached nodes are asked again") {
+        // Each cached node fails the first time it is asked and answers the second time
+        std::mutex mutex;
+        std::set<ed25519_pubkey> failed_once;
+        direct.answer_automatically(
+                loop, [&](const service_node& node) -> std::optional<std::string> {
+                    std::lock_guard lock{mutex};
+                    if (failed_once.insert(node.remote_pubkey).second)
+                        return std::nullopt;
+                    return direct_body(refreshed);
+                });
+        auto snode_pool = make_pool({}, false);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto asked = direct.destinations();
+        CHECK(asked.size() == cache.size() + 3);
+        CHECK(all_from(asked, 0, asked.size(), cache));
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("Suspending the pool abandons a fallback to the seed nodes") {
+        // The cached nodes fail and the seed nodes never answer, so the refresh is left waiting on
+        // a seed node
+        direct.answer_automatically(loop, fail_all, [&seeds](const service_node& node) {
+            return contains(seeds, node);
+        });
+        auto snode_pool = make_pool(seeds, false);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() == cache.size() + 1; }));
+        REQUIRE(contains(seeds, direct.destination(cache.size())));
+
+        snode_pool->suspend();
+        snode_pool->resume();
+
+        // Nothing is answered from here on, so the test ends with nothing queued on the loop
+        direct.answer_automatically(loop, fail_all, [](const service_node&) { return true; });
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return direct.count() == cache.size() + 4; }));
+        auto asked = direct.destinations();
+        CHECK(all_from(asked, cache.size() + 1, asked.size(), cache));
+    }
 }
