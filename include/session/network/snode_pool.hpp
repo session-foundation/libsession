@@ -187,9 +187,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     size_t _active_strike_count(const ed25519_pubkey& key) const;
     bool _node_struck_out(const ed25519_pubkey& key) const;
 
-    // Returns how many cached nodes `get_unused_nodes` could pick with `exclude` excluded, counting
-    // no further than `limit`.  Call it on the loop thread.
-    size_t _usable_node_count(size_t limit, const std::vector<service_node>& exclude) const;
+    // Returns up to `count` cached nodes that aren't struck out or in `exclude`, keeping to one
+    // node per subnet when subnet diversity is enforced.  Call it on the loop thread.
+    std::vector<service_node> _unused_nodes(
+            size_t count, const std::vector<service_node>& exclude) const;
 
     // Disk I/O functions
     void _load_from_disk();

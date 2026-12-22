@@ -375,7 +375,7 @@ bool SnodePool::_should_wait_for_router(const std::vector<service_node>& exclude
         return false;
 
     // With fewer usable nodes than the router needs, it can't connect until this refresh succeeds
-    return _usable_node_count(_config.router_min_usable_nodes, exclude_nodes) >=
+    return _unused_nodes(_config.router_min_usable_nodes, exclude_nodes).size() >=
            _config.router_min_usable_nodes;
 }
 
@@ -1493,51 +1493,7 @@ std::vector<service_node> SnodePool::get_unused_nodes(
             return std::vector<service_node>{};
         }
 
-        // Then try to get the desired number of nodes from the current cache
-        std::vector<service_node> result;
-        result.reserve(count);
-
-        std::unordered_set<ed25519_pubkey> exclusion_keys;
-        exclusion_keys.reserve(exclude_nodes.size());
-        for (const auto& node : exclude_nodes)
-            exclusion_keys.insert(node.remote_pubkey);
-
-        std::unordered_set<oxen::quic::ipv4> used_subnets;
-        if (_config.enforce_subnet_diversity)
-            for (const auto& node : exclude_nodes)
-                used_subnets.insert(node.ip.to_base(24));
-
-        // Pick a random starting index to start checking for unused nodes
-        size_t start_index = random::get_uniform_distribution<size_t>(0, _snode_cache.size() - 1);
-
-        for (size_t i = 0; i < _snode_cache.size(); ++i) {
-            if (result.size() >= count)
-                break;
-
-            const size_t current_index = (start_index + i) % _snode_cache.size();
-            const auto& node = _snode_cache[current_index];
-
-            // Skip nodes explicitly excluded (needed in case subnet diversity is disabled)
-            if (exclusion_keys.count(node.remote_pubkey))
-                continue;
-
-            // Skip nodes with too many failures
-            if (_node_struck_out(node.remote_pubkey))
-                continue;
-
-            // Skip nodes whos IP addresses are in the exclusion list
-            if (_config.enforce_subnet_diversity) {
-                auto subnet = node.ip.to_base(24);
-                if (used_subnets.count(subnet))
-                    continue;
-            }
-
-            result.push_back(node);
-
-            if (_config.enforce_subnet_diversity)
-                used_subnets.insert(node.ip.to_base(24));
-        }
-
+        auto result = _unused_nodes(count, exclude_nodes);
         if (result.size() < count)
             log::warning(cat, "Could only find {}/{} suitable unused nodes.", result.size(), count);
 
@@ -1545,30 +1501,48 @@ std::vector<service_node> SnodePool::get_unused_nodes(
     });
 }
 
-size_t SnodePool::_usable_node_count(
-        size_t limit, const std::vector<service_node>& exclude_nodes) const {
-    // This applies the same rules as `get_unused_nodes`, which can't be used here because it also
-    // queues a background refresh
-    std::unordered_set<ed25519_pubkey> exclusion_keys;
-    std::unordered_set<oxen::quic::ipv4> used_subnets;
-    for (const auto& node : exclude_nodes) {
-        exclusion_keys.insert(node.remote_pubkey);
-        if (_config.enforce_subnet_diversity)
-            used_subnets.insert(node.ip.to_base(24));
-    }
+std::vector<service_node> SnodePool::_unused_nodes(
+        size_t count, const std::vector<service_node>& exclude_nodes) const {
+    if (_snode_cache.empty())
+        return {};
 
-    size_t count = 0;
-    for (const auto& node : _snode_cache) {
-        if (count >= limit)
+    std::vector<service_node> result;
+    result.reserve(count);
+
+    std::unordered_set<ed25519_pubkey> exclusion_keys;
+    exclusion_keys.reserve(exclude_nodes.size());
+    for (const auto& node : exclude_nodes)
+        exclusion_keys.insert(node.remote_pubkey);
+
+    std::unordered_set<oxen::quic::ipv4> used_subnets;
+    if (_config.enforce_subnet_diversity)
+        for (const auto& node : exclude_nodes)
+            used_subnets.insert(node.ip.to_base(24));
+
+    size_t start_index = random::get_uniform_distribution<size_t>(0, _snode_cache.size() - 1);
+
+    for (size_t i = 0; i < _snode_cache.size(); ++i) {
+        if (result.size() >= count)
             break;
-        if (exclusion_keys.count(node.remote_pubkey) || _node_struck_out(node.remote_pubkey))
+
+        const size_t current_index = (start_index + i) % _snode_cache.size();
+        const auto& node = _snode_cache[current_index];
+
+        // An excluded node has to be skipped by its key too, because its subnet only rules it out
+        // when subnet diversity is enforced
+        if (exclusion_keys.count(node.remote_pubkey))
             continue;
+
+        if (_node_struck_out(node.remote_pubkey))
+            continue;
+
         if (_config.enforce_subnet_diversity && !used_subnets.insert(node.ip.to_base(24)).second)
             continue;
-        ++count;
+
+        result.push_back(node);
     }
 
-    return count;
+    return result;
 }
 
 void SnodePool::get_swarm(
