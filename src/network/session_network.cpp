@@ -37,6 +37,20 @@ namespace {
 
     inline auto cat = log::Cat("network");
 
+    // In Session Router mode, the snode pool waits this long for Session Router to get onto the
+    // network before it fetches the node list directly.  Session Router has to connect to its edge
+    // relays and build a path, and a path build is allowed 10s, so 30s leaves time for a first
+    // build to fail and a second to succeed.  Every request in this mode goes through Session
+    // Router, so the wait doesn't delay any request that could have been sent sooner.
+    constexpr std::chrono::seconds SESSION_ROUTER_CONNECT_WAIT = 30s;
+
+    // This is the overall timeout of a snode pool refresh request sent through Session Router.  A
+    // request to a node that Session Router has no session with waits for a path build (allowed
+    // 10s) and then a QUIC handshake through the tunnel (`quic_tunnel_handshake_timeout`, 10s by
+    // default) before the 10s for the request itself.  The snode pool's default is sized to onion
+    // request paths, so it could end a request while its tunnel was still being set up.
+    constexpr std::chrono::seconds SESSION_ROUTER_REFRESH_OVERALL_TIMEOUT = 35s;
+
     constexpr auto clock_out_of_sync_error = "Clock out of sync";
 
     // Checks a precondition and, if true, fires the request's on_complete with the given error.
@@ -97,7 +111,11 @@ namespace {
                 // swarm for no reason.
                 main_config.router == opt::router::Type::session_router
                         ? std::optional{opt::MIN_SESSION_ROUTER_SS_VERSION}
-                        : std::nullopt};
+                        : std::nullopt,
+                // Only the onion request router builds its paths from the pool.  Session Router
+                // has its own wait (see `set_routed_fetcher` below), and `direct` never routes.
+                (main_config.router == opt::router::Type::onion_requests ? main_config.path_length
+                                                                         : size_t{0})};
     }
 
     config::QuicTransport build_quic_transport_config(const config::Config& main_config) {
@@ -191,15 +209,13 @@ Network::Network(config::Config _conf) :
     // The SnodePool is needed regardless of the transport layer as it includes swarm information
     // which is needed by the clients in order to send requests
     //
-    // This fetcher goes straight to the transport, bypassing the router: it is what fills an empty
-    // snode cache, and onion requests cannot be built before there is one.  Hence the seed list --
-    // a bootstrap that has to leak the client's IP is at least aimed at nodes chosen in advance.
-    //
-    // TODO: session-router mode does not need this exemption.  It bootstraps itself onto the
-    // network before it can carry anything of ours, so a tunnel to a seed node is available at the
-    // point this runs, and routing the bootstrap would close the one hole in that mode's IP
-    // guarantee.  Left direct for now because the routed fetcher is installed further down, after
-    // the router exists.
+    // This fetcher goes straight to the transport, bypassing the router.  The pool uses it whenever
+    // the router cannot carry a refresh.  In onion request mode that includes filling an empty
+    // snode cache, as onion requests cannot be built before there is one.  A direct request shows
+    // the client's IP to the node it asks, so an empty cache is filled from the seed list, whose
+    // nodes were chosen in advance.  Session Router gets onto the network without the pool, so in
+    // that mode the pool waits for it (see the routed fetcher below) and only falls back to this
+    // fetcher if it does not arrive in time.
     auto bootstrap_fetcher = [bt = std::weak_ptr{_transport}](
                                      Request req, network_response_callback_t on_complete) {
         if (auto transport = bt.lock())
@@ -260,12 +276,20 @@ Network::Network(config::Config _conf) :
     auto routed_fetcher_connected = [r = std::weak_ptr{_router}, loop = _loop]() -> bool {
         return loop->call_get([r] {
             if (auto router = r.lock())
-                return router->get_status() == ConnectionStatus::connected;
+                return router->can_route_requests();
 
             return false;
         });
     };
-    _snode_pool->set_routed_fetcher(std::move(routed_fetcher), std::move(routed_fetcher_connected));
+    if (config.router == opt::router::Type::session_router)
+        _snode_pool->set_routed_fetcher(
+                std::move(routed_fetcher),
+                std::move(routed_fetcher_connected),
+                SESSION_ROUTER_REFRESH_OVERALL_TIMEOUT,
+                SESSION_ROUTER_CONNECT_WAIT);
+    else
+        _snode_pool->set_routed_fetcher(
+                std::move(routed_fetcher), std::move(routed_fetcher_connected));
 
     // Add hooks to update the connection status
     _router->on_status_changed = [this] { _recalculate_status(); };

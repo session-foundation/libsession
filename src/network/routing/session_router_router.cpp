@@ -144,35 +144,28 @@ void SessionRouter::_init() {
         _update_status(ConnectionStatus::connecting);
 
         srouter = std::make_shared<session::router::SessionRouter>(test_ini, _loop);
+
+        // Both callbacks persist, so that whether Session Router is on the network is known for as
+        // long as we run and not only until it first connects.  `with_path` is true for both so
+        // that they describe the same state: connected means edge connections and an established
+        // path, and disconnected means losing either one.
         srouter->on_connected(
                 [weak_self = weak_from_this(), this] {
-                    auto self = weak_self.lock();
-                    if (!self)
-                        return;
-
-                    auto snode_pool = _snode_pool.lock();
-                    if (!snode_pool)
-                        return;
-
-                    if (snode_pool->size() == 0)
-                        // The pool outlives us, so this one keeps its weak guard.
-                        snode_pool->refresh_if_needed({}, [weak_self, this](bool refreshed) {
-                            // Setup finishes either way: not finishing leaves the router
-                            // permanently unusable, where finishing with an empty pool just means
-                            // the first request refreshes again
-                            if (!refreshed)
-                                log::warning(
-                                        cat,
-                                        "Finishing router setup without a refreshed snode pool.");
-
-                            if (auto self = weak_self.lock())
-                                _jq.call([this] { _finish_setup(); });
-                        });
-                    else
-                        _finish_setup();
+                    if (auto self = weak_self.lock())
+                        _jq.call([this] { _on_network_connected(); });
                 },
                 /*with_path*/ true,
-                /*persist*/ false);
+                /*persist*/ true);
+        srouter->on_disconnected(
+                [weak_self = weak_from_this(), this] {
+                    if (auto self = weak_self.lock())
+                        _jq.call([this] {
+                            if (std::exchange(_network_connected, false))
+                                log::info(cat, "Session Router is no longer on the network.");
+                        });
+                },
+                /*with_path*/ true,
+                /*persist*/ true);
     } catch (const std::exception& e) {
         log::error(cat, "Failed to start ({}).", e.what());
         _update_status(ConnectionStatus::disconnected);
@@ -408,6 +401,32 @@ void SessionRouter::download(DownloadRequest request) {
 }
 
 // MARK: Internal Logic
+
+bool SessionRouter::can_route_requests() const {
+    return _network_connected && _ready && !_suspended;
+}
+
+void SessionRouter::_on_network_connected() {
+    _network_connected = true;
+    log::info(cat, "Session Router is on the network.");
+
+    // Setup finishes before anything asks for a pool refresh.  A refresh sent through us waits in
+    // `_pending_requests` until setup has finished, which has no timeout of its own, so finishing
+    // setup only after the refresh would leave each waiting on the other.  Nothing queued during
+    // setup needs the pool to have been refreshed first: requests to a node carry the node, and a
+    // request that needs a proxy waits for the pool itself.
+    if (!_ready)
+        _finish_setup();
+
+    auto snode_pool = _snode_pool.lock();
+    if (!snode_pool)
+        return;
+
+    snode_pool->notify_routed_fetcher_available();
+
+    if (snode_pool->size() == 0)
+        snode_pool->refresh_if_needed({});
+}
 
 void SessionRouter::_finish_setup() {
     // Start processing requests
