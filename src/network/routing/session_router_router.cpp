@@ -422,7 +422,6 @@ void SessionRouter::_on_network_connected() {
     if (!snode_pool)
         return;
 
-    // A refresh that was waiting for us can be routed now
     snode_pool->notify_routed_fetcher_available();
 
     if (snode_pool->size() == 0)

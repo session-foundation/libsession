@@ -164,12 +164,12 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     network_fetcher_t _routed_fetcher;
     fetcher_connectivity_check_t _routed_fetcher_connectivity_check;
 
-    // This is the overall timeout given to a refresh request sent through the router.  It is a
-    // member rather than a constant so that a router can replace it and tests can shorten it.
+    // This is a member rather than a constant so that a router can replace it and tests can shorten
+    // it
     std::chrono::milliseconds _routed_refresh_overall_timeout;
 
     // Until this time a refresh that finds the router unavailable waits for it rather than going
-    // direct; see `set_routed_fetcher`.  `_refresh_waiting_for_router` is set while one is waiting.
+    // direct; see `set_routed_fetcher`.
     std::chrono::steady_clock::time_point _wait_for_router_until{};
     bool _refresh_waiting_for_router = false;
 
@@ -212,12 +212,7 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // back to `none` once a refresh succeeds or is abandoned.
     enum class RefreshFallback : uint8_t {
         none,
-
-        // The cached nodes did not answer, so the seed nodes are asked, through the router if it
-        // is available.
         seed_nodes,
-
-        // The seed nodes did not answer through the router, so they are asked directly.
         seed_nodes_direct,
     };
     RefreshFallback _refresh_fallback = RefreshFallback::none;
@@ -254,13 +249,8 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
 
     // Refresh functions
 
-    // Returns true when a routed fetcher is set and its connectivity check passes, which is the
-    // only condition for a refresh request to go through the router rather than straight to the
-    // node.
+    // Both of these have to be called on the loop thread
     bool _routed_fetcher_available() const;
-
-    // Returns whether a refresh should give the router more time to connect rather than going
-    // direct.  Call it on the loop thread.
     bool _should_defer_for_router(const std::vector<service_node>& exclude_nodes) const;
 
     void _refresh_snode_cache(

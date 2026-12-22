@@ -384,11 +384,10 @@ bool SnodePool::_should_defer_for_router(const std::vector<service_node>& exclud
     // A router that builds its paths from the pool isn't connected straight after launch, after a
     // resume or after losing its paths, even though the pool has the nodes it needs.  A refresh
     // that would go direct only for that reason defers for a limited time instead.  Any other
-    // router has no minimum set, and there is nothing to wait for once the router is connected.
+    // router has no minimum set.
     if (_config.router_min_usable_nodes == 0 || !_routed_fetcher || _routed_fetcher_available())
         return false;
 
-    // This refresh goes direct whether or not the router is connected
     if (_refresh_fallback == RefreshFallback::seed_nodes_direct)
         return false;
 
@@ -502,8 +501,6 @@ void SnodePool::_refresh_snode_cache(
                 (_refresh_fallback != RefreshFallback::seed_nodes_direct &&
                  _routed_fetcher_available());
 
-        // We should only refresh using seed nodes if using cached nodes is disabled, there aren't
-        // enough cached nodes to refresh from, or the previous attempt ran out of nodes to ask
         const auto use_seed_nodes =
                 (_config.cache_num_nodes_to_use_for_refresh == 0 || cache_insufficient ||
                  falling_back);

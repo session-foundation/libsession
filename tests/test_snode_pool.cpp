@@ -1158,7 +1158,6 @@ struct RefreshFetcher {
     }
 };
 
-// Waits for `done` to become true, for up to a few seconds.
 bool wait_for(const std::function<bool()>& done) {
     for (int i = 0; i < 500; ++i) {
         if (done())
