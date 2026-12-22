@@ -1361,8 +1361,10 @@ TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
     auto seeds = make_nodes(1, 2);
     auto refreshed = make_nodes(2, 8);
 
-    auto pool_config = [](std::vector<service_node> seed_nodes) {
+    auto pool_config = [](std::vector<service_node> seed_nodes,
+                          std::optional<std::filesystem::path> fallback_path) {
         return session::network::config::SnodePool{
+                .fallback_snode_pool_path = std::move(fallback_path),
                 .cache_expiration = 2h,
                 .cache_min_lifetime = 0ms,
                 .enforce_subnet_diversity = false,
@@ -1395,9 +1397,14 @@ TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
     auto loop = std::make_shared<oxen::quic::Loop>();
     auto disk_loop = std::make_shared<oxen::quic::Loop>();
 
-    auto make_pool = [&](std::vector<service_node> seed_nodes, bool with_router) {
+    auto make_pool = [&](std::vector<service_node> seed_nodes,
+                         bool with_router,
+                         std::optional<std::filesystem::path> fallback_path = std::nullopt) {
         auto pool = std::make_shared<TestSnodePool>(
-                pool_config(std::move(seed_nodes)), loop, disk_loop, direct.fetcher());
+                pool_config(std::move(seed_nodes), std::move(fallback_path)),
+                loop,
+                disk_loop,
+                direct.fetcher());
         if (with_router)
             pool->set_routed_fetcher(
                     routed.fetcher(), [&router_connected] { return router_connected.load(); });
@@ -1505,6 +1512,34 @@ TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
         auto asked_directly = direct.destinations();
         CHECK(asked_directly.size() == seeds.size());
         CHECK(all_from(asked_directly, 0, asked_directly.size(), seeds));
+        CHECK(snode_pool->size() == refreshed.size());
+    }
+
+    SECTION("The bundled node list never replaces a saved one") {
+        // Nothing answers until every cached node and seed node has failed.  The bundled list is
+        // there to be used at that point, but the cached nodes are asked again instead.
+        FallbackPoolFile fallback_file{make_nodes(3, 7)};
+        std::mutex mutex;
+        std::set<ed25519_pubkey> failed_once;
+        direct.answer_automatically(
+                loop, [&](const service_node& node) -> std::optional<std::string> {
+                    std::lock_guard lock{mutex};
+                    if (contains(seeds, node) || failed_once.insert(node.remote_pubkey).second)
+                        return std::nullopt;
+                    return direct_body(refreshed);
+                });
+        auto snode_pool = make_pool(seeds, false, fallback_file.path);
+        snode_pool->update_cache(cache);
+        start_refresh(*snode_pool);
+
+        REQUIRE(eventually([&] { return refresh_result != -1; }));
+        CHECK(refresh_result == 1);
+        auto asked = direct.destinations();
+        auto first_pass_end = cache.size() + seeds.size();
+        REQUIRE(asked.size() == first_pass_end + 3);
+        CHECK(all_from(asked, 0, cache.size(), cache));
+        CHECK(all_from(asked, cache.size(), first_pass_end, seeds));
+        CHECK(all_from(asked, first_pass_end, asked.size(), cache));
         CHECK(snode_pool->size() == refreshed.size());
     }
 
