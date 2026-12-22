@@ -1342,6 +1342,51 @@ struct FallbackPoolFile {
 
 }  // namespace
 
+TEST_CASE(
+        "SnodePool: a refresh that leaves too few usable nodes clears the strikes",
+        "[network][refresh_routing]") {
+    auto cache = routing_test_nodes(10, 1);
+    auto loop = std::make_shared<oxen::quic::Loop>();
+    auto disk_loop = std::make_shared<oxen::quic::Loop>();
+    RefreshFetcher direct{*loop};
+    direct.answer = [&cache](const service_node&) {
+        return std::optional{to_snode_cache_bin(cache)};
+    };
+    auto pool = std::make_shared<TestSnodePool>(
+            routing_test_config(routing_test_nodes(2, 90)), *loop, *disk_loop, direct.fetcher());
+    pool->update_cache(cache);
+
+    // A path build waiting on the refresh picks its nodes in the callback
+    std::atomic<int> usable_in_callback{-1};
+    auto refresh = [&] {
+        pool->debug_queue_post_refresh_callback([&](bool) {
+            usable_in_callback = static_cast<int>(pool->get_unused_nodes(3).size());
+        });
+        pool->debug_start_refresh();
+        return wait_for([&] { return usable_in_callback != -1; });
+    };
+
+    SECTION("when every node was struck out, as after a long time without a connection") {
+        for (const auto& node : cache)
+            pool->record_node_failure(node, true);
+        REQUIRE(pool->get_unused_nodes(3).empty());
+
+        REQUIRE(refresh());
+        CHECK(usable_in_callback == 3);
+        CHECK(pool->get_unused_nodes(cache.size()).size() == cache.size());
+    }
+
+    SECTION("but keeps them when enough nodes are left") {
+        // 6 of the 10 nodes are left, which is exactly `cache_min_size`
+        for (size_t i = 0; i < 4; ++i)
+            pool->record_node_failure(cache[i], true);
+
+        REQUIRE(refresh());
+        for (size_t i = 0; i < cache.size(); ++i)
+            CHECK(pool->node_struck_out(cache[i]) == (i < 4));
+    }
+}
+
 TEST_CASE("SnodePool: a refresh always has another source to try", "[network][refresh_routing]") {
     auto seed = routing_test_nodes(2, 90);
     auto cache = routing_test_nodes(12, 1);
