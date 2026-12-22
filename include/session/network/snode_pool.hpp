@@ -174,12 +174,7 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // back to `none` once a refresh succeeds or is abandoned.
     enum class RefreshFallback : uint8_t {
         none,
-
-        // The cached nodes did not answer, so the seed nodes are asked, through the router if it
-        // is available.
         seed_nodes,
-
-        // The seed nodes did not answer through the router, so they are asked directly.
         seed_nodes_direct,
     };
     RefreshFallback _refresh_fallback = RefreshFallback::none;
@@ -207,12 +202,8 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
 
     // Refresh functions
 
-    // Returns whether a routed fetcher is set and its connectivity check passes.  Call it on the
-    // loop thread.
+    // Both of these have to be called on the loop thread
     bool _routed_fetcher_ready() const;
-
-    // Returns whether a refresh should give the router more time to connect rather than going
-    // direct.  Call it on the loop thread.
     bool _should_wait_for_router(const std::vector<service_node>& exclude_nodes) const;
     void _refresh_snode_cache(
             std::optional<std::string> request_id = std::nullopt,

@@ -360,12 +360,11 @@ void SnodePool::_perform_strikes_write(
 bool SnodePool::_should_wait_for_router(const std::vector<service_node>& exclude_nodes) const {
     // A router that builds its paths from the pool isn't connected straight after launch, after a
     // resume or after losing its paths, even though the pool has the nodes it needs.  A refresh
-    // that would go direct only for that reason waits for a limited time instead.  Any other
-    // router has no minimum set, and there is nothing to wait for once the router is connected.
+    // that would go direct only for that reason waits for a limited time instead.  Any other router
+    // has no minimum set.
     if (_config.router_min_usable_nodes == 0 || !_routed_fetcher || _routed_fetcher_ready())
         return false;
 
-    // This refresh goes direct whether or not the router is connected
     if (_refresh_fallback == RefreshFallback::seed_nodes_direct)
         return false;
 
@@ -459,8 +458,6 @@ void SnodePool::_refresh_snode_cache(
                 (_refresh_fallback != RefreshFallback::seed_nodes_direct &&
                  _routed_fetcher_ready());
 
-        // We should only refresh using seed nodes if using cached nodes is disabled, there aren't
-        // enough cached nodes to refresh from, or the previous attempt ran out of nodes to ask
         const auto use_seed_nodes =
                 (_config.cache_num_nodes_to_use_for_refresh == 0 || cache_insufficient ||
                  falling_back);
@@ -1550,9 +1547,8 @@ std::vector<service_node> SnodePool::get_unused_nodes(
 
 size_t SnodePool::_usable_node_count(
         size_t limit, const std::vector<service_node>& exclude_nodes) const {
-    // This applies the same rules as `get_unused_nodes`, but doesn't queue a background refresh as
-    // that does.  `get_unused_nodes` starts at a random node, which doesn't change how many nodes
-    // it can find.
+    // This applies the same rules as `get_unused_nodes`, which can't be used here because it also
+    // queues a background refresh
     std::unordered_set<ed25519_pubkey> exclusion_keys;
     std::unordered_set<oxen::quic::ipv4> used_subnets;
     for (const auto& node : exclude_nodes) {

@@ -989,7 +989,6 @@ std::vector<service_node> make_nodes(uint16_t group, uint16_t count) {
     return nodes;
 }
 
-// Returns the body a direct `active_nodes_bin` request receives for `nodes`.
 std::string direct_body(const std::vector<service_node>& nodes) {
     auto bin = to_snode_cache_bin(nodes);
     return std::string{reinterpret_cast<const char*>(bin.data()), bin.size()};
@@ -1104,7 +1103,6 @@ bool contains(const std::vector<service_node>& nodes, const service_node& node) 
     return std::ranges::find(nodes, node) != nodes.end();
 }
 
-// Returns whether every node in `nodes[begin, end)` is one of `from`.
 bool all_from(
         const std::vector<service_node>& nodes,
         size_t begin,
@@ -1316,7 +1314,6 @@ TEST_CASE("Network", "[network][refresh_routing]") {
         CHECK(setup_refreshed == 1);
         CHECK(snode_pool->size() == refreshed.size());
 
-        // With the router connected, the next refresh goes through it
         snode_pool->debug_start_refresh();
         REQUIRE(eventually([&] { return routed.count() == 3; }));
         CHECK(direct.count() == 1);
@@ -1369,7 +1366,6 @@ TEST_CASE("Network", "[network][refresh_routing_router_drops]") {
     for (size_t i = 0; i < 3; ++i)
         check_routed_deadline(i);
 
-    // The router loses its connection, so the failed request is retried directly
     router_connected = false;
     answer(*snode_pool, routed.call(0), std::nullopt);
     REQUIRE(eventually([&] { return direct.count() == 1; }));
@@ -1380,7 +1376,6 @@ TEST_CASE("Network", "[network][refresh_routing_router_drops]") {
     // against it
     CHECK_FALSE(direct.call(0).request.overall_timeout.has_value());
 
-    // The router reconnects, so a retry goes back through it
     router_connected = true;
     answer(*snode_pool, direct.call(0), std::nullopt);
     REQUIRE(eventually([&] { return routed.count() == 4; }));
@@ -1421,7 +1416,6 @@ TEST_CASE("Network", "[network][refresh_routing][refresh_fallback]") {
                 .cache_node_strike_threshold = 3};
     };
 
-    // Returns an answer function that answers only requests to `nodes`, with `body`.
     auto answer_only = [](std::vector<service_node> nodes, std::string body) {
         return [nodes = std::move(nodes),
                 body = std::move(body)](const service_node& node) -> std::optional<std::string> {
@@ -1689,8 +1683,7 @@ TEST_CASE("Network", "[network][refresh_routing][router_wait]") {
         pool.debug_age_pool(3h);
     };
 
-    // Asks for a refresh as the clock resync does at launch, and records its outcome in
-    // `refresh_result`
+    // Asks for a refresh as the clock resync does at launch
     auto ask_for_refresh = [&](TestSnodePool& pool) {
         refresh_result = -1;
         pool.debug_refresh_if_needed([&refresh_result](bool ok) { refresh_result = ok; });
@@ -1780,7 +1773,6 @@ TEST_CASE("Network", "[network][refresh_routing][router_wait]") {
             answer(*snode_pool, routed.call(i), routed_body(refreshed));
         REQUIRE(eventually([&] { return refresh_result == 1; }));
 
-        // The router loses its paths, and the pool expires again
         router_connected = false;
         snode_pool->debug_age_pool(3h);
         ask_for_refresh(*snode_pool);
