@@ -1392,6 +1392,34 @@ TEST_CASE("SnodePool: a refresh always has another source to try", "[network][re
         CHECK(pool->size() == prepackaged.size());
     }
 
+    SECTION("but the prepackaged pool never replaces a saved one") {
+        // Nothing answers until every cached node and seed node has failed.  The prepackaged pool
+        // is there to be used at that point, but the cached nodes are asked again instead.
+        FallbackPoolFile file{prepackaged};
+        std::mutex mutex;
+        std::set<ed25519_pubkey> failed_once;
+        direct.answer = [&](const service_node& node) -> std::optional<std::vector<std::byte>> {
+            std::lock_guard lock{mutex};
+            if (all_in({node}, seed) || failed_once.insert(node.remote_pubkey).second)
+                return std::nullopt;
+            return to_snode_cache_bin(refreshed);
+        };
+        auto pool = std::make_shared<TestSnodePool>(
+                routing_test_config(seed, file.path), *loop, *disk_loop, direct.fetcher());
+        pool->update_cache(cache);
+        pool->debug_queue_post_refresh_callback([&](bool ok) { completed += ok; });
+
+        pool->debug_start_refresh();
+        REQUIRE(wait_for([&] { return completed > 0; }));
+        auto asked = direct.requests();
+        const auto first_pass_end = cache.size() + seed.size();
+        REQUIRE(asked.size() > first_pass_end);
+        CHECK(all_in({asked.begin(), asked.begin() + cache.size()}, cache));
+        CHECK(all_in({asked.begin() + cache.size(), asked.begin() + first_pass_end}, seed));
+        CHECK(all_in({asked.begin() + first_pass_end, asked.end()}, cache));
+        CHECK(pool->size() == refreshed.size());
+    }
+
     SECTION("with a router that cannot deliver, the seed nodes directly in the end") {
         // The router reports itself connected throughout, but nothing sent through it is answered:
         // the cached nodes are asked through it, then the seed nodes, then the seed nodes directly.
@@ -1585,7 +1613,7 @@ TEST_CASE(
 
     SECTION("and if it never connects, goes direct when the time is up, to every source in turn") {
         // Neither the cached nodes nor the seed nodes answer, so the refresh asks each of them in
-        // turn and ends with the prepackaged pool
+        // turn and then starts over, keeping the cached nodes rather than the prepackaged pool
         FallbackPoolFile file{prepackaged};
         auto pool = std::make_shared<TestSnodePool>(
                 routing_test_config(seed, file.path), *loop, *disk_loop, direct.fetcher());
@@ -1599,13 +1627,15 @@ TEST_CASE(
 
         REQUIRE(wait_for([&] { return !direct.requests().empty(); }));
         CHECK(std::chrono::steady_clock::now() - started >= 300ms);
-        REQUIRE(wait_for([&] { return completed == 1; }));
+        const auto first_pass_end = cache.size() + seed.size();
+        REQUIRE(wait_for([&] { return direct.requests().size() > first_pass_end; }));
         CHECK(routed.requests().empty());
         auto asked = direct.requests();
-        REQUIRE(asked.size() == cache.size() + seed.size());
         CHECK(all_in({asked.begin(), asked.begin() + cache.size()}, cache));
-        CHECK(all_in({asked.begin() + cache.size(), asked.end()}, seed));
-        CHECK(pool->size() == prepackaged.size());
+        CHECK(all_in({asked.begin() + cache.size(), asked.begin() + first_pass_end}, seed));
+        CHECK(all_in({asked[first_pass_end]}, cache));
+        CHECK(completed == 0);
+        CHECK(pool->size() == cache.size());
     }
 
     SECTION("and if it drops partway through, the rest of the refresh goes direct") {
@@ -1791,13 +1821,15 @@ TEST_CASE(
 
         REQUIRE(wait_for([&] { return !direct.requests().empty(); }));
         CHECK(std::chrono::steady_clock::now() - started >= 300ms);
-        REQUIRE(wait_for([&] { return completed == 1; }));
+        const auto first_pass_end = cache.size() + seed.size();
+        REQUIRE(wait_for([&] { return direct.requests().size() > first_pass_end; }));
         CHECK(routed.requests().empty());
         auto asked = direct.requests();
-        REQUIRE(asked.size() == cache.size() + seed.size());
         CHECK(all_in({asked.begin(), asked.begin() + cache.size()}, cache));
-        CHECK(all_in({asked.begin() + cache.size(), asked.end()}, seed));
-        CHECK(pool->size() == prepackaged.size());
+        CHECK(all_in({asked.begin() + cache.size(), asked.begin() + first_pass_end}, seed));
+        CHECK(all_in({asked[first_pass_end]}, cache));
+        CHECK(completed == 0);
+        CHECK(pool->size() == cache.size());
     }
 
     SECTION("but not with an empty pool") {

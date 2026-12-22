@@ -579,7 +579,15 @@ void SnodePool::_launch_next_refresh_request(
             // If this was a bootstrap request then we've failed to refresh from all seed nodes so
             // we should try to use the `fallback_snode_pool_path` if it exists, otherwise just
             // retry indefinitely (not much else we can do)
-            if (refreshing_from_seed_nodes && _config.fallback_snode_pool_path &&
+            //
+            // The fallback is only for a client that has no usable cache and can't reach the seed
+            // nodes (eg. they are blocked on its network).  Once there are enough cached nodes to
+            // refresh from they are kept, as they will be newer than the fallback.
+            const bool needs_bootstrap =
+                    (_snode_cache.empty() ||
+                     _snode_cache.size() < _config.cache_num_nodes_to_use_for_refresh);
+
+            if (refreshing_from_seed_nodes && needs_bootstrap && _config.fallback_snode_pool_path &&
                 !_config.fallback_snode_pool_path->empty() &&
                 fs::exists(*_config.fallback_snode_pool_path)) {
                 log::warning(
