@@ -66,19 +66,16 @@ namespace {
     // resets this short of a refresh), hence the headroom.
     constexpr uint8_t SWARM_REDIRECTS_BEFORE_REFRESH = 8;
 
-    // How long a refresh request sent through the router may take in all, including any time it
-    // spends waiting for the router to build a path.  A router can hold a request until it has a
-    // path, and building one can itself need a pool refresh, which would join the refresh that is
-    // waiting on this request; only an overall timeout expires a request held like that.
+    // This is how long a refresh request sent through the router may take in all, including any
+    // time spent waiting for a path.  Building that path can itself need the refresh that is
+    // waiting on this request, and only an overall timeout ends a request that is held like that.
     //
-    // The figure is sized to the onion request router.  Building a path takes one QUIC handshake
-    // with its guard node, bounded by `quic_handshake_timeout` (5s by default), and a guard that
-    // fails is replaced after the first retry delay (200ms by default).  One failed handshake, one
-    // that succeeds and the request's own 10s come to about 20.2s, which 25s covers with a margin.
+    // It is sized to the onion request router.  A failed handshake with an edge node and a
+    // successful one (`quic_handshake_timeout`, 5s by default), the first retry delay between them
+    // (200ms by default) and the request's own 10s come to about 20.2s.
     //
-    // A direct request has no overall timeout: the transport counts connection setup against it,
-    // and the direct fetcher is both the first-launch bootstrap and the fallback when routing has
-    // failed, which are the last places to cut short.
+    // A direct request has no overall timeout because the transport counts connection setup against
+    // it, and the direct fetcher has to keep working on a slow connection.
     constexpr std::chrono::seconds ROUTED_REFRESH_OVERALL_TIMEOUT = 25s;
 }  // namespace
 
@@ -379,8 +376,31 @@ void SnodePool::_perform_strikes_write(
 // MARK: Refresh Functions
 
 bool SnodePool::_routed_fetcher_available() const {
-    return _routed_fetcher && *_routed_fetcher && _routed_fetcher_connectivity_check &&
-         *_routed_fetcher_connectivity_check && (*_routed_fetcher_connectivity_check)();
+    return _routed_fetcher && _routed_fetcher_connectivity_check &&
+           _routed_fetcher_connectivity_check();
+}
+
+bool SnodePool::_should_defer_for_router(const std::vector<service_node>& exclude_nodes) const {
+    // A router that builds its paths from the pool isn't connected straight after launch, after a
+    // resume or after losing its paths, even though the pool has the nodes it needs.  A refresh
+    // that would go direct only for that reason defers for a limited time instead.  Any other
+    // router has no minimum set, and there is nothing to wait for once the router is connected.
+    if (_config.router_min_usable_nodes == 0 || !_routed_fetcher || _routed_fetcher_available())
+        return false;
+
+    // This refresh goes direct whether or not the router is connected
+    if (_refresh_fallback == RefreshFallback::seed_nodes_direct)
+        return false;
+
+    // The default limit covers two failed first-hop handshakes and a successful one: three 5s
+    // handshakes after retry delays of 200ms and 400ms
+    if (_deferred_for_router_since &&
+        std::chrono::steady_clock::now() - *_deferred_for_router_since >= _defer_for_router_limit)
+        return false;
+
+    // With fewer usable nodes than the router needs, it can't connect until this refresh succeeds
+    return _unused_nodes(_config.router_min_usable_nodes, exclude_nodes).size() >=
+           _config.router_min_usable_nodes;
 }
 
 void SnodePool::_refresh_snode_cache(
@@ -434,26 +454,11 @@ void SnodePool::_refresh_snode_cache(
         }
         _refresh_waiting_for_router = false;
 
-        // A router that builds its paths from the pool isn't connected straight after launch, after
-        // a resume or after losing its paths, even though the pool has the nodes it needs.  A
-        // refresh that would go direct only for that reason defers instead, checking again every
-        // `_defer_for_router_interval` for up to `_defer_for_router_limit` from when it first
-        // deferred, and then runs as it would have: through the router if it has connected, and
-        // directly if not.  The 16s limit covers two failed first-hop handshakes and a successful
-        // one at the defaults: three 5s handshakes after retry delays of 200ms and 400ms, 15.6s.
-        // With fewer usable nodes than the router needs it can't connect until this refresh
-        // succeeds, so the refresh doesn't defer; nor does one asking the seed nodes directly,
-        // which is direct by design.  The refresh holds the in-progress id while it defers, so a
-        // suspension abandons it like any other and anyone else asking for a refresh waits for it.
-        if (const auto now = std::chrono::steady_clock::now();
-            _config.router_min_usable_nodes > 0 &&
-            _refresh_fallback != RefreshFallback::seed_nodes_direct && _routed_fetcher &&
-            !_routed_fetcher_available() &&
-            now - _deferred_for_router_since.value_or(now) < _defer_for_router_limit &&
-            _unused_nodes(_config.router_min_usable_nodes, exclude_nodes).size() >=
-                    _config.router_min_usable_nodes) {
+        // The refresh keeps the in-progress id while it defers, so that anyone else asking for a
+        // refresh waits for this one
+        if (_should_defer_for_router(exclude_nodes)) {
             if (!_deferred_for_router_since) {
-                _deferred_for_router_since = now;
+                _deferred_for_router_since = std::chrono::steady_clock::now();
                 log::info(
                         cat,
                         "[Request {}] Router not connected, deferring the refresh for up to {}ms.",
@@ -582,7 +587,8 @@ void SnodePool::_launch_next_refresh_request(
             //
             // The fallback is only for a client that has no usable cache and can't reach the seed
             // nodes (eg. they are blocked on its network).  Once there are enough cached nodes to
-            // refresh from they are kept, as they will be newer than the fallback.
+            // refresh from they are kept, because a cache that came from the network is normally
+            // newer than the fallback.
             const bool needs_bootstrap =
                     (_snode_cache.empty() ||
                      _snode_cache.size() < _config.cache_num_nodes_to_use_for_refresh);
@@ -712,13 +718,13 @@ void SnodePool::_launch_next_refresh_request(
         auto target_node = _refresh_candidate_nodes.back();
         _refresh_candidate_nodes.pop_back();
 
-        // The router is asked again for every request rather than once for the whole refresh: one
-        // that has gone away since the refresh started would otherwise fail or hold each of its
-        // retries in turn, and the refresh could not finish until routing came back.
-        // `use_direct_fetcher` is still what the retries are given, so that they go back to the
+        // The router is checked again for every request rather than once for the whole refresh.  A
+        // router that has gone away since the refresh started would otherwise fail or hold each of
+        // its retries in turn, and the refresh could not finish until routing came back.  The
+        // retries are given `use_direct_fetcher` rather than `direct`, so that they go back to the
         // router if it returns.
         const bool direct = (use_direct_fetcher || !_routed_fetcher_available());
-        auto fetcher_to_use = (direct ? _direct_fetcher : *_routed_fetcher);
+        auto fetcher_to_use = (direct ? _direct_fetcher : _routed_fetcher);
 
         // If we somehow got into '_launch_next_refresh_request' for a routed request then we need
         // to make sure '_routed_fetcher' was set before we try to use it
@@ -1010,11 +1016,12 @@ void SnodePool::_on_refresh_complete(
             return;
         }
 
-        // A device without a working connection strikes every node it tries to connect to, and only
-        // time removes a strike.  If the refresh worked but nearly all of its nodes are struck out
-        // then the connection was the likely cause, and keeping the strikes would leave too few
-        // nodes to build paths from until they expire.  This needs to happen before the cache is
-        // updated, as that runs the callbacks of anything waiting for nodes to use.
+        // A device without a working connection strikes each node whose handshake times out, and a
+        // strike lasts for `STRIKE_EXPIRY`.  If the refresh worked but nearly all of its nodes are
+        // struck out then the connection was the likely cause, and keeping the strikes would leave
+        // too few nodes to build paths from until they expire.  The strikes need to be cleared
+        // before the cache is updated, as that runs the callbacks of anything waiting for nodes to
+        // use.
         const auto usable_count = std::ranges::count_if(
                 nodes, [this](const auto& node) { return !_node_struck_out(node.remote_pubkey); });
 
@@ -1540,7 +1547,6 @@ std::vector<service_node> SnodePool::_unused_nodes(
         for (const auto& node : exclude_nodes)
             used_subnets.insert(node.ip.to_base(24));
 
-    // Pick a random starting index to start checking for unused nodes
     size_t start_index = random::get_uniform_distribution<size_t>(0, _snode_cache.size() - 1);
 
     for (size_t i = 0; i < _snode_cache.size(); ++i) {
@@ -1550,25 +1556,18 @@ std::vector<service_node> SnodePool::_unused_nodes(
         const size_t current_index = (start_index + i) % _snode_cache.size();
         const auto& node = _snode_cache[current_index];
 
-        // Skip nodes explicitly excluded (needed in case subnet diversity is disabled)
+        // An excluded node has to be skipped by its key too, because its subnet only rules it out
+        // when subnet diversity is enforced
         if (exclusion_keys.count(node.remote_pubkey))
             continue;
 
-        // Skip nodes with too many failures
         if (_node_struck_out(node.remote_pubkey))
             continue;
 
-        // Skip nodes whos IP addresses are in the exclusion list
-        if (_config.enforce_subnet_diversity) {
-            auto subnet = node.ip.to_base(24);
-            if (used_subnets.count(subnet))
-                continue;
-        }
+        if (_config.enforce_subnet_diversity && !used_subnets.insert(node.ip.to_base(24)).second)
+            continue;
 
         result.push_back(node);
-
-        if (_config.enforce_subnet_diversity)
-            used_subnets.insert(node.ip.to_base(24));
     }
 
     return result;

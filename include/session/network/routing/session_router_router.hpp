@@ -42,8 +42,8 @@ class SessionRouter : public IRouter, public std::enable_shared_from_this<Sessio
     bool _ready = false;
     bool _suspended = false;
 
-    // Whether Session Router itself is on the network, as its connection callbacks report it.
-    // This is separate from `_status`, which says whether we have a tunnel up.
+    // This records whether Session Router itself is on the network, as its connection callbacks
+    // report it.  It is separate from `_status`, which says whether we have a tunnel up.
     bool _network_connected = false;
     config::SessionRouter _config;
     // The one component that keeps a share of the loop rather than a reference: the session-router

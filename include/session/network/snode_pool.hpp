@@ -44,10 +44,11 @@ namespace config {
         /// whoever sets this, and this layer only has to order by it.
         std::optional<std::array<uint16_t, 3>> prefer_min_version;
 
-        /// How many usable nodes the router needs from this pool in order to connect, for a router
-        /// that builds its paths from the pool.  When at least this many are usable, a refresh that
-        /// would go direct only because the router isn't connected defers for a limited time; see
-        /// `_refresh_snode_cache`.  Zero, the default, means a refresh never defers.
+        /// This is the number of usable nodes the router needs from the pool in order to connect,
+        /// for a router that builds its paths from the pool.  When at least this many are usable, a
+        /// refresh that would go direct only because the router isn't connected defers for a
+        /// limited time (see `_should_defer_for_router`).  The default of zero means that a refresh
+        /// never defers.
         size_t router_min_usable_nodes = 0;
     };
 }  // namespace config
@@ -92,7 +93,7 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
             network_fetcher_t routed_fetcher,
             fetcher_connectivity_check_t connectivity_check,
             std::optional<std::chrono::milliseconds> overall_timeout = std::nullopt,
-            std::chrono::milliseconds connect_wait = std::chrono::milliseconds{0});
+            std::chrono::milliseconds connect_wait = 0ms);
 
     // Tells the pool that the routed fetcher's connectivity check may now pass, which starts a
     // refresh that is waiting for the router (see `set_routed_fetcher`) without waiting out the
@@ -160,11 +161,11 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // Only ever given jobs that capture what they need by value, so it needs no queue of its own.
     oxen::quic::Loop& _disk_loop;
     network_fetcher_t _direct_fetcher;
-    std::optional<network_fetcher_t> _routed_fetcher;
-    std::optional<fetcher_connectivity_check_t> _routed_fetcher_connectivity_check;
+    network_fetcher_t _routed_fetcher;
+    fetcher_connectivity_check_t _routed_fetcher_connectivity_check;
 
-    // The overall timeout given to a refresh request sent through the router.  It is a member
-    // rather than a constant so that a router can replace it and tests can shorten it.
+    // This is the overall timeout given to a refresh request sent through the router.  It is a
+    // member rather than a constant so that a router can replace it and tests can shorten it.
     std::chrono::milliseconds _routed_refresh_overall_timeout;
 
     // Until this time a refresh that finds the router unavailable waits for it rather than going
@@ -198,17 +199,17 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
 
-    // How long a refresh defers for a router that builds its paths from the pool, and how often
-    // it checks the router meanwhile; see `_refresh_snode_cache`.  `_deferred_for_router_since` is
-    // when the refresh first deferred, and is cleared once a refresh succeeds or is abandoned.
-    // Members rather than constants so that tests can shorten them.
-    std::chrono::milliseconds _defer_for_router_limit = std::chrono::seconds{16};
-    std::chrono::milliseconds _defer_for_router_interval = std::chrono::seconds{1};
+    // These control how long a refresh defers for a router that builds its paths from the pool, and
+    // how often it checks the router meanwhile (see `_should_defer_for_router`).  They are members
+    // rather than constants so that tests can shorten them.  `_deferred_for_router_since` is the
+    // time the refresh first deferred, and it is cleared once a refresh succeeds or is abandoned.
+    std::chrono::milliseconds _defer_for_router_limit = 16s;
+    std::chrono::milliseconds _defer_for_router_interval = 1s;
     std::optional<std::chrono::steady_clock::time_point> _deferred_for_router_since;
 
-    // The source the next refresh asks instead of its usual one, set when an attempt has run out
-    // of nodes to ask without a usable answer.  It goes back to `none` once a refresh succeeds or
-    // is abandoned.
+    // `RefreshFallback` is the source that the next refresh asks instead of its usual one.  It is
+    // set when an attempt runs out of nodes to ask without getting a usable answer, and it goes
+    // back to `none` once a refresh succeeds or is abandoned.
     enum class RefreshFallback : uint8_t {
         none,
 
@@ -255,9 +256,12 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
 
     // Returns true when a routed fetcher is set and its connectivity check passes, which is the
     // only condition for a refresh request to go through the router rather than straight to the
-    // node.  It is asked again for each request, so that a router which goes away partway through
-    // a refresh is not relied on for the requests that remain.
+    // node.
     bool _routed_fetcher_available() const;
+
+    // Returns whether a refresh should give the router more time to connect rather than going
+    // direct.  Call it on the loop thread.
+    bool _should_defer_for_router(const std::vector<service_node>& exclude_nodes) const;
 
     void _refresh_snode_cache(
             std::optional<std::string> request_id = std::nullopt,

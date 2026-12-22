@@ -1079,8 +1079,8 @@ TEST_CASE("Network", "[network][suspend_refresh]") {
 
 namespace {
 
-// `count` nodes, each with its own key and its own /24 subnet, and keys tagged with `tag` so that
-// nodes from different calls never share one.
+// Returns `count` nodes, each with its own key and its own /24 subnet.  The keys are tagged with
+// `tag` so that nodes from different calls never share one.
 std::vector<service_node> routing_test_nodes(size_t count, uint8_t tag) {
     std::vector<service_node> nodes;
     for (size_t i = 0; i < count; ++i) {
@@ -1116,10 +1116,10 @@ session::network::config::SnodePool routing_test_config(
             .cache_node_strike_threshold = 3};
 }
 
-// A stand-in for one of the pool's fetchers.  It records the node each refresh request was sent to
-// and answers it on the loop, as the transport and the routers do, with whatever `answer` returns
-// for that node: a body for success, or nullopt for a failed request.  When `base64` is set the
-// body is base64-encoded, which is how a response comes back through an onion request.
+// This stands in for one of the pool's fetchers.  It records the node each refresh request was sent
+// to and answers it on the loop, as the transport and the routers do, with whatever `answer`
+// returns for that node: a body for success, or nullopt for a failed request.  When `base64` is set
+// the body is base64-encoded, which is how a response comes back through an onion request.
 struct RefreshFetcher {
     oxen::quic::Loop& loop;
     bool base64 = false;
@@ -1776,8 +1776,8 @@ TEST_CASE(
 
 namespace {
 
-// A transport that only answers the first-hop handshake of an onion path build, 50ms after it is
-// asked, with success.  Nothing else should reach it while a pool refresh is being tested.
+// This transport only answers the first-hop handshake of an onion path build, with success, 50ms
+// after it is asked.  Nothing else should reach it while a pool refresh is being tested.
 struct HandshakeTransport : ITransport {
     oxen::quic::JobQueue jq;
     std::atomic<int> handshakes{0};
@@ -1808,8 +1808,8 @@ struct HandshakeTransport : ITransport {
 TEST_CASE(
         "SnodePool: a refresh defers for a router that builds its paths from the pool",
         "[network][refresh_routing]") {
-    // Onion request mode: the router needs `router_min_usable_nodes` usable nodes from the pool to
-    // connect, and a refresh of an expired cache defers while it does
+    // In onion request mode the router needs `router_min_usable_nodes` usable nodes from the pool
+    // to connect, and a refresh of an expired cache defers while it does so
     auto seed = routing_test_nodes(2, 90);
     auto cache = routing_test_nodes(12, 1);
     auto refreshed = routing_test_nodes(10, 2);
@@ -1938,7 +1938,7 @@ TEST_CASE(
         pool->resume();
         router_connected = true;
 
-        // The deferred checks would have started it by now
+        // The deferred checks would have started the refresh by now
         std::this_thread::sleep_for(200ms);
         CHECK(completed == 0);
         CHECK(routed.requests().empty());
@@ -1987,9 +1987,5 @@ TEST_CASE(
         CHECK(transport->handshakes >= 1);
         CHECK(direct.requests().empty());
         CHECK(routed.requests().size() == 3);
-
-        // The router goes first: its jobs capture it bare, and so do the transport's timers
-        router.reset();
-        loop->call_get([] {});
     }
 }
