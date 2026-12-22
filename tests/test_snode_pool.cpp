@@ -1253,6 +1253,48 @@ TEST_CASE("Network", "[network][refresh_routing]") {
         CHECK(routed.count() == 0);
     }
 
+    SECTION("A refresh that leaves too few usable nodes clears the strikes") {
+        // As after a long time without a working connection: every cached node has been struck out,
+        // and the refresh that works once the connection is back returns the same nodes.
+        router_connected = false;
+        snode_pool->update_cache(cache);
+        for (const auto& node : cache)
+            snode_pool->record_node_failure(node, true);
+        REQUIRE(snode_pool->get_unused_nodes(3).empty());
+
+        // A path build waiting on the refresh picks its nodes in the callback
+        std::atomic<int> usable_in_callback = -1;
+        snode_pool->debug_queue_post_refresh_callback([&](bool) {
+            usable_in_callback = static_cast<int>(snode_pool->get_unused_nodes(3).size());
+        });
+        snode_pool->debug_start_refresh();
+
+        REQUIRE(eventually([&] { return direct.count() == 3; }));
+        for (size_t i = 0; i < 3; ++i)
+            answer(*snode_pool, direct.call(i), direct_body(cache));
+
+        REQUIRE(eventually([&] { return usable_in_callback != -1; }));
+        CHECK(usable_in_callback == 3);
+        CHECK(snode_pool->get_unused_nodes(cache.size()).size() == cache.size());
+    }
+
+    SECTION("A refresh that leaves enough usable nodes keeps the strikes") {
+        // 6 of the 10 nodes are left, which is exactly `cache_min_size`
+        router_connected = false;
+        snode_pool->update_cache(cache);
+        for (size_t i = 0; i < 4; ++i)
+            snode_pool->record_node_failure(cache[i], true);
+        snode_pool->debug_start_refresh();
+
+        REQUIRE(eventually([&] { return direct.count() == 3; }));
+        for (size_t i = 0; i < 3; ++i)
+            answer(*snode_pool, direct.call(i), direct_body(cache));
+
+        REQUIRE(eventually([&] { return !snode_pool->debug_refresh_in_progress(); }));
+        for (size_t i = 0; i < cache.size(); ++i)
+            CHECK(snode_pool->node_struck_out(cache[i]) == (i < 4));
+    }
+
     SECTION("A router that can't connect until the pool is refreshed doesn't block the refresh") {
         // This router connects once the pool has been refreshed, as a real router does once it has
         // nodes to build paths from.  Its fetcher never answers before then, as a real router

@@ -996,6 +996,24 @@ void SnodePool::_on_refresh_complete(
             return;
         }
 
+        // A device without a working connection strikes every node it tries to connect to, and only
+        // time removes a strike.  If the refresh worked but nearly all of its nodes are struck out
+        // then the connection was the likely cause, and keeping the strikes would leave too few
+        // nodes to build paths from until they expire.  This needs to happen before the cache is
+        // updated, as that runs the callbacks of anything waiting for nodes to use.
+        const auto usable_count = std::ranges::count_if(
+                nodes, [this](const auto& node) { return !_node_struck_out(node.remote_pubkey); });
+
+        if (static_cast<size_t>(usable_count) < _config.cache_min_size) {
+            log::warning(
+                    cat,
+                    "[Request {}] Only {} of {} refreshed nodes are usable, clearing strikes.",
+                    refresh_id,
+                    usable_count,
+                    nodes.size());
+            clear_node_strikes();
+        }
+
         // Update the cache with the combined nodes
         _update_cache(refresh_id, std::move(nodes));
     });
