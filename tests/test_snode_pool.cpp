@@ -1104,7 +1104,7 @@ bool contains(const std::vector<service_node>& nodes, const service_node& node) 
     return std::ranges::find(nodes, node) != nodes.end();
 }
 
-// Whether every node in `nodes[begin, end)` is one of `from`.
+// Returns whether every node in `nodes[begin, end)` is one of `from`.
 bool all_from(
         const std::vector<service_node>& nodes,
         size_t begin,
@@ -1254,8 +1254,9 @@ TEST_CASE("Network", "[network][refresh_routing]") {
     }
 
     SECTION("A refresh that leaves too few usable nodes clears the strikes") {
-        // As after a long time without a working connection: every cached node has been struck out,
-        // and the refresh that works once the connection is back returns the same nodes.
+        // This is the state after a long time without a working connection.  Every cached node has
+        // been struck out, and the refresh that works once the connection is back returns the same
+        // nodes.
         router_connected = false;
         snode_pool->update_cache(cache);
         for (const auto& node : cache)
@@ -1642,8 +1643,8 @@ TEST_CASE("Network", "[network][refresh_routing][router_wait]") {
     // The router needs this many usable nodes to connect, as an onion path of three hops does
     constexpr size_t path_length = 3;
 
-    // Shortened from the pool's 10s and 1s, so that a test that waits out the limit doesn't take
-    // long.  A refresh that goes direct "at once" has to do so well inside the limit.
+    // These are shortened from the pool's 10s and 1s so that a test which waits out the limit
+    // doesn't take long.  A refresh that goes direct "at once" has to do so well inside the limit.
     constexpr auto wait_limit = 1s;
     constexpr auto check_interval = 20ms;
     constexpr auto well_inside_limit = 500ms;
@@ -1837,7 +1838,7 @@ TEST_CASE("Network", "[network][refresh_routing][router_wait]") {
     }
 
     SECTION("A pool with no minimum set never waits for the router") {
-        // As with any router other than the onion request router
+        // The pool has no minimum with any router other than the onion request router
         auto pool = make_pool(0);
         auto started = std::chrono::steady_clock::now();
         expire_pool(*pool, cache);

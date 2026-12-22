@@ -33,10 +33,11 @@ namespace config {
         uint8_t cache_min_num_refresh_presence_to_include_node;
         uint16_t cache_node_strike_threshold;
 
-        // How many usable nodes the router needs from this pool in order to connect, for a router
-        // that builds its paths from the pool.  When at least this many are usable, a refresh that
-        // finds the router not connected waits a limited time for it rather than going direct; see
-        // `_refresh_snode_cache`.  Zero, the default, means a refresh never waits.
+        // This is the number of usable nodes the router needs from the pool in order to connect,
+        // for a router that builds its paths from the pool.  When at least this many are usable, a
+        // refresh that finds the router not connected waits a limited time for it rather than going
+        // direct (see `_should_wait_for_router`).  The default of zero means that a refresh never
+        // waits.
         size_t router_min_usable_nodes = 0;
     };
 }  // namespace config
@@ -160,17 +161,17 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
 
-    // How long a refresh waits for the router, and how often it checks it while waiting; see
-    // `_refresh_snode_cache`.  `_router_wait_started` is when the refresh first waited, and is
-    // cleared once a refresh succeeds or is abandoned.  Members rather than constants so that tests
-    // can shorten them.
-    std::chrono::milliseconds _router_wait_limit = std::chrono::seconds{10};
-    std::chrono::milliseconds _router_wait_check_interval = std::chrono::seconds{1};
+    // These control how long a refresh waits for the router, and how often it checks the router
+    // while waiting (see `_should_wait_for_router`).  They are members rather than constants so
+    // that tests can shorten them.  `_router_wait_started` is the time the refresh first waited,
+    // and it is cleared once a refresh succeeds or is abandoned.
+    std::chrono::milliseconds _router_wait_limit = 10s;
+    std::chrono::milliseconds _router_wait_check_interval = 1s;
     std::optional<std::chrono::steady_clock::time_point> _router_wait_started;
 
-    // The source the next refresh asks instead of its usual one, set when an attempt has run out
-    // of nodes to ask without a usable answer.  It goes back to `none` once a refresh succeeds or
-    // is abandoned.
+    // `RefreshFallback` is the source that the next refresh asks instead of its usual one.  It is
+    // set when an attempt runs out of nodes to ask without getting a usable answer, and it goes
+    // back to `none` once a refresh succeeds or is abandoned.
     enum class RefreshFallback : uint8_t {
         none,
 
@@ -209,6 +210,10 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // Returns whether a routed fetcher is set and its connectivity check passes.  Call it on the
     // loop thread.
     bool _routed_fetcher_ready() const;
+
+    // Returns whether a refresh should give the router more time to connect rather than going
+    // direct.  Call it on the loop thread.
+    bool _should_wait_for_router(const std::vector<service_node>& exclude_nodes) const;
     void _refresh_snode_cache(
             std::optional<std::string> request_id = std::nullopt,
             std::vector<service_node> exclude_nodes = {});
