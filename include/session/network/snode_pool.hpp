@@ -32,6 +32,13 @@ namespace config {
         uint8_t cache_num_nodes_to_use_for_refresh;
         uint8_t cache_min_num_refresh_presence_to_include_node;
         uint16_t cache_node_strike_threshold;
+
+        // This is the number of usable nodes the router needs from the pool in order to connect,
+        // for a router that builds its paths from the pool.  When at least this many are usable, a
+        // refresh that finds the router not connected waits a limited time for it rather than going
+        // direct (see `_should_wait_for_router`).  The default of zero means that a refresh never
+        // waits.
+        size_t router_min_usable_nodes = 0;
     };
 }  // namespace config
 
@@ -153,6 +160,24 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     std::chrono::seconds _evidence_refresh_backoff{0};
     std::optional<std::string> _current_snode_cache_refresh_id;
     int _snode_cache_refresh_failure_count = 0;
+
+    // These control how long a refresh waits for the router, and how often it checks the router
+    // while waiting (see `_should_wait_for_router`).  They are members rather than constants so
+    // that tests can shorten them.  `_router_wait_started` is the time the refresh first waited,
+    // and it is cleared once a refresh succeeds or is abandoned.
+    std::chrono::milliseconds _router_wait_limit = 10s;
+    std::chrono::milliseconds _router_wait_check_interval = 1s;
+    std::optional<std::chrono::steady_clock::time_point> _router_wait_started;
+
+    // `RefreshFallback` is the source that the next refresh asks instead of its usual one.  It is
+    // set when an attempt runs out of nodes to ask without getting a usable answer, and it goes
+    // back to `none` once a refresh succeeds or is abandoned.
+    enum class RefreshFallback : uint8_t {
+        none,
+        seed_nodes,
+        seed_nodes_direct,
+    };
+    RefreshFallback _refresh_fallback = RefreshFallback::none;
     std::vector<service_node> _refresh_candidate_nodes;
     std::vector<std::vector<std::byte>> _snode_refresh_results;
     std::vector<refresh_callback_t> _after_snode_cache_refresh;
@@ -161,6 +186,11 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
     // raw vector answers a different question - every strike the node has ever collected.
     size_t _active_strike_count(const ed25519_pubkey& key) const;
     bool _node_struck_out(const ed25519_pubkey& key) const;
+
+    // Returns up to `count` cached nodes that aren't struck out or in `exclude`, keeping to one
+    // node per subnet when subnet diversity is enforced.  Call it on the loop thread.
+    std::vector<service_node> _unused_nodes(
+            size_t count, const std::vector<service_node>& exclude) const;
 
     // Disk I/O functions
     void _load_from_disk();
@@ -172,7 +202,13 @@ class SnodePool : public std::enable_shared_from_this<SnodePool> {
             const std::map<ed25519_pubkey, std::vector<std::chrono::sys_seconds>>& strikes);
 
     // Refresh functions
-    void _refresh_snode_cache(std::optional<std::string> request_id = std::nullopt);
+
+    // Both of these have to be called on the loop thread
+    bool _routed_fetcher_ready() const;
+    bool _should_wait_for_router(const std::vector<service_node>& exclude_nodes) const;
+    void _refresh_snode_cache(
+            std::optional<std::string> request_id = std::nullopt,
+            std::vector<service_node> exclude_nodes = {});
     void _launch_next_refresh_request(
             const std::string& request_id,
             const uint8_t index,
